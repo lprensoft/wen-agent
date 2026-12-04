@@ -23,6 +23,7 @@ Everything a plugin sends to the model — the prompts it injects, the block nam
 | | `growth` | Slowly picks up new likes and habits over time; bigger changes need your approval, and the character sheet is never altered | on |
 | [The character's life](life.md) | `scene` | The stage setting and scene memories | on |
 | | `weather` | Real weather by city, injected each turn as ambient state | off |
+| | `festival` | Today's lunar date, solar term and public festivals | on |
 | | `belongings` | What is in the fridge and the wardrobe | on |
 | | `people` | The character's social circle: friends, family, closeness and their recent news | on |
 | | `agenda` | A plan it makes for itself each day and goes and does; a ledger of commitments and promises | on |
