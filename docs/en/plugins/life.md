@@ -46,6 +46,26 @@ It injects **ambient state** rather than offering a callable tool, which is also
 | `stale_minutes` | 60 | Stop injecting this long after the last successful fetch; must not be smaller than the refresh interval |
 | `tomorrow_from_hour` | 18 | The hour from which tomorrow's weather is in view; before it, only a mention of "tomorrow" makes it glance ahead. 0 keeps it visible all day |
 
+## Solar terms and festivals (festival plugin)
+
+A character cannot work out the Chinese lunar date or the solar terms from the Gregorian calendar — it will almost certainly get them wrong, and being wrong is worse than saying nothing. This plugin injects today's lunar date, solar term and public festivals every turn as environmental facts, posts a reason to speak on a day that has one, and gives the daily diary one objective line. No configuration, no network, no model calls. On by default, hard-depends on `roleplay`.
+
+- **Facts, not a list of topics**: the guidance says not to announce "today is Mid-Autumn" and not to open with a festival; it should be felt and used (remembering the dead at Qingming, homesickness at Mid-Autumn, the cold at the Winter Solstice) unless the other person brings it up or there is really something to say.
+- **Only what is written counts as known**: a lunar date, solar term or festival that is not written out is unknown — do not guess, do not invent, and above all do not work out the lunar calendar or the solar terms yourself. That is exactly why the plugin exists.
+- **Customs by common sense**: if unsure, do not play them, and do not invent local customs.
+- **Division with the relationship plugin**: birthdays, anniversaries and years together belong to `[Between Us]`; this only covers public festivals and solar terms, without repeating those reminders.
+- **The stage wins**: when the stage set in `[Scene and Setting]` conflicts with real time (a fictional, historical or distant setting), the stage is authoritative.
+- **A festival is a reason to speak**: only days with a festival or solar term post anything, ordinary days post nothing — the state is injected every turn anyway, and repeating it is noise. By default today's reason is posted at eight in the morning, and after six in the evening tomorrow's festival or solar term enters the injection with a heads-up reason of its own. What was posted is written to disk, so a restart does not repost it; turning this off withdraws a reason that has not been delivered yet.
+- **Data ships offline with the release**: the lunar dates and 24 solar terms come from a data table committed with the code (Gregorian 1901–2100), computed by `tools/genlunar` from published ephemerides and dated in Beijing time (UTC+8) rather than taken from any third-party table; the result was checked day by day against the Hong Kong Observatory's conversion tables, and nine historical dates are kept as computed; years outside that range are treated as unknown rather than guessed.
+- **Status line**: reports whether today has a festival or solar term, and gives the lunar date even when it does not, so it is clear at a glance that the plugin is working.
+
+| Setting | Default | Notes |
+|---|---|---|
+| `lunar` | on | Whether to inject the lunar date. With it off only solar terms and festivals remain |
+| `cue` | on | Whether to post a reason to speak on a festival or solar-term day |
+| `cue_hour` | 8 | The hour to post today's reason; it stays valid until 21:00 that day, or until midnight when the hour is later than 21:00 |
+| `tomorrow_from_hour` | 18 | The hour from which tomorrow enters the injection and tomorrow's reason is posted; 0 means all day |
+
 ## Belongings (belongings plugin)
 
 What is in the fridge, how many coats are in the wardrobe — the model can only scrape fragments out of the conversation history, and one compaction takes all of it, so the vegetables bought last week are still there this week and the eggs finished yesterday can be fried again today. This plugin records belongings as lists grouped by container (fridge, wardrobe, bookshelf… one container per kind), injects them every turn, and keeps the acting consistent with them: cooking uses only what is in the fridge, dressing picks only from the wardrobe, and something the plot needs but the list does not have is acquired before it is used. On by default, hard-depends on `roleplay`.
