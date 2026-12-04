@@ -32,6 +32,7 @@ import (
 	"wen/internal/plugin/builtin/discordbot"
 	"wen/internal/plugin/builtin/dualpersona"
 	"wen/internal/plugin/builtin/execcmd"
+	"wen/internal/plugin/builtin/festival"
 	"wen/internal/plugin/builtin/growth"
 	"wen/internal/plugin/builtin/health"
 	"wen/internal/plugin/builtin/heartbeat"
@@ -412,8 +413,9 @@ func builtinPlugins(lang string, cfg *config.Config, restart selfupdate.RestartF
 		// roleplay 必须在 dualpersona 之前：表人格设定要排在里人格设定前面，
 		// 后者才能形成追加与覆盖的语义；growth 紧跟两套人格设定：成长是长在设定之上的一层，
 		// 它的 [这些日子的变化] 读起来是「设定之后的补充」；scene 的舞台设定排在人格设定之后——先立角色，再立舞台，
-		// weather 紧跟 scene：它讲的是舞台之外那个现实地方的天气，与舞台冲突时以舞台为准，
-		// 这条规则得排在舞台设定之后才读得通；
+		// weather 与 festival 紧跟 scene：它们讲的是舞台之外那个现实世界的事实（天气、农历与节日），
+		// 与舞台冲突时以舞台为准，这条规则得排在舞台设定之后才读得通；festival 的本轮片段还必须排在
+		// presence 的 [当下状态] 之前，不能抢「离生成位置最近」的位置
 		// belongings 排在舞台之后：持有物是舞台上的资产，先立角色与舞台才有归属对象；
 		// body_sense 再排在其后：身体感知要有角色与场景在先，才有作用对象；
 		// health 紧跟 body_sense、先于 mood：身体状况先于心情，心情的判据会提到身体；
@@ -426,7 +428,7 @@ func builtinPlugins(lang string, cfg *config.Config, restart selfupdate.RestartF
 		// 它的 [当下状态] 排在本轮状态块的最后，离生成位置最近；
 		// style_watch 跟在 presence 之后：它不注入任何提示词，只观察轮次结束，放在
 		// 角色演绎这组的末尾是为了设置页上与 mood、presence 同节展示
-		roleplay.New(), dualpersona.New(), growth.New(), scene.New(), weather.New(), belongings.New(), bodysense.New(), health.New(), mood.New(), pp, agenda.New(pp), relationship.New(), unspoken.New(), bookshelf.New(), phone.New(), presence.New(),
+		roleplay.New(), dualpersona.New(), growth.New(), scene.New(), weather.New(), festival.New(), belongings.New(), bodysense.New(), health.New(), mood.New(), pp, agenda.New(pp), relationship.New(), unspoken.New(), bookshelf.New(), phone.New(), presence.New(),
 		stylewatch.New(),
 		// memory 与 session_search 排在角色演绎那组之后。它们注入的是「什么该记下来」
 		// 这类能力判据，与 scene / mood / weather 的判据同一类，挨在一起模型才会同等对待。

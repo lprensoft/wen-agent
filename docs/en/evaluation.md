@@ -48,7 +48,7 @@ It advances event by event: jump to the nearest due moment, run that piece of wo
 
 `max_background_turns` caps the whole script's background turn **attempts** (default 100; 0 means the default). It is not a cap on model requests or cost: a heartbeat, a planning turn and a reflection each count as one, while auxiliary calls such as memory extraction do not. Hitting the cap, settlement failing to converge, or a plugin producing same-instant events forever stops the run and keeps whatever has already run.
 
-The first version drives the timeline with four plugins: heartbeat, agenda, scheduler and health. Phone and weather only stop their own loops in an evaluation and produce no events; message channels and maintenance plugins remain off entirely.
+The first version drives the timeline with five plugins: heartbeat, agenda, scheduler, health and festival reminders. Phone and weather only stop their own loops in an evaluation and produce no events; message channels and maintenance plugins remain off entirely.
 
 It uses the **same configuration and plugins** as `wen serve` (the same config.yaml, models.json and plugins.state.json; persona, voice samples and natural-expression rules all apply), but sessions and plugin data live in a temporary directory that is deleted afterwards, so real data is never touched; message channels and maintenance plugins do not start, while background plugins run on the manual timeline and are driven only by `run_hours` / `tick`. It can run while the service is up.
 
