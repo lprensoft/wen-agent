@@ -114,6 +114,9 @@ func (p *Plugin) ConfigFields() []plugin.ConfigField {
 func (p *Plugin) Init(ictx plugin.InitContext, cfg map[string]any) error {
 	p.Stop()
 
+	// 数据在 Init 里解析一次，TurnPrompt 的同步路径上就只剩查表与日历计算。
+	_, _ = calendar()
+
 	lang := ictx.Lang
 	p.mu.Lock()
 	p.lang = lang
