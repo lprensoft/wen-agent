@@ -23,23 +23,25 @@ func TestLunarDates(t *testing.T) {
 	}
 	cases := []struct {
 		date       string
-		year       int
 		month, day int
 		leap       bool
 		source     string
 		note       string
 	}{
-		{"2025-01-29", 2025, 1, 1, false, "T2025e.txt", "春节（1 月）"},
-		{"2024-02-10", 2024, 1, 1, false, "T2024e.txt", "春节（2 月）"},
-		{"2023-01-22", 2023, 1, 1, false, "T2023e.txt", "春节（1 月）"},
-		{"2020-01-25", 2020, 1, 1, false, "T2020e.txt", "闰四月年"},
-		{"2020-05-23", 2020, 4, 1, true, "T2020e.txt", "闰四月初一"},
-		{"2025-07-25", 2025, 6, 1, true, "T2025e.txt", "闰六月初一"},
-		{"2025-07-28", 2025, 6, 4, true, "T2025e.txt", "闰六月初四"},
-		{"2024-02-09", 2023, 12, 30, false, "T2024e.txt", "除夕，腊月大月"},
-		{"2025-01-28", 2024, 12, 29, false, "T2025e.txt", "除夕，腊月小月"},
-		{"2025-01-01", 2024, 12, 2, false, "T2025e.txt", "跨年仍在腊月"},
-		{"2024-02-29", 2024, 1, 20, false, "T2024e.txt", "闰年 2 月 29 日"},
+		{"2025-01-29", 1, 1, false, "T2025e.txt", "春节（1 月）"},
+		{"2024-02-10", 1, 1, false, "T2024e.txt", "春节（2 月）"},
+		{"2023-01-22", 1, 1, false, "T2023e.txt", "春节（1 月）"},
+		{"2020-01-25", 1, 1, false, "T2020e.txt", "闰四月年"},
+		{"2020-05-23", 4, 1, true, "T2020e.txt", "闰四月初一"},
+		{"2025-07-25", 6, 1, true, "T2025e.txt", "闰六月初一"},
+		{"2025-07-28", 6, 4, true, "T2025e.txt", "闰六月初四"},
+		{"2024-02-09", 12, 30, false, "T2024e.txt", "除夕，腊月大月"},
+		{"2025-01-28", 12, 29, false, "T2025e.txt", "除夕，腊月小月"},
+		{"2025-01-01", 12, 2, false, "T2025e.txt", "跨年仍在腊月"},
+		{"2024-02-29", 1, 20, false, "T2024e.txt", "闰年 2 月 29 日"},
+		{"2057-09-28", 9, 1, false, "T2057e.txt", "八月只有 29 天，九月初一"},
+		{"1901-01-01", 11, 11, false, "T1901e.txt", "覆盖范围首日，农历十一月十一"},
+		{"2100-12-31", 12, 1, false, "T2100e.txt", "覆盖范围末日，腊月初一"},
 	}
 	for _, c := range cases {
 		d, ok := parseDay(c.date)
@@ -50,7 +52,7 @@ func TestLunarDates(t *testing.T) {
 		if !ok {
 			t.Fatalf("%s（%s）没有农历数据", c.date, c.note)
 		}
-		if got.year != c.year || got.month != c.month || got.day != c.day || got.leap != c.leap {
+		if got.month != c.month || got.day != c.day || got.leap != c.leap {
 			t.Errorf("%s（%s）: got %d/%d leap=%v，期望 %d/%d leap=%v；来源 %s",
 				c.date, c.note, got.month, got.day, got.leap, c.month, c.day, c.leap, c.source)
 		}
@@ -72,6 +74,9 @@ func TestSolarTerms(t *testing.T) {
 		{"2025-12-21", "冬至", "T2025e.txt"},
 		{"2023-03-06", "惊蛰", "T2023e.txt"},
 		{"2024-02-04", "立春", "T2024e.txt"},
+		{"1912-11-23", "小雪", "T1912e.txt"},
+		{"1917-12-07", "大雪", "T1917e.txt"},
+		{"1928-06-21", "夏至", "T1928e.txt"},
 	}
 	for _, c := range cases {
 		d, _ := parseDay(c.date)
@@ -97,7 +102,8 @@ func TestFestivals(t *testing.T) {
 		{"2025-05-11", festMothersDay, ""}, // 五月第二个周日
 		{"2025-06-15", festFathersDay, ""}, // 六月第三个周日
 		{"2025-10-01", festNationalDay, ""},
-		{"2025-10-07", "", ""}, // 普通日子
+		{"2025-10-07", "", ""},            // 普通日子
+		{"2057-10-06", festChongyang, ""}, // 九月初九，随九月初一对齐
 	}
 	for _, c := range cases {
 		d, _ := parseDay(c.date)
@@ -240,6 +246,22 @@ func TestCuePostedOnceAndPersists(t *testing.T) {
 	_ = p2.RunBackground(t.Context(), now)
 	if got := cue.Take(now); len(got) != 0 {
 		t.Errorf("重启后重复投递了 %v", got)
+	}
+}
+
+func TestLateCueHour(t *testing.T) {
+	cue.Reset()
+	now := mustTime("2025-10-06", 22)
+	p := newTestPlugin(t, now, map[string]any{"cue_hour": 22}, t.TempDir(), "", true)
+	at := now.Add(30 * time.Minute)
+	_ = p.RunBackground(t.Context(), at)
+	got := cue.Take(at)
+	if len(got) != 1 {
+		t.Fatalf("22 点投递的理由 = %v", got)
+	}
+	want := time.Date(2025, 10, 7, 0, 0, 0, 0, now.Location())
+	if !got[0].Expire.Equal(want) {
+		t.Errorf("22 点投的理由应在次日零点失效，实际 %v", got[0].Expire)
 	}
 }
 

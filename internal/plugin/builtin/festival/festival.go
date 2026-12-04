@@ -91,7 +91,7 @@ func (p *Plugin) ConfigFields() []plugin.ConfigField {
 		},
 		{
 			Key: "cue_hour", Label: "几点投当天的理由", Type: plugin.FieldInt,
-			Description: "每天从这个钟点起投当天的理由。理由到当天 21 点为止有效。",
+			Description: "每天从这个钟点起投当天的理由。理由通常到当天 21 点为止有效；钟点在 21 点之后时到次日零点。",
 			Default:     defaultCueHour,
 			Min:         plugin.IntPtr(0),
 			Max:         plugin.IntPtr(23),
@@ -239,7 +239,7 @@ func (p *Plugin) TurnPrompt(_ context.Context, _ plugin.TurnEvent) (string, erro
 
 	var tomorrow string
 	if s.tomorrowFrom <= 0 || now.Hour() >= s.tomorrowFrom {
-		if tev, ok := ds.eventsOn(now.AddDate(0, 0, 1)); ok && tev.hasEvent() {
+		if tev, ok := ds.eventsOn(dateOnly(now).AddDate(0, 0, 1)); ok && tev.hasEvent() {
 			tomorrow = prompt.Tf(s.lang, "prompt.festival.line.tomorrow", "明天：%s",
 				strings.Join(eventNames(s.lang, tev), prompt.T(s.lang, "prompt.festival.join", "、")))
 		}

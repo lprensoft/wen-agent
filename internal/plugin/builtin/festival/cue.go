@@ -72,7 +72,7 @@ func (p *Plugin) NextBackgroundAt(now time.Time) (time.Time, bool) {
 	}
 
 	if ev, ok := ds.eventsOn(today); ok && ev.hasEvent() &&
-		!p.isCued(todayKey(dayKey(today))) && now.Before(todayExpire(now)) {
+		!p.isCued(todayKey(dayKey(today))) && now.Before(todayExpire(now, s.cueHour)) {
 		at := timeInDay(now, s.cueHour)
 		if !at.After(now) {
 			return now, true
@@ -106,7 +106,7 @@ func (p *Plugin) RunBackground(_ context.Context, now time.Time) error {
 		return nil
 	}
 	today := dateOnly(now)
-	p.postDay(s, ds, now, today, todayKey(dayKey(today)), s.cueHour, todayExpire(now), true)
+	p.postDay(s, ds, now, today, todayKey(dayKey(today)), s.cueHour, todayExpire(now, s.cueHour), true)
 
 	tomorrow := today.AddDate(0, 0, 1)
 	if expire, ok := clock.FirstInstantOfDate(dayKey(tomorrow), now.Location()); ok {
@@ -167,8 +167,17 @@ func (p *Plugin) dropPending(now time.Time) {
 	cue.Drop(cueSource, tomorrowKey(dayKey(tomorrow)))
 }
 
-// todayExpire 返回今天理由的失效时刻（当天 21:00）。
-func todayExpire(now time.Time) time.Time {
+// todayExpire 返回今天理由的失效时刻。
+//
+// 默认到当天 21:00；投递钟点本身就在 21 点之后时，那条理由至少保留到次日零点，
+// 否则配置成 21–23 点等于永远投不出去（到点即过期）。
+func todayExpire(now time.Time, cueHour int) time.Time {
+	if cueHour >= cueTodayExpireHour {
+		tomorrow := dateOnly(now).AddDate(0, 0, 1)
+		if t, ok := clock.FirstInstantOfDate(dayKey(tomorrow), now.Location()); ok {
+			return t
+		}
+	}
 	y, m, d := now.Date()
 	return time.Date(y, m, d, cueTodayExpireHour, 0, 0, 0, now.Location())
 }

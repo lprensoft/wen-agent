@@ -96,7 +96,7 @@ Thirty-nine built-in plugins, grouped by function, all toggleable and configurab
 | [Basic tools](docs/en/plugins/tools.md) | `read_file` `media` `web_fetch` `web_search` `exec_command` |
 | [Memory and search](docs/en/plugins/memory.md) | `memory` `session_search` `skills` |
 | [Roleplay](docs/en/plugins/roleplay.md) | `roleplay` `dual_persona` `growth` |
-| [The character's life](docs/en/plugins/life.md) | `scene` `weather` `belongings` `people` `agenda` `relationship` `unspoken` `bookshelf` `phone` `body_sense` `mood` `health` `presence` `style_watch` |
+| [The character's life](docs/en/plugins/life.md) | `scene` `weather` `festival` `belongings` `people` `agenda` `relationship` `unspoken` `bookshelf` `phone` `body_sense` `mood` `health` `presence` `style_watch` |
 | [Background work](docs/en/plugins/background.md) | `heartbeat` `scheduler` |
 | [Chat channels](docs/en/plugins/im.md) | `qq_bot` `wechat_bot` `wecom_bot` `dingtalk_bot` `feishu_bot` `lark_bot` `telegram_bot` `discord_bot` `slack_bot` `reaction` |
 | [Maintenance](docs/en/plugins/self-update.md) | `self_update` |

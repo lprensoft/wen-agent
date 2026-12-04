@@ -74,7 +74,7 @@ func (ds *dataset) festivalOn(date time.Time, ev dayEvent) string {
 	if name, ok := lunarFestivals[[2]int{ev.lunar.month, ev.lunar.day}]; ok {
 		return name
 	}
-	if ev.lunar.month == 12 && ev.lunar.day == ev.lunar.monthDays {
+	if ev.lunar.month == 12 && ev.lunar.day == ev.lunar.monthDays && !ev.lunar.partial {
 		return festEve
 	}
 	return ""

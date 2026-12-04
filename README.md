@@ -98,7 +98,7 @@ wen update [--check] [-y]  检查并安装新版本
 | [基础工具](docs/plugins/tools.md) | `read_file` `media` `web_fetch` `web_search` `exec_command` |
 | [记忆与检索](docs/plugins/memory.md) | `memory` `session_search` `skills` |
 | [角色演绎](docs/plugins/roleplay.md) | `roleplay` `dual_persona` `growth` |
-| [角色的生活](docs/plugins/life.md) | `scene` `weather` `belongings` `people` `agenda` `relationship` `unspoken` `bookshelf` `phone` `body_sense` `mood` `health` `presence` `style_watch` |
+| [角色的生活](docs/plugins/life.md) | `scene` `weather` `festival` `belongings` `people` `agenda` `relationship` `unspoken` `bookshelf` `phone` `body_sense` `mood` `health` `presence` `style_watch` |
 | [后台任务](docs/plugins/background.md) | `heartbeat` `scheduler` |
 | [消息通道](docs/plugins/im.md) | `qq_bot` `wechat_bot` `wecom_bot` `dingtalk_bot` `feishu_bot` `lark_bot` `telegram_bot` `discord_bot` `slack_bot` `reaction` |
 | [程序维护](docs/plugins/self-update.md) | `self_update` |

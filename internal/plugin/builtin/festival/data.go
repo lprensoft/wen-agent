@@ -1,12 +1,10 @@
 package festival
 
-// 农历、节气数据来自同目录 data/calendar.json，由 tools/genlunar 生成，随代码提交。
+// 农历、节气数据来自同目录 data/calendar.json，由 tools/genlunar 从香港天文台的
+// 《公历与农历日期对照表》逐年生成，随代码提交。运行时不联网，也不依赖任何历法库。
 //
-// 数据由 6tail/lunar-go（MIT，寿星天文历算法）计算，覆盖公历 1901-01-01 至
-// 2100-12-31；运行时不依赖该库。生成器与数据文件头都写明来源、覆盖范围与许可。
-//
-// 越界即沉默：超出覆盖范围的日期一律当作不知道，不注入、不报错、不猜。这一点在
-// lookupLunar / lookupTerm 里统一判，调用方不必各自再判一次。
+// 数据覆盖公历 1901-01-01 至 2100-12-31；这个范围之外一律当作不知道——不注入、
+// 不报错、不猜。这一点在 inRange 里统一判，调用方不必各自再判一次。
 
 import (
 	_ "embed"
@@ -24,32 +22,34 @@ var calendarJSON []byte
 
 const dateLayout = "2006-01-02"
 
-// lunarYear 是生成器写出的一条农历年记录。days 是各月的天数，按时间顺序排列，
-// 闰月也在其中（位置由 leap 推出）。
-type lunarYear struct {
-	Year  int    `json:"y"`
-	Start string `json:"start"`
-	Leap  int    `json:"leap"`
-	Days  string `json:"days"`
+type monthJSON struct {
+	Date    string `json:"d"`
+	Month   int    `json:"m"`
+	Leap    int    `json:"l"`
+	Days    int    `json:"n"`
+	Partial int    `json:"p"`
 }
 
 type rawData struct {
-	Source     string            `json:"source"`
-	Generated  string            `json:"generated"`
-	Coverage   [2]string         `json:"coverage"`
-	LunarYears []lunarYear       `json:"lunar_years"`
-	Terms      map[string]string `json:"terms"`
+	Source    string            `json:"source"`
+	License   string            `json:"license"`
+	Generated string            `json:"generated"`
+	Coverage  [2]string         `json:"coverage"`
+	Months    []monthJSON       `json:"months"`
+	Terms     map[string]string `json:"terms"`
 }
 
-type yearRecord struct {
-	year  int
-	start time.Time // UTC 零点，只用来做日期差
-	leap  int
-	days  []int
+// monthEntry 是一个农历月：从 start 起，共 days 天。
+type monthEntry struct {
+	start   time.Time
+	month   int
+	leap    bool
+	days    int
+	partial bool // 覆盖范围末端那个月，天数只记到范围末尾
 }
 
 type dataset struct {
-	years    []yearRecord // 按 start 升序
+	months   []monthEntry // 按 start 升序
 	terms    map[int][24]string
 	from, to time.Time
 }
@@ -80,25 +80,17 @@ func calendar() (*dataset, error) {
 			return
 		}
 		ds := &dataset{terms: map[int][24]string{}, from: from, to: to}
-		for _, y := range raw.LunarYears {
-			start, err := time.Parse(dateLayout, y.Start)
+		for _, m := range raw.Months {
+			start, err := time.Parse(dateLayout, m.Date)
 			if err != nil {
 				dataErr = err
 				return
 			}
-			parts := strings.Split(y.Days, ",")
-			days := make([]int, 0, len(parts))
-			for _, s := range parts {
-				n, err := strconv.Atoi(s)
-				if err != nil {
-					dataErr = err
-					return
-				}
-				days = append(days, n)
-			}
-			ds.years = append(ds.years, yearRecord{year: y.Year, start: start, leap: y.Leap, days: days})
+			ds.months = append(ds.months, monthEntry{
+				start: start, month: m.Month, leap: m.Leap != 0, days: m.Days, partial: m.Partial != 0,
+			})
 		}
-		sort.Slice(ds.years, func(i, j int) bool { return ds.years[i].start.Before(ds.years[j].start) })
+		sort.Slice(ds.months, func(i, j int) bool { return ds.months[i].start.Before(ds.months[j].start) })
 		for ys, line := range raw.Terms {
 			year, err := strconv.Atoi(ys)
 			if err != nil {
@@ -121,11 +113,11 @@ func calendar() (*dataset, error) {
 
 // lunarDate 是一个公历日期对应的农历日期。
 type lunarDate struct {
-	year      int // 农历年
 	month     int // 1-12
 	day       int // 1-30
 	leap      bool
-	monthDays int // 本月天数，判断除夕要用
+	monthDays int  // 本月天数，判断除夕要用；末月只记到范围末尾
+	partial   bool // 末月不完整，除夕判定跳过
 }
 
 // dateOnly 把时刻截成 UTC 的日历日，跨夏令时也不会把日期算错。
@@ -143,42 +135,23 @@ func (ds *dataset) inRange(date time.Time) bool {
 // lookupLunar 把公历日期换成农历日期；越界或数据缺失时返回 false。
 func (ds *dataset) lookupLunar(date time.Time) (lunarDate, bool) {
 	d := dateOnly(date)
-	if !ds.inRange(d) || len(ds.years) == 0 {
+	if !ds.inRange(d) || len(ds.months) == 0 {
 		return lunarDate{}, false
 	}
-	// 找最后一个起始日不晚于 d 的农历年
-	i := sort.Search(len(ds.years), func(i int) bool { return ds.years[i].start.After(d) }) - 1
+	// 找最后一个初一不晚于 d 的月份
+	i := sort.Search(len(ds.months), func(i int) bool { return ds.months[i].start.After(d) }) - 1
 	if i < 0 {
 		return lunarDate{}, false
 	}
-	y := ds.years[i]
-	offset := int(d.Sub(y.start).Hours() / 24)
-	for idx, n := range y.days {
-		if offset < n {
-			month, leap := monthAtIndex(y.leap, idx)
-			return lunarDate{
-				year: y.year, month: month, day: offset + 1, leap: leap,
-				monthDays: n,
-			}, true
-		}
-		offset -= n
+	m := ds.months[i]
+	offset := int(d.Sub(m.start).Hours() / 24)
+	if offset < 0 || (!m.partial && offset >= m.days) {
+		return lunarDate{}, false
 	}
-	return lunarDate{}, false
-}
-
-// monthAtIndex 把年内的第 idx 个月（0 起，含闰月）换成月号与是否闰月。
-func monthAtIndex(leap, idx int) (month int, isLeap bool) {
-	if leap <= 0 {
-		return idx + 1, false
-	}
-	switch {
-	case idx < leap:
-		return idx + 1, false
-	case idx == leap:
-		return leap, true
-	default:
-		return idx, false
-	}
+	return lunarDate{
+		month: m.month, day: offset + 1, leap: m.leap,
+		monthDays: m.days, partial: m.partial,
+	}, true
 }
 
 // lookupTerm 返回某一天的节气规范名（中文）；当天不是节气时返回空串。

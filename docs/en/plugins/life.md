@@ -56,14 +56,14 @@ A character cannot work out the Chinese lunar date or the solar terms from the G
 - **Division with the relationship plugin**: birthdays, anniversaries and years together belong to `[Between Us]`; this only covers public festivals and solar terms, without repeating those reminders.
 - **The stage wins**: when the stage set in `[Scene and Setting]` conflicts with real time (a fictional, historical or distant setting), the stage is authoritative.
 - **A festival is a reason to speak**: only days with a festival or solar term post anything, ordinary days post nothing — the state is injected every turn anyway, and repeating it is noise. By default today's reason is posted at eight in the morning, and after six in the evening tomorrow's festival or solar term enters the injection with a heads-up reason of its own. What was posted is written to disk, so a restart does not repost it; turning this off withdraws a reason that has not been delivered yet.
-- **Data ships offline with the release**: the lunar dates and 24 solar terms come from a data table committed with the code (Gregorian 1901–2100), generated with the ShouXing astronomical algorithm and checked against the Hong Kong Observatory conversion tables; years outside that range are treated as unknown rather than guessed.
+- **Data ships offline with the release**: the lunar dates and 24 solar terms come from a data table committed with the code (Gregorian 1901–2100), generated from the Hong Kong Observatory's Gregorian-Lunar conversion tables and checked day by day; years outside that range are treated as unknown rather than guessed.
 - **Status line**: reports whether today has a festival or solar term, and gives the lunar date even when it does not, so it is clear at a glance that the plugin is working.
 
 | Setting | Default | Notes |
 |---|---|---|
 | `lunar` | on | Whether to inject the lunar date. With it off only solar terms and festivals remain |
 | `cue` | on | Whether to post a reason to speak on a festival or solar-term day |
-| `cue_hour` | 8 | The hour to post today's reason; it stays valid until 21:00 that day |
+| `cue_hour` | 8 | The hour to post today's reason; it stays valid until 21:00 that day, or until midnight when the hour is later than 21:00 |
 | `tomorrow_from_hour` | 18 | The hour from which tomorrow enters the injection and tomorrow's reason is posted; 0 means all day |
 
 ## Belongings (belongings plugin)

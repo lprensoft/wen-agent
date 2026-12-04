@@ -2610,7 +2610,7 @@
   "plugin.festival.field.cue.label": "Offer a reason to speak on festival days",
   "plugin.festival.field.cue.desc": "On a day with a festival or solar term, post a reason to speak so the character has a chance to bring it up naturally. Ordinary days post nothing.",
   "plugin.festival.field.cue_hour.label": "Hour to post today's reason",
-  "plugin.festival.field.cue_hour.desc": "From this hour each day, today's reason is posted. It stays valid until 21:00 that day.",
+  "plugin.festival.field.cue_hour.desc": "From this hour each day, today's reason is posted. It stays valid until 21:00 that day; when the hour is later than 21:00, until midnight.",
   "plugin.festival.field.tomorrow_from_hour.label": "Hour to start looking at tomorrow",
   "plugin.festival.field.tomorrow_from_hour.desc": "From this hour, tomorrow's festival or solar term appears in the injection and tomorrow's reason is posted. 0 means all day.",
   "plugin.festival.status.unavailable": "🎋 Solar terms and festivals: data unavailable",
