@@ -9,6 +9,62 @@ updates are not recorded here; they live in the commit history. Each release wri
 all Chinese sections first, then all English sections; earlier releases are Chinese
 only and are not being backfilled.
 
+## [v1.6.0] - 2026-12-04
+
+### 新增
+
+- 新增用量账本：每次模型调用的 token 按日落账
+- 心跳与定时任务的后台调用同样入账
+- 新增月度预算：可设每月的 token 与金额上限
+- 到限后默认只暂停后台任务，前台对话照常
+- 设置页新增「用量」栏：按月报表与预算设置在同一页
+- 新增 `wen usage` 命令：汇总本月或最近 N 天的用量
+- 模型可填单价：按每百万 token 折算金额
+- 未定价的用量单独统计，不按 0 元计入金额
+- `wen status`、网页状态与 IM 的 `/status` 新增本月用量与预算一行
+- 新增 `festival` 插件（默认启用）：每轮注入今天的农历、节气与公共节日
+- 节日或节气当天会多一条主动开口的理由
+- 按日收束的日记会补一句当天的节日或节气
+
+### 变更
+
+- 备份包含用量账本与预算设置
+
+### 修复
+
+- 名称只差大小写的两家提供商不再互串密钥
+- 命令行改名提供商时同步更新当前选择与备用项
+- 定时任务的执行备注不再被更早一轮的结果覆盖
+- 已取消或已过期的定时任务不再被晚到的执行结果改写
+
+---
+
+### Added
+
+- Usage ledger: every model call's tokens are recorded per day
+- Background calls from heartbeat and scheduled tasks are recorded too
+- Monthly budget: set a monthly token limit and a monthly cost limit
+- When the limit is reached only background tasks pause by default; foreground chat continues
+- Settings page adds a Usage section with the monthly report and the budget form on one page
+- New `wen usage` command summarises the current month or the last N days
+- Models can carry unit prices per million tokens
+- Unpriced usage is counted separately and never treated as zero cost
+- `wen status`, the web status view and IM `/status` add a line for this month's usage and budget
+- New `festival` plugin (enabled by default) injects today's lunar date, solar term and public holidays each turn
+- A festival or solar term day adds a reason for the character to speak up
+- Day-end diary entries gain a line about that day's festival or solar term
+
+### Changed
+
+- Backups include the usage ledger and budget settings
+
+### Fixed
+
+- Two providers whose names differ only by case no longer swap keys
+- Renaming a provider from the command line updates the current selection and fallbacks
+- A scheduled task's result note is no longer overwritten by an earlier round
+- Cancelled or expired scheduled tasks are no longer rewritten by a late result
+
 ## [v1.5.0] - 2026-11-22
 
 ### 新增
