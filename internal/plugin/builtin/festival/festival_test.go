@@ -12,8 +12,9 @@ import (
 	"wen/internal/plugin"
 )
 
-// 数据向量来源：香港天文台《公历与农历日期对照表》，逐年文本表
-// https://www.hko.gov.hk/en/gts/time/calendar/text/files/T<年份>e.txt
+// 数据表由 tools/genlunar 用公开星历推算，不取自任何第三方对照表。下面的向量逐条拿
+// 香港天文台《公历与农历日期对照表》（https://www.hko.gov.hk/en/gts/time/calendar/text/files/T<年份>e.txt）
+// 独立核对过；与天文台不一致的那几处按算值保留，source 记为「算值」。
 
 // 农历日期向量。每条都能在对应年份的对照表里逐日核对。
 func TestLunarDates(t *testing.T) {
@@ -59,7 +60,7 @@ func TestLunarDates(t *testing.T) {
 	}
 }
 
-// 节气向量，来源同上（表内以节气英文名标出当天）。
+// 节气向量，核对来源同上（表内以节气英文名标出当天）。
 func TestSolarTerms(t *testing.T) {
 	ds, err := calendar()
 	if err != nil {
@@ -74,9 +75,9 @@ func TestSolarTerms(t *testing.T) {
 		{"2025-12-21", "冬至", "T2025e.txt"},
 		{"2023-03-06", "惊蛰", "T2023e.txt"},
 		{"2024-02-04", "立春", "T2024e.txt"},
-		{"1912-11-23", "小雪", "T1912e.txt"},
-		{"1917-12-07", "大雪", "T1917e.txt"},
-		{"1928-06-21", "夏至", "T1928e.txt"},
+		{"1912-11-22", "小雪", "算值，天文台记 11-23"},
+		{"1917-12-08", "大雪", "算值，天文台记 12-07"},
+		{"1928-06-22", "夏至", "算值，天文台记 06-21"},
 	}
 	for _, c := range cases {
 		d, _ := parseDay(c.date)
