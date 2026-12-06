@@ -35,4 +35,3 @@
 机器注入的提示词（如心跳）用 `WithEphemeralInput(ctx)` 标记为**一次性输入**：只在当轮发给模型，落盘带 `Kind=ephemeral`（审计与界面提示仍在），后续轮次的上下文、压缩摘要、会话标题都不含它，Web UI 渲染成一行来源提示而非用户气泡；助手的回复照常保留。抽掉 user 消息后 Anthropic 侧可能出现连续 assistant，其组装层本就合并同角色消息，安全。
 
 后台轮次**不注入 confirmer**，execcmd 的「拿不到答复=拒绝」正是无人值守想要的默认；要接入远程确认（如 QQ 的 /apply //deny）由发起方插件自己 `WithConfirmer`。起 goroutine 的插件必须实现 `Stoppable`（只做取消 + 有界等待，不得等整轮对话），并保证 `Init` 可重入（先停旧循环再起新的）。`TurnObserver.OnTurnEnd` 在轮次收尾的同步路径上广播，实现必须快速返回，耗时工作自行开 goroutine。
-

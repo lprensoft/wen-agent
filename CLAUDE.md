@@ -34,7 +34,7 @@
   10. `TurnObserver` / `SessionIdleObserver`：收尾的同步路径，必须快速返回；`OnTurnEnd` 仍在锁内。
   11. `WithInteractive` / `Meta.LastActiveAt`：只有真人在对面的轮次标记。
   12. `InitContext.Status` / `CompactLoad()`：压缩触发比例直接用它，不在插件里另抄阈值。
-  13. `WithTurnNotes`：只送工具名，不送参数与结果。
+  13. `WithTurnNotes`：两类通知。`NoteThinking` 携带思考文本；`NoteToolCalls` 只携带工具名，不送参数与结果。
   14. `Actionable`：`Token` 只认它指的那一个；`Detail` 只放事实；`StartAction` 立即返回，长流程放后台并带超时。
   15. `StatusReporter`：不得在 `StatusLines` 里回调 `InitContext.Status`（无限递归）；不在 `Init` 内查状态。
   16. `InitContext.Notice`：永不进模型上下文、不进摘要；`AppendNotice` 刻意不取轮次锁。
@@ -43,7 +43,7 @@
   19. `NoticeObserver`：只推插件后台工作的注记；前台旁注、带可见域标签的、通道自己发的一律不推。
   20. `CompactPrompter`：与 `SystemPrompt` 同契约；按域压缩时每组各调一次。
   21. `DayReporter`：不得在实现里回调 `InitContext.DayFacts`（无限递归）；答不上返回 nil。
-  22. `InitContext.Lang`：插件在 `Init` 里存下，此后提示词、工具描述、状态行、注记与日志都按它取。
+  22. `InitContext.Lang`：插件在 `Init` 里存下，此后提示词、工具描述、注记与日志都按它取。状态行**不**用它：`StatusLines(lang)` 的 `lang` 由调用方传入（Web 按请求语言，IM 与 `wen status` 按进程语言），插件必须用这个参数。
   23. `WithReplyPreview`：送的是当前响应的全文而非增量；回调必须立即返回；转投的回复不预览。
   24. `StateReporter`：只读、不写盘、不调模型、不发网络请求，自己加锁；内容绝不进模型上下文。
   25. `Clock` / `ManualTime` / `BackgroundWorker` / `TurnSettler` 等：`plugin.ErrTurnNotStarted` 时必须回滚为执行而做的状态变更；耗时仍用真实时间。
@@ -54,13 +54,13 @@
 - 同一协议的不同租户域做成两个插件（`feishu_bot` / `lark_bot`），判据是「凭证不通用且要能同时连」。域**不做成配置项**。
 - 角色成长（`growth`）与程序自更新（`self_update`）的规矩，见 [角色成长与程序自更新](docs/decisions/growth-and-selfupdate.md)。要点：
   - `growth`：角色设定是用户写的配置，成长只叠在上面一层，批准后的大变化**不写回设定**。两个改动工具只在反思轮次（`plugin.TurnOriginFrom(ctx) == "growth"`）放行。批准只在设置页，不做成模型判断对方答应了。反思落在哪个人格上由那一轮自己认领。
-  - `self_update`：不注入提示词、不提供工具。替换可执行文件后、换上去之前先跑一次新二进制的 `wen version`。重启只调 `runtimeOverrides.Restart` 回调，不由插件自己做。可执行文件路径必须在启动时就取好。替换后把「换到了哪一版」落盘，由新进程认领。
+  - `self_update`：不注入提示词、不提供工具。替换前先对解压出的候选程序运行 `wen version`，确认能启动且版本匹配后才替换；验证失败时旧程序保持不动。重启只调 `runtimeOverrides.Restart` 回调，不由插件自己做。可执行文件路径必须在启动时就取好。替换后把「换到了哪一版」落盘，由新进程认领。
 - 远程 IM 通道的协议细节、推送凭据与各通道分工，见 [消息通道的协议与推送](docs/decisions/im-channels.md)。跨通道的硬约束：
   - 通道实现 `imbot.Sender` 并把入站消息归一化成 `imbot.Message`。通道无关的部分（分发、命令、会话绑定、确认代理、通道路由）一律在 `internal/imbot`，不在插件里各写一份。
   - 协议层（鉴权、收发、错误码、分段、格式降级、推送凭据）留在插件侧。
   - `Config.Allow` 为 nil 表示**一律拒绝**。
   - `Push` 必须如实报告「有没有真的交给平台」。
-  - 九个通道都实现 `TurnObserver`：后台轮次（`Origin` 非空且非自身）落在绑定会话上时，把助手最终文本推给绑定用户；前台轮次与自己发起的轮次不推。
+  - 九个通道都实现 `TurnObserver`：后台轮次（`Origin` 非空，且不是通道发起的，即 `imbot.IsChannel(ev.Origin)` 为假）落在绑定会话上时，把助手最终文本推给绑定用户。前台轮次、自己发起的轮次与另一条通道发起的轮次都不推，否则两条通道绑同一会话时会互相回推。
 - 共享基础设施 `internal/cue`（开口理由）、`internal/availability`（忙碌状态）、`internal/clock`（现在几点）的约束，见 [共享公告板与时钟](docs/decisions/coordination-boards.md)。要点：cue 存事件、消费即清、必须带过期时刻；availability 存状态、查询不清；clock 跟着 context 走，**耗时仍用真实时间**。
 
 ## 版本与发布约定

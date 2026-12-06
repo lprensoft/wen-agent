@@ -5,6 +5,8 @@
 > 本篇迁出自 `CLAUDE.md`，原文未改。它记的是对应约束的**来历与判据**；约束本身以 `CLAUDE.md` 为准。两边若不一致，以 `CLAUDE.md` 为准，并回来更新这一篇。
 >
 > 范围：九个消息通道的协议细节、通道与骨架的分工、后台推送与飞书 / Lark 的例外
+>
+> **更正（2026-12-06）**：下面原文「后台轮次（`Origin` 非空且非自身）」的判据漏了通道来源。实际判据还要排除由通道发起的轮次（`imbot.IsChannel(ev.Origin)`），否则两条通道绑同一会话时会互相回推。
 
 远程 IM 通道目前是**九个插件、八套协议实现**：`qq_bot`（QQ 官方开放平台，WebSocket 网关）、`wechat_bot`（微信官方 ClawBot 插件，iLink HTTP 长轮询，扫码绑定走「插件操作入口」）、`feishu_bot` 与 `lark_bot`（飞书 / Lark，同一套实现的两次实例化）、`telegram_bot`（Bot API，HTTP 长轮询）、`discord_bot`（Discord Bot API，Gateway WebSocket 收私信、REST 发送）、`wecom_bot`（企业微信智能机器人，WebSocket 长连接，BotID + Secret 订阅，收单聊并主动推送）、`dingtalk_bot`（钉钉企业内部应用机器人，Stream 长连接收单聊，OpenAPI `batchSend` 发消息与推送，应用 AccessToken + robotCode）、`slack_bot`（Slack Socket Mode，App-Level Token 调 `apps.connections.open` 收 `message.im`，Bot Token 走 `chat.postMessage`；App Home 的 Messages 页必须打开）。企业微信没有可回带的 message_id：回复要透传回调的 `req_id`（24 小时内有效），普通回复用 `stream` 消息（`finish=true`，每段一个 `stream.id`，超长分段与「像人一样发消息」的多条回复由此各成一个气泡）；入站消息先进插件级 FIFO、由独立分发协程按到达顺序处理（读循环只收帧与回执），回执超时或等待被取消的 `req_id` 不再复用、后续段落改走主动推送（否则迟到的回执会被当成下一段的回执）；后台轮次走 `aibot_send_msg` 主动推送（单聊 `chatid` 就是 userid，前提是用户先说过话）；心跳是每 30 秒一条 `ping`，同一个机器人同时只允许一条长连接。钉钉的 Stream 帧要回带相同 `messageId` 的 ack，入站去重也用它；回调里的 `sessionWebhook` 只有约 30 秒有效期，回复与主动推送统一走 `batchSend`（主动推送要求用户先发过消息），单条按 3600 字节 / 1800 字分段。Slack 的每个 envelope 要回 `envelope_id` ack，`disconnect`（warning / refresh_requested / link_disabled）按正常断线重连；标准 markdown 会降级成 Slack mrkdwn，文本里的 `<@…>` 等控制序列会被转义，纯文本模式关闭 `mrkdwn` 解析；斜杠命令走 `slash_commands` 信封（只注册 `/wen`，子命令映射到骨架命令，避免占用 Slack 内置的 `/status`；骨架的帮助与确认文案通过 `CommandDisplay` 显示成 `/wen …` 的实际入口），入站文本先还原 Slack 的 `&amp;` / `&lt;` / `&gt;` 与 `<url|label>`、`<@…>` 格式，读循环用 ping/pong 与失活读超时触发重连。
 
@@ -17,4 +19,3 @@
 **同一套协议的不同租户域做成两个插件**（`feishu_bot` / `lark_bot`），判据是「凭证不通用且要能同时连」：飞书与 Lark 的接口、事件、SDK 完全一致，但国际版应用不能用于中国版，open_id 也是两套；一个插件只能存一份凭证就只能连一边。协议代码只写一遍，差异集中在 `larkbot.variant`（插件名、默认域、开发者后台地址、文案里的产品名），插件名不同意味着 `StateDir` 不同，白名单与会话绑定天然隔离。域**不做成配置项**——能在界面上改就等于允许「飞书插件连 Lark」，那是个必然失败的组合。以后再来一条 IM 时按这条判据决定合还是分。
 
 飞书的收消息是唯一一处「协议层不自己写」的例外：长连接的线格式是 protobuf 私有协议，官方不公开，只能用 `github.com/larksuite/oapi-sdk-go/v3` 的 `ws` 包（好处是本机就能收事件，不需要公网地址）。发消息仍是手写 HTTP。SDK 回调带进来的 ctx 属于那一次事件投递，**不能拿去跑轮次**，要用插件自己的 ctx。
-
