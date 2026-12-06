@@ -1,5 +1,7 @@
 # Wen Agent 项目约定
 
+本文件只放**约束**与**查阅入口**。每条约束的来历、判据与踩过的坑，在 `docs/decisions/` 里有完整记录（下面标了路径）。拿不准「为什么这样定」时先读那一篇，别凭直觉改约束。
+
 ## 提示词规范（硬性要求）
 
 1. **提示词的源语言是中文，发出去的那一份按语言取。** 工具的 Description、参数 Schema、环境块、各插件注入的片段、块名、工具返回文本与面向模型的错误，一律写成中文常量再经 `prompt.T(lang, "键", zh)` 取用（模型侧的语言包是 `internal/prompt`，与界面的 `internal/i18n` 并列，详见「国际化约定」）。中文不进语言包，它既是源语言也是查不到时的兜底，因此中文用户看到的与从前逐字节一致。**不要直接返回一个中文字面量**——那样英文用户会收到一份半中半英的指令，而模型不会报错。
@@ -8,148 +10,117 @@
 
 ## 插件架构约定
 
-核心（agent / session / server / llm）不包含具体工具；工具能力一律通过 `internal/plugin` 的 `Plugin` 接口以插件形式提供，内置插件放 `internal/plugin/builtin/<name>/`，在 `cmd/wen/main.go` 的 `buildPlugins` 注册。插件名限小写字母、数字与下划线（`Register` 强制校验，因为它会被用来拼持久化目录）。`Register` 注册的插件来源为 `builtin`，`RegisterExternal` 为 `external`，界面上以「内置 / 外源」标签区分。插件可通过 `SystemPrompt()` 注入提示词片段（可返回空串不注入），注入位置在环境块之后、用户配置提示词之前。插件可选实现 `Configurable`（`ConfigFields() []ConfigField`）声明可配置项，Web UI 设置页据此在插件卡片上显示齿轮按钮并生成配置表单；字段类型有 `int` / `bool` / `string` / `select` / `text`（多行，渲染成 textarea）；保存时由 `Manager.SetConfig` 校验、重新 `Init` 使其立即生效。
+- 核心（agent / session / server / llm）不含具体工具。能力一律经 `internal/plugin` 的 `Plugin` 接口以插件提供，内置插件放 `internal/plugin/builtin/<name>/`，在 `cmd/wen/main.go` 的 `buildPlugins` 注册。插件名限小写字母、数字与下划线（`Register` 强制校验，它会用来拼持久化目录）。`Register` 来源为 `builtin`，`RegisterExternal` 为 `external`。
+- `SystemPrompt()` 可返回空串。注入位置在环境块之后、用户配置提示词之前。契约是**廉价、无副作用、整轮逐字节一致**（见「上下文分层约定」）。
+- `Configurable`（`ConfigFields()`）声明配置项，字段类型为 `int` / `bool` / `string` / `select` / `text`。保存经 `Manager.SetConfig` 校验并重新 `Init`。
+- **插件的开关与配置只有一个来源**：`<配置目录>/plugins.state.json`（0600，设置页维护）。config.yaml 不再支持 `plugins:` 段，残留的由 `config.warnLegacyPlugins` 提示一句后忽略。`buildPlugins` 只给状态文件**不存在时**的初值（默认启用，`defaultOffPlugins` 除外）。初值的 `Config` 一律留空，插件自己声明的默认值就是初值。没存过值时生效的是哪一份，由 `Manager.applyCfg` 按进程语言解析（见「国际化约定」）。`defaultOffPlugins` 的三类理由与角色演绎组为何不在表里，见 [插件核心边界与配置](docs/decisions/plugin-core.md)。
+- `NormalizeConfig` 的空串语义按类型区分：数值 / 开关 / 单选的空输入表示「用默认值」；`string` / `text` 的空串是合法取值，否则清空文本框后默认值会长回来。
+- `Categorized`（`Category()`）只影响设置页分节展示。组序与组内顺序仍由注册顺序决定，不为展示而改。
+- **依赖方向同时约束提示词**：插件的提示词只能引用它所依赖的插件的块名。需要划清两个插件的地盘时，把话写在依赖方那一侧，单向即可。
+- 依赖（`Requires`）是硬性的：依赖未满足时拒绝启用（校验在 `Init` **之前**）；被依赖者无法在依赖方仍启用时关闭。依赖校验由 `Manager.Resolve()` 在**全部 `Register` 之后**统一做，并检出依赖环。强制关闭记在 `entry.forcedOff`，不直接改 `enabled`。冲突（`Conflicts`）只告警不阻止。
+- **插件之间的直接 Go 依赖只在三条同时满足时允许**：只读、接口窄到只答一个问题、双方用 `Requires` 绑定启用状态。先例是 `people.Lookup`。超出这三条的需求回到共享基础设施或核心通用机制。
+- **核心对插件的回调一律在锁外进行**，每次调用过 `safely` 兜住 panic。例外只有 `Init` 与依赖/冲突推算，两者留在锁内：因此 `Init` 内不得反向调用 `Manager`，`Requires` / `Conflicts` 必须是静态声明。
+- **加进核心的必须是通用机制，不是具体功能。** 已有的 29 处扩展点与各自的约束见 [插件核心边界与配置](docs/decisions/plugin-core.md)；新增一处要过同一判据。核心代码里不得出现下列概念：「记忆」「检索」「召回」「人格」「场景」「现场」「持有物」「人物」「日程」「关系」「心里话」「天气」「身体」「健康」「心情」「文风」「危险命令」「心跳」「定时」「技能」「QQ」「微信」「飞书」「Lark」「Telegram」或「更新」。
+- 核心扩展点的硬约束（序号与 [插件核心边界与配置](docs/decisions/plugin-core.md) 一致；判据与理由在那一篇）：
+  1. `StateDir`：为空则 `Init` 拒绝启用，不退化到进程目录。
+  2. `Sessions` / `SessionDir`：按最窄的一档取。
+  3. `Complete`：nil 表示降级；只放低频路径。
+  4. `CompactObserver`：在删历史**之前**广播；error 只记日志。
+  5. 可见域：见「可见域约定」。
+  6. `Requires` / `Conflicts`：必须静态声明；依赖未满足拒绝启用，不做级联关闭。
+  7. 操作确认：见「操作确认约定」。
+  8. 插件发起轮次：见「插件发起轮次约定」。
+  9. `Stoppable`：锁外调用；只做取消与有界等待，不等整轮对话。
+  10. `TurnObserver` / `SessionIdleObserver`：收尾的同步路径，必须快速返回；`OnTurnEnd` 仍在锁内。
+  11. `WithInteractive` / `Meta.LastActiveAt`：只有真人在对面的轮次标记。
+  12. `InitContext.Status` / `CompactLoad()`：压缩触发比例直接用它，不在插件里另抄阈值。
+  13. `WithTurnNotes`：只送工具名，不送参数与结果。
+  14. `Actionable`：`Token` 只认它指的那一个；`Detail` 只放事实；`StartAction` 立即返回，长流程放后台并带超时。
+  15. `StatusReporter`：不得在 `StatusLines` 里回调 `InitContext.Status`（无限递归）；不在 `Init` 内查状态。
+  16. `InitContext.Notice`：永不进模型上下文、不进摘要；`AppendNotice` 刻意不取轮次锁。
+  17. `WithActionValues`：必须在 `StartAction` 内同步取出（ctx 属于那个 HTTP 请求）。
+  18. `FailureTranslator`：按逆注册序征询；只在真人在场的轮次尝试；配置类错误（`llm.IsConfigError`）必须放行原样报出。
+  19. `NoticeObserver`：只推插件后台工作的注记；前台旁注、带可见域标签的、通道自己发的一律不推。
+  20. `CompactPrompter`：与 `SystemPrompt` 同契约；按域压缩时每组各调一次。
+  21. `DayReporter`：不得在实现里回调 `InitContext.DayFacts`（无限递归）；答不上返回 nil。
+  22. `InitContext.Lang`：插件在 `Init` 里存下，此后提示词、工具描述、状态行、注记与日志都按它取。
+  23. `WithReplyPreview`：送的是当前响应的全文而非增量；回调必须立即返回；转投的回复不预览。
+  24. `StateReporter`：只读、不写盘、不调模型、不发网络请求，自己加锁；内容绝不进模型上下文。
+  25. `Clock` / `ManualTime` / `BackgroundWorker` / `TurnSettler` 等：`plugin.ErrTurnNotStarted` 时必须回滚为执行而做的状态变更；耗时仍用真实时间。
+  26. `InitContext.Embed`：默认关闭、显式启用；向量必须连同 `Model` 身份存下；向量是可重建的缓存，不是真相。
+  27. `WithSessionID`：前台与后台一视同仁，核心只透传。
+  28. `WithReplyMedia`：图片挂到**下一条** assistant 上；轮次没走完只记日志，不造空消息。
+  29. `StateEditor`：域与行身份只认磁盘上真有的；`pinned` 查询裁掉编辑描述；写入一律走插件自己的 store。
+- 同一协议的不同租户域做成两个插件（`feishu_bot` / `lark_bot`），判据是「凭证不通用且要能同时连」。域**不做成配置项**。
+- 角色成长（`growth`）与程序自更新（`self_update`）的规矩，见 [角色成长与程序自更新](docs/decisions/growth-and-selfupdate.md)。要点：
+  - `growth`：角色设定是用户写的配置，成长只叠在上面一层，批准后的大变化**不写回设定**。两个改动工具只在反思轮次（`plugin.TurnOriginFrom(ctx) == "growth"`）放行。批准只在设置页，不做成模型判断对方答应了。反思落在哪个人格上由那一轮自己认领。
+  - `self_update`：不注入提示词、不提供工具。替换可执行文件后、换上去之前先跑一次新二进制的 `wen version`。重启只调 `runtimeOverrides.Restart` 回调，不由插件自己做。可执行文件路径必须在启动时就取好。替换后把「换到了哪一版」落盘，由新进程认领。
+- 远程 IM 通道的协议细节、推送凭据与各通道分工，见 [消息通道的协议与推送](docs/decisions/im-channels.md)。跨通道的硬约束：
+  - 通道实现 `imbot.Sender` 并把入站消息归一化成 `imbot.Message`。通道无关的部分（分发、命令、会话绑定、确认代理、通道路由）一律在 `internal/imbot`，不在插件里各写一份。
+  - 协议层（鉴权、收发、错误码、分段、格式降级、推送凭据）留在插件侧。
+  - `Config.Allow` 为 nil 表示**一律拒绝**。
+  - `Push` 必须如实报告「有没有真的交给平台」。
+  - 九个通道都实现 `TurnObserver`：后台轮次（`Origin` 非空且非自身）落在绑定会话上时，把助手最终文本推给绑定用户；前台轮次与自己发起的轮次不推。
+- 共享基础设施 `internal/cue`（开口理由）、`internal/availability`（忙碌状态）、`internal/clock`（现在几点）的约束，见 [共享公告板与时钟](docs/decisions/coordination-boards.md)。要点：cue 存事件、消费即清、必须带过期时刻；availability 存状态、查询不清；clock 跟着 context 走，**耗时仍用真实时间**。
 
-**插件的开关与配置只有一个来源**：`<配置目录>/plugins.state.json`（0600，因为里面含插件配置），由设置页维护。config.yaml **不再**支持 `plugins:` 段——两处都能配的时候，哪一份在生效需要记住一条优先级规则，而界面的改动又不回写配置文件，于是文件里的内容会慢慢变成误导；残留的该段由 `config.warnLegacyPlugins` 提示一句后忽略，不报错。`main.go` 的 `buildPlugins` 只给出「状态文件还不存在时」的初值：默认启用，`defaultOffPlugins` 里的除外。那张表现在有三类理由，各自成立——**不配置就没法工作**（dual_persona 没触发词、weather 没城市、phone 没订阅源、九个 IM 通道没凭据、skills 的目录与 bookshelf 的书架是空的），默认打开只会让人以为功能坏了；**无人值守花钱**；**权限过大**（`read_file` 能读任意文件、`exec_command` 能执行任意命令，这两样是「拿它当干活的 Agent」时才要的东西，且能绕过可见域直接读到会话文件与记忆目录，dual_persona 正是为此把它们声明为冲突）。整个角色演绎组**不在**表里：它们从前全在，理由是「依赖默认关闭的 roleplay」，而 roleplay 关着的理由是「没有角色设定就不成其为角色扮演」——那条理由成立，但结论下反了，该做的是给一个默认角色设定，而不是把功能关掉。初值的 `Config` 一律留空，插件自己声明的默认值就是初值，不在注册处重复一遍；**没存过值时生效的是哪一份由 `Manager.applyCfg` 按进程语言解析**，不是插件里的中文常量（见「国际化约定」）。
+## 版本与发布约定
 
-`NormalizeConfig` 的空串语义按类型区分：数值/开关/单选的空输入表示「用默认值」（界面对清空的 number input 提交的就是空串），而 `string` / `text` 的空串是合法取值——否则用户清空文本框后保存会看到默认值又长回来，字段永远清不掉。
-
-插件可选实现 `Categorized`（`Category() string`，`internal/plugin/category.go`）声明功能分组（基础工具 / 记忆与检索 / 角色演绎 / 后台任务 / 消息通道 / 程序维护），设置页据此分节展示；未声明归「其他」。分组只影响展示，组序与组内顺序仍由注册顺序决定——注册顺序承载提示词注入顺序与依赖关系，不为展示而改。程序版本号唯一来源是 `internal/version`（界面左下角、/status 首行、启动日志共用），只用于面向用户的展示，不注入模型上下文。版本号同时编进发布产物：`tools/genwinres` 从它生成 Windows 版本资源（`cmd/wen/resource_windows_*.syso`，随库提交，`go build` 自动链入，exe 属性里可见），同一份资源里还编入程序图标。**品牌图标只有一处图源**：`internal/server/webui/assets/logo-512.png`，`tools/genicon` 由它生成多尺寸 `internal/server/webui/favicon.ico`（随库提交），浏览器标签页与 exe 图标共用这一个文件——分开维护迟早会变成两个不一样的图标。侧栏顶部的横版 Logo 同目录另有明暗两版，靠 CSS 的 `[data-theme]` 切换而非 JS。README 的头图是**另一对**文件（`docs/assets/logo-banner-{light,dark}.png`），不与侧栏那两张共用：侧栏那份要在 56px 高上还看得清，中间的大片留白得收掉，而 README 那份按原图比例铺到 700px 宽；且 `webui/assets/` 是 `go:embed` 进二进制的，一张只给 README 用的大图不该让每个用户都背着。放 `docs/` 还因为发布包只拷 README 与 `docs/`，搁别处包里就是死链。**发布改版本的流程**（顺序是硬的）：功能分支合并进 `main` → 改 `internal/version/version.go` → `go generate ./cmd/wen` 重新生成 .ico 与 .syso（**用 `go.mod` 里写的那个 Go 版本跑**：`GOTOOLCHAIN=go<版本> go generate ./cmd/wen`。PNG 编码器的输出随 Go 版本变，本机 Go 更新时生成的图标字节与 CI 不同，发版流水线的「生成后无 diff」检查就会失败） → 构建验证 → 提交（版本号与生成物必须在同一个提交里，否则 exe 属性里的版本与界面显示会分叉）→ 补 `CHANGELOG.md`（中英两份，见下）单独一个提交 → **在 CHANGELOG 那个提交上**打附注 tag（`git tag -a vX.Y.Z`）→ 推送 main 与 tag。tag 压在最后，是为了让它指向的那次提交自带本版本的更新日志——tag 打在前面的话，检出该 tag 得到的版本里没有它自己那一版的日志。CHANGELOG 的条目扫 `git log --no-merges <上一个 tag>..HEAD` 得到（跳过合并提交，它们与被合并的提交重复），此时新 tag 尚未存在，故取到 HEAD 为止。
-
-推送 tag 之后的事由 `.github/workflows/release.yml` 接手：交叉编译六个平台（windows/linux/darwin × amd64/arm64）、打包、算 SHA256、把 CHANGELOG 里对应版本那一节（中英两半一起）作为正文创建 Release，末尾再拼上两种语言的下载与运行说明。**发布产物的两处形状是自更新的接口，不能随手改**：包名 `wen-<tag>-<goos>-<goarch>.zip|tar.gz` 与那份 `SHA256SUMS.txt`——程序按 `runtime.GOOS/GOARCH` 自己拼出该下哪个包，并只认清单里对应那一行的哈希（清单缺失时拒绝更新而不是跳过校验）。改动命名或去掉清单，等于让所有已装出去的旧版从此更新不了。全部目标从一台 ubuntu 交叉编译——本项目没有 cgo，平台差异靠 `//go:build` 分文件，`.syso` 文件名带 `GOOS_GOARCH` 后缀只在对应目标上链接。它同时把上面那条流程里最容易忘的两步变成硬性检查：**tag 与 `internal/version.Version` 必须一致**，以及 **`go generate ./cmd/wen` 后不能有 diff**（漏跑生成就意味着 exe 属性里的版本与界面显示分叉）。手动触发（workflow_dispatch）时只构建、不发布，产物挂在那次运行下，用来在打 tag 之前验证流水线；勾上发布则出滚动 dev 预发布。**Release 页面上的标题一律英文**——正式版不设 `name`，GitHub 显示 tag 本身（`v0.6.3`）已是中性的；开发版那条显式写 `Development build (rolling)`，因为它是滚动的、位置还不在最上面（force-push 挪 tag 不会让 GitHub 重排列表，它显示的日期会跟着 tag 走、排序位置却停在建立时那一格），标题得自己把「这是什么」说清。workflow 里的 `run:` 跑的是 `bash -e`，判断一律写成 `if`——`[ 条件 ] && 赋值` 在条件不成立时返回 1，会直接中断整个步骤。
-
-`CHANGELOG.md` 按 [Keep a Changelog](https://keepachangelog.com/zh-CN/) 的约定写，几条硬性要求：**按改动类型分组**（新增 / 变更 / 修复 / 移除 / 废弃 / 安全），分组本身在传递「我此前是否受影响」；**一条改动一行、一行一句**：不用分号串两件事，不用破折号补充，不举例，不写「以前……现在……」的对照叙事；**只写「现在是什么」**，为什么归提交信息（约定第 4 条本来就要求写清）、细节归 `docs/`，两处都有地方放，这里不是；**一行以四十字为度**，超了通常不是这条改动大，是掺了理由或并了两条；**只记使用者能感知的变化**，内部重构、测试与依赖调整不进；破坏性变更单列并排在最前。措辞面向使用者而非开发者，不出现接口名、类型名这类词——但**用户看得见的名字不算术语**，`wen config`、`docs/en/`、配置项名与插件名照写，那正是他要去找的东西。往「严谨」收的是叙事，不是把话换成术语：写成「重构 XX 模块」「优化 YY 逻辑」是另一个方向的失败。某一组这一版没有内容就空着，不硬凑——分组本身在传递「我此前是否受影响」，空着比编一条更有信息量。版本标题保留 Keep a Changelog 的方括号写法，但**不维护文件底部的链接定义**——那要求每发一版手工补一行，是整个流程里最容易漏的一步（已经漏过四版），而 compare 链接在 Release 页面本来就有。该文件不设「未发布」区、不由人工逐条维护，全部在打 tag 时从提交范围生成——这一条成立的前提是约定第 4 条（提交信息写清做了什么、为什么），重建的原料由它保证。但**扫出来的提交不能机械转写成条目**：先判断哪些使用者根本感知不到（内部重构、测试、依赖调整）并剔除，再把剩下的改写成使用者的语言。照抄提交标题省事，产出读起来就是提交日志，「任何人都能看懂」正好被牺牲掉。
-
-**每个版本写中英两份，中文在上、英文在下**，同在一个 `## [vX.Y.Z]` 标题之下，两半之间用一条 `---` 隔开。不拆成 `CHANGELOG.en.md`：Release 的正文只有一份，而它正是把这一节原样摘出来的（`release.yml` 的 awk 从 `## [tag]` 读到下一个 `## [`），拆开就得让流水线去拼两个文件，多一处对不上的地方；那条分隔线也是为 Release 页面加的——不隔开的话，「同一批改动的英文版」读起来像是又多了一批改动。英文的分组名用 Keep a Changelog 的原名（Added / Changed / Fixed / Removed / Deprecated / Security），与中文的六个一一对应，条数与顺序也要对上——两边条数不一样时，读的人无从判断是漏译还是真的多了一条。英文同样是**改写而不是逐句直译**，中文里破折号带出的补充在英文里断成独立句，判据与 `README.en.md` 一致。**已经发出去的版本不补英文**：回头翻译既改不了已发布的 Release 正文，又会让 tag 指向的那次提交与仓库里的文件对不上，而 CHANGELOG 的价值正来自「它就是当时发出去的那份」。
-
-插件可选声明 `Dependent`（`Requires() []string`）与 `Conflicting`（`Conflicts() []string`）。依赖是硬性的：依赖未满足时拒绝启用（校验放在 `Init` **之前**，避免产生副作用），被依赖的插件也无法在依赖方仍启用时关闭——拒绝而非级联关闭，因为界面没有确认或提示通道，级联只会表现为「另一个开关自己变灰了」。冲突只告警不阻止。依赖校验必须在**全部 `Register` 之后**由 `Manager.Resolve()` 统一做（register 是逐个进行的，依赖方可能先注册），且要显式检出依赖环。被强制关闭的插件记在 `entry.forcedOff` 而不是直接改 `enabled`：状态文件是全量重写的，直接改会把强制关闭固化成用户意图，依赖恢复后也回不来。
-
-**依赖方向同时约束提示词：插件的提示词只能引用它所依赖的插件的块名。** roleplay 引用 `[长期记忆]`、`[想起来的事]` 是安全的（它 `Requires` memory），反过来 relationship 依赖 roleplay，roleplay 就不能引用 `[关系]`——那句话会在 relationship 被关掉时指向一段不存在的内容，而模型不会报错，只会照着一个空指代往下演。两个插件要互相划清地盘时，**把话写在依赖方那一侧，单向即可**：`relationship` 的判据里说「一次明确表达过的不愿意归记忆的『边界』类」，memory 那边不必回指。同理，需要「谁归谁管」的分工说明时，先问哪一侧的插件一定在场。
-
-给核心加东西时守住一条界线：加进核心的必须是**通用机制**而非具体功能。已有二十九处按此标准放行：
-
-1. `InitContext.StateDir` —— 插件专属持久化目录；
-2. `InitContext.Sessions` —— 会话的只读窄查询（最近活跃的会话、某会话是否还在）；`InitContext.SessionDir` —— 会话目录，只给要读会话**正文**的插件；
-3. `InitContext.Complete` —— 辅助模型调用；
-4. `CompactObserver` —— 压缩前通知；
-5. **可见域**（`Scope` / `ScopeDecider` / `TurnPrompter`，见下节）；
-6. `Requires` / `Conflicts` —— 插件间的依赖与互斥声明；
-7. **操作确认**（`ConfirmFunc` / `WithConfirmer` / `ConfirmerFrom`，见下节）；
-8. **插件发起轮次**（`InitContext.RunTurn` / `NewSession` / `Compact`，见「插件发起轮次约定」）；
-9. `Stoppable` —— 插件停止钩子（禁用、重配、进程退出三处由 Manager 在**锁外**调用）；
-10. `TurnObserver` —— 轮次结束观察（`Manager.NotifyTurnEnd` 逐个 recover 广播）；`SessionIdleObserver` —— 轮次锁**真正释放**后的观察（`Manager.NotifySessionIdle` 在 `Unlock` 之后广播；`OnTurnEnd` 仍在锁内，等会话空出来再重试的后台工作靠它接上）；
-11. **交互标记与会话活跃时间**（`WithInteractive` / `Meta.LastActiveAt`，见「插件发起轮次约定」）；
-12. `InitContext.Status` —— 模型配置与会话用量快照，与 Web UI 的状态命令同源，远端界面（如 QQ 的 /status）据此保持一致输出。快照带着自动压缩的触发点（`CompactAt`），`CompactLoad()` 按与核心自动压缩相同的判据给出「用量占触发点的比例」——`body_sense` 的困意与心跳睡着时的整理都按它判断，别在插件里再抄一份阈值。
-13. **轮次过程通知**（`WithTurnNotes` / `TurnNotesFrom`，`internal/plugin/turn.go`）—— 发起方按需安装回调，核心在每轮模型响应后送出完整思考链与工具名批次（**只有名字**：参数与结果可能载有隐私，转发与否不由核心替接收方决定）；不安装零开销。IM 插件的「展示思考过程 / 展示工具调用」开关（默认都关）据此把过程转发到远端，措辞与 Web UI 对齐（🧠 思考过程 / 🔧 调用工具）。
-14. **插件操作入口**（`Actionable`，`internal/plugin/action.go`）—— 插件声明可在设置页触发的操作（如扫码绑定），状态含说明文字、一张可选 PNG 与一个可选链接原文（PNG 给图形界面、链接给终端界面自渲染成字符二维码，均只经内存下发不落盘）；操作的说明分两半——`Description` 是静态的、可翻译，`Detail` 放运行时事实（目录在哪儿、查到哪一版、装了哪几个），展示时接在译文之后，理由见「国际化约定」；`Actions()` 与 `SystemPrompt()` 同契约（廉价、每次刷新列表都调用），`StartAction` 立即返回、长流程放后台 goroutine 自带超时，进行中重复触发=重新开始。**按钮的含义取决于展示时的内容时**（批准的是说明里那一条提议），插件在 `ActionDef.Token` 里放一个凭据，界面点按钮时原样带回（`POST` 体的 `token`，经 `WithActionToken` / `ActionTokenFrom` 进 ctx），插件只认它指的那一个——按下时重新挑「当前那个」不行，插件自己记「最后一次展示的是哪个」也不行：那是全局的，两个窗口各开一份设置页，一边处理掉 A、刷新出 B，另一边停在 A 上的按钮就成了 B。凭据来自客户端，插件要当不可信输入核对（growth 只认磁盘上真有的域）。界面入口统一在齿轮的配置弹窗内（有操作或有配置项都会出齿轮，卡片上不单独摆按钮），点击操作弹出进展窗盖在配置弹窗之上、**配置弹窗不关**（否则填了一半的内容会丢，「测试」类操作就等于要求先保存）；关闭进展窗只停轮询不打断流程。
-15. **插件状态行**（`StatusReporter`，`internal/plugin/statusline.go`）—— 插件向状态命令贡献一行运行状况（如心跳报当前节奏与下次时机），`Manager.StatusLines(lang)` 按注册顺序只收**启用**插件的非空行（禁用的插件报一行「已停」只是噪声）；与 `SystemPrompt` 同契约（廉价、无副作用）；带 lang 参数是因为它有两种去处——`/api/status` 按请求语言（与 `/api/plugins` 一致），IM 的 `/status` 与 `wen status` 按进程语言；不得在 `StatusLines` 里回头调 `InitContext.Status`（那条路径又会回到 `StatusLines`，是无限递归），也不能在 `Init` 内查状态，那仍是写锁内。措辞由插件自己负责，核心不解释内容；三处输出（Web UI、QQ、微信）统一从 `StatusInfo.PluginLines` / `/api/status` 的 `plugin_lines` 取同一份数据，接在会话行之后。 状态文本的**措辞**同样只有一份：Go 侧在 `internal/statustext`（QQ 与微信共用，此前是两份逐字节相同的复制品，改一处忘一处就会分叉），Web UI 因为跑在浏览器里另有一份（`app.js` 的 `runStatus`），改措辞时两边要一起动，`internal/statustext` 的测试盯着格式，`TestEnglishStatusHasNoChinese` 盯着拼出来的整段里没有汉字。版面按「一行说一件事」压紧：模型与思考深度同行，上下文窗口并进会话那一行——窗口大小单独占一行时，读的人还得自己拿它和用量做除法，而占用比例本来就在旁边。
-16. **会话注记**（`InitContext.Notice`，`internal/agent/notice.go`）—— 插件往一个会话里留一行只给人看的说明（`session.KindNotice`）：落盘、在界面展示，但**永不进入模型上下文**，也不进压缩摘要、不计入 token 估算（与 `KindEphemeral` 正好相反，那个是「给模型看一轮、界面不当用户消息展示」）。存在的理由是后台工作与轮次不同步——插件发起的活儿在轮次收尾之后才跑完，那时 `/api/chat` 的事件流已经关闭，结果只能进日志。标签取自 ctx 的可见域（「在人格 A 的库里记了什么」也属于人格 A），发起方由 Manager 注入。实时送达经 `Agent.SetNoticeSink` → server 的 `noticeHub` → 常驻的 `GET /api/events`（一条流服务所有会话，前端按当前会话筛；订阅者积压就丢，内容已落盘、刷新即补齐）。同一条流还推 `turn` 事件（`Agent.SetTurnSink`：收尾且有内容时与 `SetLastMessage` 一起推；空回复的轮次只通知插件，不标未读）：只带会话 id、时间、发起方与一小段预览，界面据此标未读、在页面不可见时弹桌面通知——带整轮内容会把「随便看一眼列表」变成读完全部消息。`AppendNotice` **刻意不取轮次锁**：工具的 `Execute` 也可能想写一条，而那时本轮正持着锁，取锁就是自锁；代价是与并发压缩的 `Replace` 有极小概率丢一条注记，注记是旁注不是对话内容，丢了不影响任何后续行为。
-17. **操作的草稿配置值**（`WithActionValues` / `ActionValuesFrom` / `ActionValueOr`，`internal/plugin/action.go`）—— 触发插件操作时，把配置弹窗里**尚未保存**的表单值经 ctx 一并交给插件，使「测试」类操作能先验后存（`weather` 测城市能不能解析，同样的形状可用于任何「测试连接」）。走 ctx 而不是给 `StartAction` 加参数，是为了不动已有实现的签名；值未经校验，就是界面原样提交的内容。**必须在 `StartAction` 内同步取出**——ctx 属于那个 HTTP 请求，响应发出后就失效了，而长流程在后台 goroutine 里。
-
-18. **轮次失败转译**（`FailureTranslator`，`internal/plugin/failure.go`）—— 轮次失败时给插件一个把失败转成一句正常回复的机会（roleplay/dual_persona 据此把内容拦截演成角色的走神），核心不知道「拒绝」「拦截」这些概念。单所有者，但征询按**逆注册序**：提示词注入的约定是靠后注册的片段覆盖靠前的（里人格设定「优先于上文的角色设定」），一句台词该由最上层的声音说出——dual_persona 因此先于 roleplay 拿到里人格的轮次。只在真人在场（`WithInteractive`）的轮次尝试：后台轮次没人看，转译白费一次调用，还会把失败伪装成成功、干扰发起方（如心跳）的判断。转译文本以正常助手消息落盘（带本轮可见域标签），**原始错误转入会话注记**，真相不丢；配置类错误（`llm.IsConfigError`：401/403/404）插件必须放行原样报出，那类问题只有看到原文才修得好。
-
-19. **会话注记旁听**（`NoticeObserver`，`internal/plugin/noticeobs.go`）—— 注记落盘并送达 Web 界面之后，由 `Manager.NotifyNotice` 广播给启用插件；IM 通道据此把后台工作的说明（如提炼的记录）按各自的「推送后台通知」开关推给绑定用户（`imbot.Core.PushNotice`），推送本身不产生任何会话记录。只推来源为插件后台工作的注记，四类不推：来源为空的（前台轮次的旁注，如失败转译留下的报错原文——前门为沉浸感藏起的东西不能从边路漏出去）、带可见域标签的（归属拿不准，宁可少推不泄漏）、IM 通道自己发的（给操作者看的旁注，推出去会暴露另一条通道）、路由不归本通道的；也刻意不做转投那套「自动接入唯一用户」。事件携带的是已截断的落盘文本，远端看到的与 Web 界面一字不差。
-
-20. **压缩提示词追加**（`CompactPrompter`，`internal/plugin/compactprompt.go`）—— 插件给压缩摘要的生成提示词追加一段要求（roleplay 据此要求摘要保住关系状态、情绪走向、未了的话头与彼此的称呼），核心只负责拼进去并声明「与基础要求冲突时以追加为准」——基础要求是按任务型对话写的，把「寒暄客套」列为丢弃项，而关系的变化恰恰藏在那些来回里。与 `SystemPrompt` 同契约（廉价、无副作用、不调模型），按域压缩时每组各调一次，ctx 带本组的可见域。摘要保不住的**原文**（最后一处场景、最近几句原话）仍走 `CompactObserver` 的注记，两者分工：一个管「摘要怎么写」，一个管「摘要之外还留什么」。
-
-21. **当日事实**（`DayReporter`，`internal/plugin/dayfact.go`）—— 插件为**某一天**补一句客观事实（weather 据此答那天的天气），`Manager.DayFacts(date)` 按注册顺序汇总启用插件的非空行，`InitContext.DayFacts` 把汇总交给要用的插件（memory 按日收束的日记靠它在正文前加抬头）。与 `StatusReporter` 同一族、同契约（廉价、无副作用、不调模型，且不得在实现里回头调 `InitContext.DayFacts`——那是无限递归）；先例是 `InitContext.Status` 返回的 `PluginLines`，插件早就在经核心的汇总读别家贡献的行。它存在的理由是「三条同时满足」那条规矩挡住了直接依赖：memory 不能 `Requires` weather（weather 又依赖 roleplay，那等于「想让日记里有天气就得打开角色扮演」），于是回到核心的通用机制。核心因此仍然不知道「天气」，也不知道这些行会被拼成一篇日记。**问的人在第二天才来问**，所以答的人要自己留档（weather 存最近 40 天的按日概要，数据是取现况时白带回来的）。
-
-22. **进程语言**（`InitContext.Lang`）—— 这个进程在没有请求可依附时用哪门语言（判定顺序与下发范围见「国际化约定」）。插件在 `Init` 里存下，此后提示词、工具描述、状态行、会话注记与日志都按它取。核心只管透传：它不知道被取走的是提示词还是日志，也不知道插件会不会用。加进核心的理由与其它二十一条同形——几乎每个插件都要，而每个插件自己去猜一遍必然猜出好几种答案。
-
-23. **回复预览**（`WithReplyPreview` / `ReplyPreviewFrom`，`internal/plugin/preview.go`）—— 与第 13 条同形：发起方按需安装回调，核心在模型流式输出时送出**当前这次响应到目前为止的全文**（不是增量：调了工具之后下一次响应从空开始，接收方据此就知道前面那段过渡话作废了，不需要另一个「重置」信号）；不安装零开销。回调在输出的同步路径上，必须立即返回。`imbot` 据此做「边写边显示」（`Config.Preview`，Telegram 的 `sendMessageDraft`）：节流在骨架里做（至多每秒一次、只送最新的一份），最后一次预览必须在正式回复**之前**送完；回复要转投别的通道时不预览——预览出现在这一侧，等于把另一面的话露在这一面。通道的开关默认关：开着就不像真人打字了。QQ 的流式消息没有接：它的流本身就是那条正式消息、已发出的前缀不能改，与工具轮次的「前面那段作废」、QQ 的 markdown 方言转换都对不上。
-
-24. **角色状态**（`StateReporter`，`internal/plugin/state.go`）—— 插件向 Web UI 的「角色状态」页贡献只读快照（记忆索引、今日安排、现场……）。`Manager.State(lang, pinnedOnly)` 按注册顺序只收启用插件的非空块，按 `Category()` 分组，并执行硬上限（单块行数、单插件与总量字节数；超出的行累加进 `More`，整块被丢时置 `Truncated`）。与 `StatusLines` 同契约（廉价、无副作用），另加三条：**只读**（不写盘、不调模型、不发网络请求）、**只给人看**（绝不进入模型上下文、不落会话、不经 IM 转发）、**自己加锁**（会与轮次写入并发）。块带可选的 `Domain` 标签，插件按 `plugin.ReadDomains` 枚举全部域、每域一块；前端据当前会话最后一条真正的消息的域把其它人格折叠起来。块还可声明 `Pinned`（摘要进聊天页顶部那一行「此刻」）、`Collapsed`（默认收起）与 `Global`（不属于任何可见域，如心跳，任何人格下都显示），`PinnedOrder` 决定顶部那一行里的先后；`Manager.State` 的 pinnedOnly 只保留置顶块，插件经 `StateQuery.PinnedOnly` 提前跳过不需要的磁盘读取。行的语义见文件头，核心不知道「记忆」「日程」「现场」这些概念。
-
-25. **可替换时钟与后台工作的人工驱动**（`InitContext.Clock` / `ManualTime`、`BackgroundWorker`、`TurnSettler`、`BackgroundObserver`，`internal/plugin/background.go`）—— 时间与后台调度不再由各插件直接绑死在系统时钟上：`Clock` 非空时插件读它取「现在」；`ManualTime` 为真时插件不得自起定时循环，到点该做什么由评测按虚拟时钟调用 `RunBackground` 同步执行；`TurnSettler.Settle` 在轮次彻底返回后执行 `OnTurnEnd` 登记的工作，并按 `Requires` 做拓扑排序（`growth` 依赖 `memory`，所以记忆先结算、反思才看得到刚落盘的昨日时间线），成环是运行错误。`BackgroundObserver.ObserveBackground` 在每次推进前记录外部状态（心跳据此维护忙碌结束后的缓冲），只观察不排期，查询保持无副作用。`runtimeOverrides` 的 `BeforeTurn` / `AfterTurn` 让评测在 `RunTurn` 入口扣预算；`plugin.ErrTurnNotStarted` 表示「这一轮没有开始」，插件必须回滚为执行而做的状态变更，未执行的待办保持待处理。手动待办不占 WaitGroup，`Stop` 必须正常返回。生产路径全为零值，行为与从前一致；核心仍然不知道「心跳」「日程」「反思」这些概念。
-
-26. **文本向量化**（`InitContext.Embed` / `EmbedModel`，`internal/plugin/embed.go`）—— 把一批文本变成单位向量，核心不知道调用方拿它做什么。服务配置在核心一侧（`models.json` 的 `embedding` 段，设置页「模型」栏目里单独一块），**不是**插件配置：每个要用向量的插件各配一遍，等于把同一份密钥存几处、让用户对「哪些东西发给了谁」失去全局视野。三条不能松：**默认关闭、显式启用**（启用后记忆正文与用户输入会发给第三方，这个决定必须看得见；未启用时 `Embed` 返回 `ErrEmbedUnavailable`，那是常态不是故障，插件静默降级，不记日志不报错）；**向量必须连同身份存下**（`EmbedResult.Model` 随结果交回，而不是另问一次——配置可能在两次调用之间被改掉，另问就会把新身份贴到旧向量上；身份不同的向量不能比，换了模型整份重建）；**向量是可重建的缓存而不是真相**（正文只在原文件里，索引只存「文本哈希 + 向量」，哈希对不上就当没有，任何失败都退回不用向量的做法，并在一段时间内不再请求——它是默认关闭的增强，不能成为对话的故障点）。闭包始终非 nil、每次调用现读配置，设置页保存即生效，不需要重新 Init 任何插件。保存提供商的整档提交不会动 `embedding`（`Store.Save` 沿用已存的值），只有 `SetEmbedding` 能改；密钥留空时**只在服务地址没变时沿用旧值**，否则等于把旧密钥发给另一个主人。召回的三档阈值与 `memory` 里向量索引的细节见 `docs/plugins/memory.md`。
-
-27. **本轮所在会话**（`WithSessionID` / `SessionIDFrom`，`internal/plugin/session.go`）—— 由 Agent 在轮次入口注入，告诉插件「这一轮落在哪个会话上」。后台轮次没有入站消息可依附（心跳、定时任务只知道自己被派到哪个会话），而媒体出口正是靠它找到「这张图该发给谁」。前台与后台一视同仁；核心只透传，不知道被取走的是用来问人、查状态还是投递。
-
-28. **出站媒体**（`WithReplyMedia` / `ReplyMediaFrom`，`internal/plugin/replymedia.go`）—— 与第 7 条同形：核心在轮次入口安装一个 `func(llm.ImagePart) error`，插件把发给对方的图片交给它，由核心落盘、记进会话（`StoredMessage.Media`，只给界面看、绝不进入模型上下文）、并经 `EventMedia` 推给前台界面。图片是在工具执行中发出的，而带 `tool_use` 的 assistant 消息先一步落盘、store 又只追加，因此它挂到**下一条** assistant 上——顺序正好是先图后话；轮次没走完（护栏终止、模型报错）时没有下一条可挂，图片已在通道送出却进不了会话，只记日志（不为此造一条空 assistant 消息——Anthropic 不接受空 content）。`send_image` 据此在后台轮次也可用：**媒体的出口跟着这一轮的文字走，会话本身永远是记录**——前台 IM 轮次回给对面，后台轮次推给绑定了该会话的用户，前台界面轮次没有外部出口（文字走 SSE，图片留在会话与界面）。压缩时引用搬到摘要消息上，否则压一次照片就从会话里消失。
-
-29. **状态修正**（`StateEditor` / `StateEdit` / `StateEditRequest`，`internal/plugin/stateedit.go`）—— `StateReporter` 的契约是只读的；需要主人直接修正状态页上那条记录时，插件另实现这个可选接口：`State()` 在行或块上挂 `Edits`（`Op`、静态已译的 `Label`、按类型声明的 `Fields`、可选的 `Confirm` 与 `Danger`），行身份放 `StateRow.ID`；`Manager.EditState(name, StateEditRequest)` 把界面提交的 {`Domain`, `Section`, `Row`, `Op`, `Values`} **同步**交回插件，由它核对并落盘。几条必须守住的：**`pinned` 查询里裁掉编辑描述与行身份**——顶部那一行只用来瞄一眼，不摆可写入口，也别让每轮都发的请求变大；**域名、行身份与操作都来自客户端，插件只认磁盘上真有的域、只按自己的数据核对行**，绝不拿它们拼路径；**写一律走插件自己的 store 接口**（校验、原子写、目录指纹缓存、向量索引的哈希重算都在那条路上），不直接改文件；**编辑描述计入状态块的字节上限**（字段值可能与行里已有的文本重复），单块至多四个操作、单操作至多八个字段，HTTP 层限 64KB 请求体、十六个值、单值 8KB；核心在锁外调用，panic 转成一条错误而不是吞掉——界面要知道这次改动成没成。它是**人**的修正入口：不经模型、不进上下文、不落会话；growth 的「只在反思轮次里改自己」是模型侧的门禁，人在设置页的修改不受它约束（与「批准只在设置页」同一条理由）。现已接入 people、memory 的索引与日记、scene、belongings、growth、bookshelf、agenda、body_sense、presence、relationship、mood 与 health；其余块按同一契约逐个加即可，不必再动核心。
-
-任何插件都能用，核心不知道「记忆」「检索」「召回」「人格」「场景」「现场」「持有物」「人物」「日程」「关系」「心里话」「天气」「身体」「健康」「心情」「文风」「危险命令」「心跳」「定时」「技能」「QQ」「微信」「飞书」「Lark」「Telegram」或「更新」这回事。
-
-`skills` 是这条界线的一次正例检验：外面那套「技能」（一批用户自己安装的 SKILL.md，模型按需读取）在本项目里不需要核心加任何东西——`StateDir` 拿目录、`SystemPrompt` 常驻一份「名称 + 用途」的清单、工具返回正文，现有契约刚好够用。它的正文之所以走**工具返回值**而不是任何提示词注入，是「上下文分层约定」直接推出来的：按需加载意味着内容会在第 N 轮才出现，落进 system 或 `<本轮状态>` 都会让整段前缀作废，而工具结果是追加进历史的，此后前缀不再变动。它排在角色演绎那组之后，理由与 `memory` 相同（见 `buildPlugins` 的注释）。
-
-**插件之间的直接 Go 依赖只在一种形状下允许**：只读、接口窄到只答一个问题、双方用 `Requires` 绑定启用状态——三条同时满足。先例是 `people.Lookup`（`Known` / `Names`），由 `main.go` 经构造函数交给日程插件校验「和谁」。它不是核心机制，核心仍不知道「人物」；之所以不走 `cue` 那类共享基础设施，是因为那是事件通道，而这里要的是一次同步的查询。替代方案——对方自己读这边的文件，或不校验只靠提示词——都更差：前者把文件格式变成了两个插件的契约，后者正是人物库要解决的问题。超出这三条的需求（写入、宽接口、单向依赖）回到共享基础设施或核心通用机制去想。
-
-**核心对插件的回调一律在锁外进行。** `Manager` 先在锁内快照「实现了某个接口的启用插件」（`enabledAs`），再到锁外逐个调用，每次调用都过 `safely` 兜住 panic（单个插件不该连累整轮对话）。这不是风格偏好：Go 的 `RWMutex` 在有写者排队时会挡住后续所有 `RLock`，读锁一旦跨进插件代码，插件里一次反向调用就会永久卡住——而 `OnCompact` 里有一次真实的模型往返，那把锁会一直握到提炼结束，期间在设置页拨一下开关就足以让整个服务停住。代价是快照与调用之间有个窗口，期间刚被禁用的插件仍会被回调一次，可接受（插件本就要求自行加锁、`Init` 可重入）。例外只有两处，都留在锁内：`Init` 要与开关状态一起原子完成，依赖与冲突的推算要看一致的整张注册表——因此 `Init` 内不得反向调用 `Manager`，`Requires` / `Conflicts` 必须是静态声明。
-
-远程 IM 通道目前是**九个插件、八套协议实现**：`qq_bot`（QQ 官方开放平台，WebSocket 网关）、`wechat_bot`（微信官方 ClawBot 插件，iLink HTTP 长轮询，扫码绑定走「插件操作入口」）、`feishu_bot` 与 `lark_bot`（飞书 / Lark，同一套实现的两次实例化）、`telegram_bot`（Bot API，HTTP 长轮询）、`discord_bot`（Discord Bot API，Gateway WebSocket 收私信、REST 发送）、`wecom_bot`（企业微信智能机器人，WebSocket 长连接，BotID + Secret 订阅，收单聊并主动推送）、`dingtalk_bot`（钉钉企业内部应用机器人，Stream 长连接收单聊，OpenAPI `batchSend` 发消息与推送，应用 AccessToken + robotCode）、`slack_bot`（Slack Socket Mode，App-Level Token 调 `apps.connections.open` 收 `message.im`，Bot Token 走 `chat.postMessage`；App Home 的 Messages 页必须打开）。企业微信没有可回带的 message_id：回复要透传回调的 `req_id`（24 小时内有效），普通回复用 `stream` 消息（`finish=true`，每段一个 `stream.id`，超长分段与「像人一样发消息」的多条回复由此各成一个气泡）；入站消息先进插件级 FIFO、由独立分发协程按到达顺序处理（读循环只收帧与回执），回执超时或等待被取消的 `req_id` 不再复用、后续段落改走主动推送（否则迟到的回执会被当成下一段的回执）；后台轮次走 `aibot_send_msg` 主动推送（单聊 `chatid` 就是 userid，前提是用户先说过话）；心跳是每 30 秒一条 `ping`，同一个机器人同时只允许一条长连接。钉钉的 Stream 帧要回带相同 `messageId` 的 ack，入站去重也用它；回调里的 `sessionWebhook` 只有约 30 秒有效期，回复与主动推送统一走 `batchSend`（主动推送要求用户先发过消息），单条按 3600 字节 / 1800 字分段。Slack 的每个 envelope 要回 `envelope_id` ack，`disconnect`（warning / refresh_requested / link_disabled）按正常断线重连；标准 markdown 会降级成 Slack mrkdwn，文本里的 `<@…>` 等控制序列会被转义，纯文本模式关闭 `mrkdwn` 解析；斜杠命令走 `slash_commands` 信封（只注册 `/wen`，子命令映射到骨架命令，避免占用 Slack 内置的 `/status`；骨架的帮助与确认文案通过 `CommandDisplay` 显示成 `/wen …` 的实际入口），入站文本先还原 Slack 的 `&amp;` / `&lt;` / `&gt;` 与 `<url|label>`、`<@…>` 格式，读循环用 ping/pong 与失活读超时触发重连。
-
-**通道无关的部分一律走 `internal/imbot`**，不在插件里各写一份：配置项声明、白名单解析与 `imbot.Config` 组装收在 `imbot.NewCore` / `imbot.ParseWhitelist` / `imbot.ConfirmTimeoutField` / `imbot.OutputFields`，推送凭据的通用存储是 `imbot.PushTargetStore`；入站分发（去重、准入、`/apply` `/deny` 直投确认代理）、命令集 /new /status /compact /help、按用户串行的 worker、会话绑定与持久化（`sessions.json`）、确认代理、`WithInteractive` 与过程通知转发也都在这里。通道只实现 `imbot.Sender`（把一段文本发给某个用户）并把入站消息归一化成 `imbot.Message`。这是补课补出来的：QQ 与微信的确认代理曾是逐行相同的两份，命令层约六成重合——`internal/statustext` 当初正是这么分叉的。
-
-留在插件侧的只有协议层：鉴权、收发、错误码、分段上限与格式降级（markdown 转纯文本共用 `internal/mdtext`）、推送凭据。`Message.ReplyTo` 是通道自定义的回复凭据，骨架不解释内容原样交回 `Sender`（QQ 是 msg_id，微信是 context_token，Telegram / 飞书 / Discord 是 message_id，企业微信是回调的 req_id，钉钉与 Slack 没有可回带的入站凭据、回复走 OpenAPI）。Discord 的 `Message.UserID` 直接用 DM channel ID：一条私信就是一个频道，回复、输入状态与后台推送都发给它。企业微信用 userid：单聊回复透传 `req_id`，主动推送把它当 `chatid`。钉钉用 `senderStaffId` 作为用户标识，回复与推送都把它当 `userIds`。Slack 用 DM channel ID 作为用户标识，回复与推送都发给这个频道。两个可选钩子把通道特有的概念留在通道里：`OnAccepted`（微信记住 context_token）与 `Typing`（微信的输入状态、Telegram 的 sendChatAction、Discord 的 typing endpoint）。`Push` 是主动推送（没有可回带的入站凭据时用），返回值要如实报告「有没有真的交给平台」——微信缺 context_token 时推不出去，转投方据此才知道那段话没送达；Discord 按 DM channel ID 直发，企业微信按 userid 发（用户没先说过话时平台会拒）；钉钉按 senderStaffId 走 `batchSend`，同样要求用户先发过消息；Slack 按 DM channel ID 走 `chat.postMessage`。`Config.Allow` 为 nil 表示**一律拒绝**而不是一律放行——某条通道忘了实现不该变成对全网开放。
-
-九个插件都实现 `TurnObserver`：**后台轮次**（`Origin` 非空且非自身，如心跳、定时任务）落在 IM 绑定的会话上时，把助手最终文本推送给绑定用户——否则结果只进会话文件，远端永远看不到；前台轮次与自己发起的轮次不推（各有回复渠道）。推送凭据各不相同：QQ 走主动消息（无 msg_id，受限容忍）；微信必须回带 context_token，故按用户持久化最近一次入站消息的 token（`tokens.json`，0600），没有 token 的用户只记日志；Telegram、飞书与 Discord 按 chat_id / open_id / DM channel ID 直接发；企业微信按 userid 走 `aibot_send_msg`，同样要求用户先发过消息；钉钉按 senderStaffId 走 `batchSend`，同样要求用户先发过消息；Slack 按 DM channel ID 走 `chat.postMessage`。推送 goroutine 用插件自己的 ctx——广播的 ctx 在发起方轮次结束后立即被取消。
-
-**同一套协议的不同租户域做成两个插件**（`feishu_bot` / `lark_bot`），判据是「凭证不通用且要能同时连」：飞书与 Lark 的接口、事件、SDK 完全一致，但国际版应用不能用于中国版，open_id 也是两套；一个插件只能存一份凭证就只能连一边。协议代码只写一遍，差异集中在 `larkbot.variant`（插件名、默认域、开发者后台地址、文案里的产品名），插件名不同意味着 `StateDir` 不同，白名单与会话绑定天然隔离。域**不做成配置项**——能在界面上改就等于允许「飞书插件连 Lark」，那是个必然失败的组合。以后再来一条 IM 时按这条判据决定合还是分。
-
-**开口理由走 `internal/cue`**：插件间传递「值得主动说的事」的进程级公告板，与 imbot 同级的共享基础设施，核心不知道它。产生方按**事件**（转变）投递而不是按状态投递——状态本来就有每轮注入的通道，转变才是「值得现在说」的事；同 (Source, Key) 幂等覆盖，必须带过期时刻（「刚下起雨」两小时后说出口就是错的）。心跳是消费方：有理由待说时下一拍提前到最快间隔（按 `LastActive` 选中的目标会话的可见域判断，可见域按会话各存一份——并发会话按结束顺序回调，全局一份会被先开始后结束的会话盖掉；只在动态节奏下提前，暂停仍压过一切——睡着的人不为一场雨叫醒），理由在可见域裁决之后、按目标轮次可读的域领取，随该轮状态块交给模型，别的域的留在公告板上，说不说、怎么说归模型；轮次失败时放回公告板。公告板刻意不落盘：检测状态的权威在产生方自己的持久化里，重启丢掉的只是「尚未说出口的那一句」，仍然成立的理由会被产生方的下一次检测重新发现。
-
-**忙碌状态走 `internal/availability`**：与 cue 同级的第二块公告板，同样只在内存、核心不知道它。两者存的东西不同：cue 存**事件**（「刚下起雨」），消费即清、按 (Source, Key) 幂等；availability 存**状态**（「在图书馆查资料，重忙，到 16:30」），查询不清、每个写入方只有一条，靠 `Until` 自然过期——「空闲」用 `Clear` 表达，不占记录。写入方是 `agenda`（活动标为进行中时 `Set`，做完、跳过、取消、重排或到点时 `Clear`；与对方一起的活动不写，正和对方在一起不存在「不回对方消息」）与 `heartbeat`（自己睡下时写一条带 `Sleeping` 的「不回」，醒来、被叫醒、插件停掉时撤掉；只是对方不在的暂停不写），读取方是心跳、消息通道与小手机（`phone` 到点时不闲就不刷）——只改时序，「在忙」本身仍由模型按 `[今日安排]` 自己说。心跳在重忙或不回时把下一拍压到 `Until` 之后再留几分钟（避开日程收尾那一轮），读的时候用 `CurrentExcept` 排除自己，否则醒来那一拍会被自己的睡眠压后。消息通道开着「忙时晚点回」时把普通消息扣住（`internal/imbot/hold.go`）：重忙最多扣十分钟、不回扣到忙完、睡着攒到「多久被吵醒」，一律不超过平台的被动回复窗口（QQ 留出一轮的余量），命令不扣；扣着的消息**落盘**（`held.json`，重启按原到达时刻接着算——只放内存一次重启就会悄悄吞掉对方的话），放行那一轮注入一行「对方的消息是多久前发来的、那时你在做什么」。Web UI 不延后：它是操作台。**订阅是多路的**（`Subscribe`，不是 cue 那样的单槽位），而回调可能在写入方持锁时被调用（心跳就在持锁时宣布睡着），所以订阅回调一律只往自己的叫醒通道里投一下、不取任何锁。不落盘的理由与 cue 相同：权威在写入方自己的持久化里，`agenda` 重启后从当天表里「进行中且还没到点」的项重建，公告板自己不需要回答「重启后这条还算数吗」。
-
-**时间走 `internal/clock`**：与 cue 同级的共享基础设施，核心不知道它。插件与 agent 的「现在几点」（消息时间戳、日界线、衰减、两条消息之间的间隔）一律读 `clock.Now(ctx)`，缺省是系统时间，评测用 `clock.Manual` 换一条自己推进的时间线；**耗时仍用真实时间**——推进八小时是「这一天过去了」，不是「这次调用跑了八小时」，拿虚拟钟去量耗时会把计时全算错。钟放在 context 而不是全局变量，是因为同一条时间线要同时被 agent 落盘、插件提示词与工具看见，而全局钟会让同进程的评测与真实对话互相影响。没有 ctx 的路径（后台循环、状态行）继续用系统时间；日程与身体感知自带一个可替换的钟（测试用），取值规则是 ctx 里的钟优先、插件自己的兜底，生产里两者都是系统时间。状态页那条链路用 `StateQuery.Now()`（核心经 `NewStateQuery` 统一填时刻，零值时退回系统时间）。新增读时间的插件接口时，先想清楚它属于「现在几点」还是「过了多久」。
-
-**角色成长**（`growth`）有三条不能松的规矩。**根不改写**：角色设定与台词样例是用户写的配置，成长只是叠在上面的一层（按可见域存在插件自己的目录里），批准后的大变化也不写回设定——写回就分不清哪些是用户写的、哪些是长出来的。**只在反思轮次里变**：两个改动工具按轮次发起方（`plugin.TurnOriginFrom(ctx) == "growth"`，由 Manager 注入、伪造不了）放行，平常聊天与别的后台轮次一律拒绝——随手改自己正是漂移的来路，门禁不能只是提示词里的一句话。**批准只在设置页**：不要做成「角色在对话里问一句、模型判断对方答应了」，那等于模型自己批准自己；「同一时间只有一条在等」正好让批准与驳回是两个静态的操作，那一条的原文放在 `Detail` 里、身份（域与编号）放在 `Token` 里，按下时只处理凭据指的那一条。另有一条实现上的：**反思落在哪个人格上由那一轮自己认领**——成长清单不拼进输入，而是由 `TurnPrompt` 在 Agent 裁决人格之后按真正的可见域给出并认领，认领与记账按每次反思的编号（随 ctx 进入那一轮）而不是按会话；触发时与运行时人格可能不同（等待、忙碌重试期间切了人格），同一个会话上也可能同时排着两次反思。
-
-**程序自更新**（`self_update`，`internal/updater` + `internal/plugin/builtin/selfupdate`）是「不给模型任何东西的插件」的第一例：不注入提示词、不提供工具，只用设置页的操作入口、可配置项与状态行三样现成的契约，核心因此不必知道「更新」这回事，用户也能把它整个关掉。**替换正在运行的可执行文件**三个平台只差一处：Linux 与 macOS 能 rename 盖过去（运行中的进程握着旧 inode），Windows 不能覆盖但能改名，于是旧的挪成 `wen.exe.old` 留到下次启动再删。链路上有几处不能省：安装目录可写要在下载**之前**查（装在系统目录的下完十几兆才报错）；下载与解压的落脚点在**可执行文件所在的目录**（跨设备 rename 会失败，且 Windows 的杀软对临时目录里的 exe 格外敏感）；换上去之前**先把新二进制跑一次** `wen version`（校验和过了不代表它在这台机器上起得来）。**重启不是插件自己做的**：它只调一个由 `main.go` 经构造函数交给它的回调（`runtimeOverrides.Restart`），serve 循环收到后走完优雅关闭、松开端口与登记文件，再由 `updater.Relaunch` 交棒——Linux 与 macOS 上 execve 原地换掉映像（PID 不变，systemd 那边看不到一次退出），Windows 只能起新进程再退出。**可执行文件的路径必须在启动时就取好**：Linux 上 `/proc/self/exe` 在文件被替换之后会变成「…… (deleted)」，而自更新做的正是替换它。替换完成后不立刻宣布成功，而是把「换到了哪一版」落盘，等新进程起来按当前版本号认领——界面上那个还在轮询的进展窗因此能从「正在重启」直接接到「已完成」（前端对轮询中断有重试，见 `startPluginAction`）。
-
-飞书的收消息是唯一一处「协议层不自己写」的例外：长连接的线格式是 protobuf 私有协议，官方不公开，只能用 `github.com/larksuite/oapi-sdk-go/v3` 的 `ws` 包（好处是本机就能收事件，不需要公网地址）。发消息仍是手写 HTTP。SDK 回调带进来的 ctx 属于那一次事件投递，**不能拿去跑轮次**，要用插件自己的 ctx。
+- 程序版本号唯一来源是 `internal/version/version.go`，只用于面向用户的展示，**不注入模型上下文**。品牌图标唯一图源是 `internal/server/webui/assets/logo-512.png`（由 `tools/genicon` 生成 `favicon.ico`，与 exe 图标共用）。README 头图是另一对文件 `docs/assets/logo-banner-{light,dark}.png`，不与侧栏 Logo 共用。
+- **发版顺序是硬的**：功能分支合并进 `main` → 改 `internal/version/version.go` → `GOTOOLCHAIN=go<go.mod 里的版本> go generate ./cmd/wen`（生成 .ico 与 .syso；本机 Go 版本不同时字节会变，发版流水线的「生成后无 diff」检查就会失败）→ 构建验证 → 提交（版本号与生成物在**同一个提交**）→ CHANGELOG 单独一个提交 → **在 CHANGELOG 那个提交上**打附注 tag（`git tag -a vX.Y.Z`）→ 推送 main 与 tag。tag 压在最后，是为了让它指向的那次提交自带本版本的更新日志。
+- 发布产物的两处形状是自更新的接口，**不能改**：包名 `wen-<tag>-<goos>-<goarch>.zip|tar.gz`，以及 `SHA256SUMS.txt`（程序只认清单里对应那一行，清单缺失时拒绝更新）。
+- `release.yml` 把两件事做成硬检查：**tag 与 `internal/version.Version` 必须一致**，以及 **`go generate ./cmd/wen` 后不能有 diff**。
+- Release 页面标题一律英文：正式版不设 `name`，开发版显式写 `Development build (rolling)`。workflow 里的 `run:` 跑的是 `bash -e`，判断一律写成 `if`，不写 `[ 条件 ] && 赋值`。
+- CHANGELOG 条目扫 `git log --no-merges <上一个 tag>..HEAD` 生成。**扫出来的提交不能机械转写**：先剔除使用者感知不到的（内部重构、测试、依赖调整），再改写成使用者的语言。
+- `CHANGELOG.md`（Keep a Changelog）的硬性要求：
+  - 按改动类型分组（新增 / 变更 / 修复 / 移除 / 废弃 / 安全）。某组这一版没有内容就空着，不硬凑。
+  - 一条改动一行、一行一句；不用分号串两件事，不用破折号补充，不举例，不写「以前……现在……」的对照叙事。
+  - 只写「现在是什么」。一行约四十字，超了通常是掺了理由或并了两条。
+  - 只记使用者能感知的变化；破坏性变更单列并排在最前。措辞面向使用者，但配置项名、插件名、`wen config`、`docs/en/` 这类用户看得见的名字照写。
+  - 版本标题保留 `## [vX.Y.Z]`，**不维护文件底部的链接定义**。
+  - 每个版本写中英两份，中文在上、英文在下，同在一个标题之下，中间用一条 `---` 隔开，不拆文件。英文分组名用 Keep a Changelog 原名，与中文一一对应，条数与顺序对齐。英文是改写而非逐句直译。
+  - **已发布的版本不补英文。**
+- 理由与历史事故见 [发布流程与 CHANGELOG 写作](docs/decisions/release-process.md)。
 
 ## 插件持久化与生命周期约定
 
-需要落盘的插件用 `InitContext.StateDir` = `<配置目录>/plugins/<插件名>/`（由 `Manager.initCtxFor` 从 `statePath` 推导，目录可能不存在需自行创建）。该字段为空表示没有可用的持久化位置，插件应在 `Init` 中返回错误拒绝启用，**不要**退化到写进程当前目录。`plugins/` 已在 `.gitignore` 中。要读会话数据分两档，**按需要的最窄那一档取**：只想知道「该落在哪个会话上」或「记下的会话还在不在」，用 `InitContext.Sessions`（`SessionQuery`：`LastActive` / `LastInteraction` / `Exists`）；真要读会话**正文**（检索、归档）才用 `SessionDir`。目录是个读写路径，为回答一个布尔值把全部对话的读写权限交出去不划算——心跳、定时任务与两个 IM 插件从前都是这么拿的。写入一律走 `StateDir`。
-
-「最近活跃的会话」的判定规则（按 `LastActiveAt` 排序，旧会话缺该字段时回落 `CreatedAt`）归核心，不要在插件里各写一份——心跳与定时任务曾经就是两份逐行相同的复制品。注意 `LastActive` 与 `LastInteraction` 问的不是同一件事：前者挑会话，后者只答「上一次有人来过是什么时候」，把刚创建的空会话当成「有人来过」会让空闲衰减永不触发。
-
-`InitContext.Complete` 让插件用当前模型做一次一问一答（不带工具、不启用思考、不写会话），由 `Agent.Complete` 实现。它在 Agent 建好之前就要传进 `buildPlugins`，故 `main.go` 用闭包延迟取值。为 nil 表示当前不可用，插件应降级而不是崩掉；每次调用都是真实开销，只放在低频且信息即将丢失的路径上。「低频」是硬要求：心跳曾用它在**每一轮真人对话结束后**判定聊天热度，只为换回「加快/放缓/保持」三个词，于是用户每发一条消息都要多付一次模型调用——那件事后来改成了给模型一个工具（`set_heartbeat_interval`），模型在对话里自己定下次开口的时机，每轮零额外开销且粒度更细。**能让模型顺手用工具表达的，不要另起一次调用去问它。**
-
-`CompactObserver.OnCompact(ctx, CompactEvent) (note string, err error)` 在 `compact` 用 `store.Replace` 物理删除历史**之前**由 `Manager.NotifyCompact` **广播给所有订阅者**（自动与手动压缩共用一个调用点）：`memory` 借此提炼长期记忆，`session_search` 借此归档原文，`roleplay` 借此保住最后一处场景演绎，各管各的领域。返回的注记由核心追加到摘要消息末尾，因此只落进该会话的历史。插件返回 error 只记日志不阻断压缩：压缩是上下文溢出时的保底手段，不能被插件卡住。历史带可见域标签时按标签分组，每组一次事件，`CompactEvent.Scope` 给出本组的标签。
-
-**定时类状态记「上一次发生的时刻」，不记「还剩多久」。** 进程内的定时器只是执行手段，不是状态载体——它随进程消失，于是重启就把倒计时清零重算，重启比周期更频繁时那件事一次都不会发生（心跳曾经如此：只存了间隔，没存上次心跳时刻）。存了时刻之后，下一次由「时刻 + 周期」推算，重启天然延续；已经过期就补一次，但要给一个启动宽限期，别在服务刚起来的那一秒就动作。同理，带时效的缓存要连同取得时刻一起落盘（天气的观测），否则重启既产生数据空窗，又白打一次外部接口。按轮数累计的缓冲同理（`memory` 的提炼窗口）：只在内存里攒，重启就归零，「每 N 轮做一次」在重启比 N 轮更频繁时永远走不完。`scheduler` 的 `LastRun`、`mood` 的 `Updated` 是这条的既有实现，新写这类插件时照着来。另注：每轮都起 goroutine 写盘时，它们的完成顺序不保证，必须串行化并丢弃过期快照，否则晚到的旧内容会盖掉新进展。
-
-压缩这个时机上要做的事必须**当场做完**，不能靠提示模型"稍后自己处理"：自动压缩无人值守触发、历史随即被物理删除，而"稍后"可能永远不会到来（会话可能就此结束）。
-
-注意 `Init` 可能在运行时被反复调用（`SetConfig` 会重新 `Init`），此时可能有 in-flight 的 `Execute` 正在读插件字段——有状态的插件必须自己加锁，不要照抄现有几个内置插件在 `Init` 里裸写字段的写法。
-
-插件向 system 消息注入的内容会随**每一轮** LLM 调用重复发送（`trimToBudget` 永不裁 `msgs[0]`），且计入自动压缩的判据。因此体量会增长的注入内容必须有硬上限，超限时降级要保住"存在性"信息而不是整条丢弃。
+- 落盘插件用 `InitContext.StateDir`（`<配置目录>/plugins/<插件名>/`，目录可能不存在，需自建）。为空则 `Init` 报错拒绝启用，**不要**退化到进程当前目录。写入一律走 `StateDir`。
+- 读会话数据按**最窄的一档**取：只想知道「该落在哪个会话」或「记下的会话还在不在」，用 `InitContext.Sessions`（`LastActive` / `LastInteraction` / `Exists`）；真要读会话正文（检索、归档）才用 `SessionDir`。
+- 「最近活跃会话」的判定归核心（按 `LastActiveAt`，缺字段回落 `CreatedAt`），不要在插件里各写一份。`LastActive` 挑会话，`LastInteraction` 只答「上次有人来过是什么时候」，两者不能混用。
+- `InitContext.Complete` 与 `RunTurn` 都是真实模型开销，只放在低频且信息即将丢失的路径上。**能让模型顺手用工具表达的，不要另起一次调用去问它。**
+- `CompactObserver.OnCompact` 在 `store.Replace` 物理删历史**之前**由 `Manager.NotifyCompact` 广播。返回的注记追加到摘要末尾；返回 error 只记日志，不阻断压缩。压缩时要做的事必须**当场做完**，不能靠提示模型「稍后自己处理」，因为「稍后」可能永远不会到来。
+- **定时类状态记「上一次发生的时刻」，不记「还剩多久」**。进程内定时器随进程消失，重启会把倒计时清零。带时效的缓存（如天气观测）连同取得时刻落盘；按轮数累计的缓冲同样落盘。新写这类插件照 `scheduler` 的 `LastRun` 与 `mood` 的 `Updated`。每轮起 goroutine 写盘的，必须串行化并丢弃过期快照。
+- `Init` 可能在运行时被反复调用（`SetConfig` 会重新 `Init`），此时可能有 in-flight 的 `Execute` 在读插件字段。有状态的插件**必须自己加锁**，不要照抄裸写字段的写法。
+- 注入 system 的内容每轮都会重发，且计入自动压缩判据。体量会增长的注入必须有硬上限，超限时保住「存在性」信息，不整条丢弃。
+- 理由与细节见 [插件持久化与发起轮次](docs/decisions/persistence-and-turns.md)。
 
 ## 插件发起轮次约定
 
-插件能以编程方式跑一轮完整对话：`InitContext.RunTurn`（写会话、带工具、注入 system 提示词，返回助手最终文本）、`NewSession`、`Compact`，均为闭包延迟绑定（`main.go`），nil 表示不可用应降级。`Manager.initCtxFor` 下发 `RunTurn` 时自动注入发起方标记（`WithTurnOrigin(插件名)`），插件无法伪装成前台；发起方随整轮消息落盘到 `StoredMessage.Origin`。
-
-**per-session 轮次锁**（`Agent.turnLocks`）：前台 `Run` / `Compact` 排队；插件的 `RunTurn` / `CompactTurn` 忙时立即返回 `plugin.ErrSessionBusy` **不排队**——后台任务堆在锁上只会在解锁瞬间连环轰炸会话，跳过等下个周期才是对的。这把锁同时根治并发轮次交错写历史与压缩 `Replace` 覆盖并发 `Append` 的丢消息竞态。
-
-**交互标记**：真人在对面的轮次（Web UI 的 chat handler、QQ 等远程 IM 插件）用 `WithInteractive(ctx)` 标记，核心只在此时更新 `Meta.LastActiveAt`。「最近活跃会话」按它判定（缺字段回落 `CreatedAt`，查询逻辑放插件侧）；机器自发的轮次（心跳、定时任务）不标记，否则以最近活跃会话为落点的后台功能会自我续命。
-
-机器注入的提示词（如心跳）用 `WithEphemeralInput(ctx)` 标记为**一次性输入**：只在当轮发给模型，落盘带 `Kind=ephemeral`（审计与界面提示仍在），后续轮次的上下文、压缩摘要、会话标题都不含它，Web UI 渲染成一行来源提示而非用户气泡；助手的回复照常保留。抽掉 user 消息后 Anthropic 侧可能出现连续 assistant，其组装层本就合并同角色消息，安全。
-
-后台轮次**不注入 confirmer**，execcmd 的「拿不到答复=拒绝」正是无人值守想要的默认；要接入远程确认（如 QQ 的 /apply //deny）由发起方插件自己 `WithConfirmer`。起 goroutine 的插件必须实现 `Stoppable`（只做取消 + 有界等待，不得等整轮对话），并保证 `Init` 可重入（先停旧循环再起新的）。`TurnObserver.OnTurnEnd` 在轮次收尾的同步路径上广播，实现必须快速返回，耗时工作自行开 goroutine。
+- `InitContext.RunTurn` / `NewSession` / `Compact` 为闭包延迟绑定，nil 表示不可用，应降级。`Manager.initCtxFor` 下发 `RunTurn` 时自动注入发起方标记（`WithTurnOrigin`），插件伪装不了前台；发起方随整轮消息落盘到 `StoredMessage.Origin`。
+- **per-session 轮次锁**：前台 `Run` / `Compact` 排队；插件的 `RunTurn` / `CompactTurn` 忙时立即返回 `plugin.ErrSessionBusy`，**不排队**。后台任务堆在锁上只会在解锁瞬间连环轰炸会话。
+- **交互标记**：真人在对面的轮次（Web UI chat、远程 IM）用 `WithInteractive(ctx)`，核心只在此时更新 `Meta.LastActiveAt`。机器自发的轮次（心跳、定时任务）**不标记**，否则以最近活跃会话为落点的后台功能会自我续命。
+- 机器注入的提示词用 `WithEphemeralInput(ctx)` 标记为**一次性输入**：只在当轮发给模型，落盘带 `Kind=ephemeral`；后续上下文、压缩摘要、会话标题都不含它。
+- **后台轮次不注入 confirmer**，拿不到答复即拒绝。要接入远程确认的，由发起方插件自己 `WithConfirmer`。
+- 起 goroutine 的插件必须实现 `Stoppable`（只做取消 + 有界等待，不等整轮对话），并保证 `Init` 可重入。`TurnObserver.OnTurnEnd` 在收尾的同步路径上广播，实现必须快速返回。
+- 理由见 [插件持久化与发起轮次](docs/decisions/persistence-and-turns.md)。
 
 ## 可见域约定
 
-同一会话内的消息可以分区，使一部分内容对某些轮次不可见（`internal/plugin/scope.go`）。**标签的语义完全由插件定义**，核心只做三件事：给消息打标签、按标签过滤历史、按标签分组压缩——它不知道"人格"这回事。约定 **空标签始终对所有域可见**：升级前无标签的历史因此继续可用，"共享"也不需要任何插件参与就成立。
-
-分两阶段：`ScopeDecider.DecideScope` 先定域，`TurnPrompter.TurnPrompt` 再按已定的域注入一次性提示词（不落盘，注入位置见「上下文分层约定」：随 `<本轮状态>` 走在历史之后，不进 system）。之所以分开，是因为 `memory` 要按可读域过滤记忆索引，而域由 `dual_persona` 裁决，单阶段广播里两者无序。可见域是**单所有者**机制：按注册顺序第一个返回非零 `Scope` 的插件胜出，不做多插件合并（`Write` 来自一个插件而 `Read` 来自另一个是无法推理的组合）。
-
-**不要改 `SystemPrompt()` 的签名**：它的契约是廉价、无副作用、随时可调（`Manager.List` 会对**禁用**的插件也调用它），需要会话上下文的内容一律走 `TurnPrompt`。`memory` 的记忆索引就是按这条从 `SystemPrompt` 挪走的。
-
-几条实现上必须守住的规则：
-
-- **可见域一轮只裁决一次**，随后全程从 `ctx` 取（`plugin.ScopeFrom`）。若在工具执行阶段再裁一次，同一轮的 assistant 与 tool 结果可能落到不同标签，`tool_use` / `tool_result` 会被永久拆散。
-- **标签按整轮统一分配**，过滤因此是整轮粒度的，工具调用与其结果同去同留。`agent.sanitizeSequence` 兜住不变量被破坏的情况（外部改过 jsonl、进程中途被杀）。
-- `Scope.Write` 会被插件拿去拼持久化目录，故按插件名的字符集校验，不合规的裁决整条作废降级为零值。按域分目录用 `plugin.DomainDir` / `plugin.ReadDomains`（空标签用基准目录本身，其余用同级的 `<base>-<tag>`），两个插件各写一套迟早漂移。
-- **计数与报错也会泄漏存在性**：条数、"另有 N 条"、"已存在同名记忆 X" 这类输出必须按可读域算，否则内容藏住了、"存在什么"还是露了出来。会话标题同理（它取自首条用户消息，故 `session.Meta` 也带 `Tag`）。
-- 压缩必须**按域分组**，每组一条带该组标签的摘要，否则不可读域的内容会经无标签的摘要泄漏出去。组序按标签**最后一次出现**排，使压缩不反转"最后一条带标签消息"所指向的域。
-- 自动压缩判据取「实测用量」与「全量历史估算」的较大者：实测用量只反映本轮实际发出的、已过滤的上下文，只看它会让上下文很小的可见域永不触发压缩，而其它域的历史仍在无限增长。
-
-**可见域可以绑通道**（`internal/imbot/route.go`）：一个插件安装 `imbot.SetRouter`，通道就按「这个会话的回复该发往哪条通道」投递，与这一轮从哪条通道进来无关。`dual_persona` 用它让表里两面各占一条 IM——在 QQ 上说出暗号，接手的那一面在微信上回话。规则只有一条（回复跟着人格走），推论都是想要的：说暗号那一轮当场就转投（裁决在轮次开头已经写下新人格）、后台轮次也跟着人格走、两条通道不再各推一份。核心不参与，`imbot` 也只认通道名——「表 / 里」是 `dual_persona` 的词汇。几处必须守住的：**转投失败不回落到来源通道**（回落等于把另一面的话直接摆到这一面的窗口里，正是要防的事），丢弃并留一条会话注记；**过程通知（思考链、工具名）与最终回复走同一条出口**，否则思考过程会漏在另一侧；**命令回执、错误提示与确认请求一律原路回**（确认的 pending 登记在来源通道的 broker 上，投到别处没人能答）。目标通道上没人绑到该会话时，只在「已知用户恰好一人」时把他接过来，多于一人宁可不送达——把一面的话广播给该通道上每个聊过天的人，是这个功能能造成的最坏后果。**这条自动接管只在装了路由时成立**：没有路由的后台轮次（心跳、定时任务）发媒体只投给已经绑定到该会话的用户，用户恰好只有一个也不接——否则一次后台发图就会把他从原来的会话改绑过来，连带把那边的文字也送到这里。**装了路由时各通道只有一个「当前会话」**（`internal/imbot/group.go` 的会话锚）：绑定是按通道各存一份的，此前「当前会话」没有权威来源，于是在里人格那条通道上打字会落进那条通道自己的会话，回表时的自动接管又把人从原会话拖走，表现为「切回来接不上、上下文断了」。锚由第一次解析出会话的那条通道定下，其余通道在各自的下一条消息上加入（并把自己的绑定一并写过去），`/new` 移动整组。锚**刻意不落盘**：加入时已经写进各通道的 `sessions.json`，重启后两边本来就指向同一个会话，第一条消息又会把它立回同一个值——为一份能从既有状态重建的缓存再开一个文件，只会多一处可能对不上的真相。注意「接管时不要抢已绑到别处的用户」是个**看似合理的错解**：那次改绑正是另一条通道加入共同会话的唯一手段，禁掉它锚就废了；该做的是留痕（日志与会话注记写清从哪个会话搬来），而不是禁止。另注：`TurnObserver` 的推送判定必须排除**由某条通道发起**的轮次（`imbot.IsChannel(ev.Origin)`），否则两条通道绑在同一会话上时，一边的前台回复会被另一边再推一遍。
-
-**可见域是上下文隔离，不是沙箱。** `read_file` 与 `exec_command` 是通用的文件与命令通道，能直接读到会话文件、记忆目录与插件状态文件，绕过一切提示词与工具层过滤。`dual_persona` 把它们声明为 `Conflicts` 告警，但不阻止——这是产品前提，不是待修的漏洞。
+- 可见域的标签语义完全由插件定义，核心只做三件事：给消息打标签、按标签过滤历史、按标签分组压缩。**空标签始终对所有域可见**，升级前的历史因此继续可用。
+- 分两阶段：`ScopeDecider.DecideScope` 先定域，`TurnPrompter.TurnPrompt` 再按域注入一次性提示词（进 `<本轮状态>`，不进 system）。可见域是**单所有者**机制，按注册顺序第一个返回非零 `Scope` 的插件胜出。
+- **不要改 `SystemPrompt()` 的签名**。它随时可调，且对禁用插件也会调用；需要会话上下文的内容一律走 `TurnPrompt`。
+- **可见域一轮只裁决一次**，之后全程从 `ctx`（`plugin.ScopeFrom`）取，否则同一轮的 assistant 与 tool 结果可能落到不同标签，`tool_use` / `tool_result` 被拆散。标签按**整轮**统一分配。
+- `Scope.Write` 会拼进持久化目录，须按插件名的字符集校验；按域分目录用 `plugin.DomainDir` / `plugin.ReadDomains`，不要各写一套。
+- **计数与报错也必须按可读域算**：条数、「另有 N 条」、「已存在同名 X」都是存在性泄漏。会话标题同理（`session.Meta` 带 `Tag`）。
+- 压缩**按域分组**，每组一条带该组标签的摘要。组序按标签**最后一次出现**排。自动压缩判据取「实测用量」与「全量历史估算」的较大者。
+- 可见域可绑通道（`imbot.SetRouter`，`dual_persona` 使用）。硬约束：
+  - 转投失败**不回落**到来源通道，丢弃并留一条会话注记。
+  - 过程通知与最终回复走同一条出口。
+  - 命令回执、错误提示与确认请求原路回。
+  - 目标通道上没人绑到该会话时，只在「已知用户恰好一人」时接管；多于一人宁可不送达。
+  - 没装路由时，后台轮次发媒体只投给已绑定的用户，不接管。
+  - `TurnObserver` 的推送必须排除由某条通道发起的轮次（`imbot.IsChannel(ev.Origin)`）。
+- **可见域是上下文隔离，不是沙箱。** `read_file` 与 `exec_command` 能直接读到会话文件与记忆目录，绕过一切过滤。这是产品前提，不是待修的漏洞。
+- 理由与各条边界的推导见 [可见域与通道路由](docs/decisions/scope-and-routing.md)。
 
 ## 操作确认约定
 
@@ -167,39 +138,32 @@
 
 ## 模型配置约定
 
-提供商与模型由 `internal/modelcfg` 管理：config.yaml 的 `model:` / `providers:` 段（可选）是初始值，Web UI 的改动写入 `<配置目录>/models.json` 覆盖层（0600 权限，含明文密钥，不入库），**永不回写 config.yaml**（`${VAR}` 在解析前展开，回写会固化明文并丢注释）。同名条目由覆盖层完全覆盖，config.yaml 新增的提供商仍可见（`source=config`），界面删除写「删除坠碑」，未改动过的条目不落盘。保存与切换后由 `Agent.SetModel` 热生效，一轮请求全程使用入口处取的同一份快照。
-
-**config.yaml 整个是可选的，新用户一个配置文件都没有。** 第一次运行 `wen` 且没有能用的模型时进首次运行向导（`cmd/wen/onboard.go`，也可 `wen onboard` 重跑），只问模型提供商、API Key、模型与端口，其余全取默认值。几条必须守住的：
-
-- **「有没有能用的模型」只由 `modelcfg.Store.Resolve` 判**（含缺密钥），不在 `config.Load` 里判。Load 只校验 config.yaml 里**写了**的东西——此前它在合并 models.json 之前就查密钥，于是 models.json 配好了的人照样起不来，连 `wen config` 都进不去。`config.Default()` 因此不带任何提供商，`modelcfg.NewStore` 载入时也放行零个提供商（「至少保留一个」只在保存时把关）。
-- **向导的答案各归原处，不新开文件**：模型走 `modelsBackend.saveModels` 进 models.json（服务在跑时经接口，当场生效）；端口与语言只在与默认值不同、且还没有 config.yaml 时由 `config.CreateMinimal` **新建**一份只含这几项的文件。已有的 config.yaml 一律不改写，那时向导也不问端口。
-- 端口一项存在的理由是 8080 被占用时服务起不来，所以向导只在默认端口确实被占时才把预填值换掉；`serve` 也先 `net.Listen` 再宣布「已启动」，占用时给出该怎么改的提示。
-- 不在终端里（`isInteractive` 为假）不进向导：打一行提示后退出，不能卡着等一个永远不来的输入。
-- **向导解决不了的不进向导**：当前提供商来自 config.yaml、只是密钥为空（几乎总是 `${VAR}` 没设）时直接点名报错——进向导只能再加一家、把明文密钥存进 models.json，从此永久压过 config.yaml；同一配置目录已有实例在跑时也报错，离线改 models.json 会被它下一次保存整个盖掉。
-- 旧版 `Default()` 带的 `model.provider: deepseek` / `name: deepseek-v4-flash` 由 `config.legacyModelDefaults` 补回（只对写了 config.yaml 的人、只认名叫 deepseek 的提供商；模型名补成 `deepseek-flash`，旧名已下线），否则只写了 `providers.deepseek` 的老配置升级后会起不来。
-- 试连与设置页的「测试连接」共用 `llm.Probe`，判据只有一份。
-
-新增 API 模式需在 `internal/llm/factory.go` 的 `KnownTypes` 注册并实现 `Provider` 接口（构造参数走 `llm.Config`）。Anthropic 侧只支持当前世代模型的参数形式（`thinking:{type:"adaptive"}` + `output_config.effort`，不发 `temperature`），带签名的思考块通过 `llm.Message.ReasoningBlocks` 原样回传，无签名的一律丢弃。几条随新一代模型（Fable 5.1 / Opus 5.5 / Sonnet 5.5）补上的规矩：
-
-- **只回传本轮的思考块**，已经结束的轮次剥掉（正文与工具调用照留）。新一代模型只接受「之前的 system、tools 与每条消息都没变」的思考块，而我们的历史**不是只追加的**——本轮状态块下一轮就去掉、一次性输入事后剔除、日界线事后补、还有压缩——回传上一轮的就是整个请求 400。改「上下文分层约定」里任何一处让历史在轮次之间变化的做法时，这条仍然成立；反过来，想让历史回到只追加，得先把这几样都挪走。代价要知道：Opus 4.5 起、Sonnet 4.6 起的模型默认本会保留之前各轮的思考。本轮之内**通常**只追加，但预算裁剪与轮中工具列表变化也会改前缀，所以收到「Invalid `signature`」的 400 时剥掉全部思考块重发一次（官方给的做法，原样重发没用）。本轮的签名思考块即使文本为空也要回传（omitted 与工具间进度块），少一个就是「部分丢弃」。
-- 思考开启时要求 `display: "summarized"`：新一代模型默认 omitted，不要的话界面上的思考过程是空的。`display` 只能跟 adaptive 同发。
-- **关闭思考按报错学**：先发 `disabled`，400 里点名 `between_tools` 就换它（Sonnet 5.5），说 `thinking.type.disabled` 不支持就退到 adaptive + `low`（思考常开的模型；只是不发 thinking 的话它按默认档位去想，而压缩、记忆提炼这些内部调用正是以 off 发起的），学到的写法按模型记在 provider 里。不维护「哪个模型认哪种写法」的表——每出一代就要改，漏一次就是关掉思考的用户整轮报错。
-- DeepSeek 相反：请求带工具时要回传**所有**之前轮次的 `reasoning_content`，核心因此不在历史里丢思考内容，剥不剥由各 provider 决定。
-
-提供商级的 `prompt_cache`（config.yaml 的 `providers.<name>.prompt_cache` 与设置页的开关，三态 `*bool`，未设置=开启）只对 anthropic 有意义——只有它要求调用方在请求里显式打断点，且缓存写入单独计费。它必须是个**看得见的开关**而不是默认行为：命中按约十分之一计费，而未命中的写入要多付约四分之一，使用节奏比缓存有效期还慢的人（消息间隔常常超过几分钟）开着就是一直在付写入的钱。openai_compat 那边（DeepSeek、OpenAI）的缓存由服务端自动维护，没有开关可言，命中与否只取决于前缀是否稳定。
+- 提供商与模型由 `internal/modelcfg` 管理。config.yaml 的 `model:` / `providers:` 段是初始值；Web UI 的改动写入 `<配置目录>/models.json` 覆盖层（0600，含明文密钥），**永不回写 config.yaml**。同名条目由覆盖层完全覆盖。保存与切换由 `Agent.SetModel` 热生效，一轮请求全程用入口处取的同一份快照。
+- **config.yaml 整个是可选的。**「有没有能用的模型」只由 `modelcfg.Store.Resolve` 判（含缺密钥），不在 `config.Load` 里判。`config.Default()` 不带任何提供商。
+- 首次运行向导（`cmd/wen/onboard.go`）：模型进 models.json（服务在跑时经 `modelsBackend.saveModels`，当场生效）。端口与语言只在与默认值不同、且还没有 config.yaml 时由 `config.CreateMinimal` 新建；已有 config.yaml 一律不改写，也不问端口。端口只在默认端口确实被占时才换预填值。
+- 不在终端里（`isInteractive` 为假）不进向导，打一行提示后退出。
+- 当前提供商来自 config.yaml、密钥为空时直接点名报错，不进向导（进向导只会把明文密钥存进 models.json，永久压过 config.yaml）。同一配置目录已有实例在跑时也报错。
+- `config.legacyModelDefaults` 补回旧版的 deepseek 默认，只对写了 config.yaml 的人生效。
+- 试连与设置页「测试连接」共用 `llm.Probe`，判据只有一份。
+- 新增 API 模式：在 `internal/llm/factory.go` 的 `KnownTypes` 注册，并实现 `Provider` 接口。
+- Anthropic 只支持当前世代的参数形式（`thinking:{type:"adaptive"}` + `output_config.effort`，不发 `temperature`）。签名思考块经 `llm.Message.ReasoningBlocks` 原样回传，无签名的丢弃。细节：
+  - 只回传本轮的思考块，已结束的轮次剥掉。历史不是只追加的，回传旧轮会整个请求 400。收到「Invalid `signature`」时剥掉全部思考块重发一次。本轮签名块即使文本为空也要回传。
+  - 思考开启时要求 `display: "summarized"`。
+  - 关闭思考按报错学：先发 `disabled`；400 点名 `between_tools` 就换它；说 `thinking.type.disabled` 不支持就退到 adaptive + `low`。学到的写法按模型记在 provider 里，不维护「哪个模型认哪种写法」的表。
+- DeepSeek 相反：请求带工具时要回传**所有**之前轮次的 `reasoning_content`。
+- `prompt_cache`（三态 `*bool`，未设置 = 开启，只对 anthropic 有意义）必须是**看得见的开关**：未命中的缓存写入要多付钱。openai_compat 的缓存由服务端自动维护，没有开关。
+- 理由与细节见 [模型配置、思考参数与用量预算](docs/decisions/llm-and-usage.md)。
 
 ## 用量与预算约定
 
-模型调用的用量由 `internal/usage` 记进 `<配置目录>/usage/` 下的按日分片账本（`YYYY-MM-DD.jsonl`，一行一次带回实测用量的调用，只追加），单价只来自 models.json 的模型条目（config.yaml 没有模型条目，也就没有价格），预算设置是 `<配置目录>/usage.json`——**它是限额的唯一来源**：`wen usage`、`wen status`、`/api/status` 与预算闸门都读这一份。金额是按**当前**价格表现算的估算（账本只存 token），多币种不折算、并列报出；没填价格的用量计「未定价」，不算成 0 元。模型试连与嵌入调用不入账：前者是一次显式探测，后者那条接口不返回用量。
-
-几条改动时必须守住的：
-
-- **所有带回实测用量的模型调用都要入账**，入口只有 `Agent.recordUsage`（轮次成败各一笔、压缩、辅助调用，`Kind` 与 `Origin` 决定报告里的归属；不带发起方的后台辅助调用记成 `internal`；`u == nil` 时直接返回，提供商不报 usage 的调用因此没有记录，也不计入请求数与预算已用量，`TestUsageAbsentProviderWritesNothing` 锁的就是这条）。新增一条绕过 Agent 直接调 provider 的路径，等于让「这个月花了多少」悄悄少一块。
-- **记账是旁路，但账本故障的几档后果不同**：**运行中**某一笔追加失败只记一条日志（`usageWarned` 只提示一次），那一笔仍计入已用、照常拦，不能因此让对话失败；`writeFailed` 只活在运行中的 `Budget` 里、磁盘上查不到，所以只能由运行中的服务报告（网页与 IM 的 `/status`、`GET /api/usage` 的 `budget.write_failed`）；`wen usage` / `wen status` 从磁盘重算，合计可能偏低而无告警。**启动时**写入探活失败（`MarkLedgerDegraded`）或首次扫描失败（`scanFailed`）都进降级、一律放行；前者一次成功记账或重扫即清，后者**只能**靠一次成功的整月重扫——成功记账不够，本月历史还没读全。重试不早于 `rescanRetry`（30 秒），由下一次 `Status`（预算判定、状态查询）触发，没有后台定时器。账本目录不可写时服务照常启动。
-- **账本读不出来时不拦**：扫描失败期间一律放行、状态标降级，恢复条件（一次成功的整月重扫，由下一次 `Status` 触发）见上一条。**启动时** `usage.json` 读不出有效值，这次运行按默认值（不设限）跑；此后刷新用量页只调 `MarkReady` 清降级标记，**不会换掉运行中的设置**——上限要页面保存一次或重启才生效。**运行中**把 `usage.json` 改坏是另一回事：报表只报 `settings_error` 与「仍是旧值」，运行中的限额照旧按上次加载的那份拦，只有保存一次或重启才换（重启后文件仍无效才退回不设限）。坏分片与写失败不并进降级——能读的照常算、照常拦；坏分片各报告都会标「合计可能偏少」，写失败只有运行中的预算能标（见上一条）。金额按预算币种用纳单位整数累加（浮点累加会让「恰好到限」判不出来），别的币种另存并计入 `CostInexact`。
-- **前台的一轮总能走完，后台的轮次在每个模型请求前重判**（`budgetBlocked` 的 `interactive` / `started` 两个参数）。`over` 只决定前台是否也拦：到限后后台一律停，所以 `block_all` 切回 `skip_background` 只恢复前台，要恢复后台得调高或取消上限。中途被拦要报成「轮次已开始」，插件据此按「这一拍已经过去」处理（心跳不回滚、调度任务不重放），额度恢复后不会把同一件事再做一遍。
-- **保存模型配置时重扫本月预算**（单价可能刚改过），且排在应用当前模型之前——应用失败时价格已经落盘，预算更不该继续按旧价算。保存预算设置先落盘再热更新；`usage.json` 版本比程序新时拒绝覆盖（409），那份文件里可能有本程序不认识的字段，覆盖一次就被抹平了。
-- **`wen eval` 把账本与设置搬进临时目录**（`usageDirFor` / `usageSettingsFor`）：评测期间的调用不污染真实账本，也不会被开发机上真实的限额拦住。
+- 用量账本在 `<配置目录>/usage/YYYY-MM-DD.jsonl`（只追加，一行一次带回实测用量的调用）。**限额的唯一来源**是 `<配置目录>/usage.json`。单价只来自 models.json 的模型条目；没填价格的用量计「未定价」，不算成 0 元。模型试连与嵌入调用不入账。
+- **所有带回实测用量的模型调用都要入账**，唯一入口是 `Agent.recordUsage`。新增绕过 Agent 直接调 provider 的路径，等于让「这个月花了多少」悄悄少一块。
+- 账本故障的后果分档：运行中追加失败只记日志，仍计入已用、照常拦，不能让对话失败。启动时探活或首次扫描失败进降级一律放行，恢复靠一次成功的整月重扫（由下一次 `Status` 触发）。
+- `usage.json` 运行中被改坏时只报 `settings_error`，限额仍按上次加载的值拦；启动时读不出则按不设限跑。金额按预算币种用纳单位整数累加。
+- **前台的一轮总能走完，后台轮次在每个模型请求前重判。** 中途被拦报成「轮次已开始」，插件按「这一拍已经过去」处理（心跳不回滚、调度任务不重放）。
+- 保存模型配置时重扫本月预算，且排在应用当前模型之前。`usage.json` 版本比程序新时拒绝覆盖（409）。
+- `wen eval` 把账本与设置搬进临时目录，评测不污染真实账本，也不被真实限额拦住。
+- 理由与细节见 [模型配置、思考参数与用量预算](docs/decisions/llm-and-usage.md)。
 
 ## 上下文分层约定
 
@@ -209,78 +173,45 @@
     历史（日期翻篇处插一行日界线，隔得久的地方插一行「此处距上一条消息……」）
     <本轮状态>（当前时间 + 距上一条消息 + 各插件 TurnPrompt）+ 本轮用户输入
 
-**当前时间与插件的每轮片段一律不进 system**。这一条同时服务两件事，改任何一处之前先想清楚这两件：
-
-1. **模型对「现在」的判断**。放在 system 开头时，它离生成位置有几千 token 远，而历史对话里出现过的时刻是叙事事实、就在眼前——多轮之后模型会把上次那个时刻当成现在，接着演深夜。放到历史之后并宣告「与历史里的说法不一致时以这里为准」才压得住。
-2. **提示词缓存**。缓存是前缀精确匹配的，system 里放一个每轮都变的时间戳，等于让整段 system 与历史永远无法命中——DeepSeek 这类服务端自动缓存的提供商也一样，那里没有开关可调，唯一的抓手就是前缀别变。
-
-由此得到两条硬性要求：**`SystemPrompt()` 的返回值必须整轮之间逐字节一致**（它按契约本来就是无参、无副作用的，做到这点是自然的），会随会话变化的内容一律走 `TurnPrompt`；**`<本轮状态>` 块里不放会话历史级别的长内容**，它每轮重发且永远不命中缓存。`internal/agent/context_layout_test.go` 盯着这两条。
-
-**`[工具与回复]`（`internal/agent/toolrules.go`）说的是「工具结果意味着什么」**，与环境块同层、整轮不变。它来自一次真实事故：模型在一轮里调完工具后被要求再生成一次，而上下文里既没有新的用户消息，也没有一句话交代工具结果是什么——它于是替用户编了一句话再回答它，接连两轮，编出来的「事实」还被 `save_memory` 存进了长期记忆；同一次事故的另一半是一个后台轮次把同一个工具提交了十三次。三条约定因此写在一处：结果是回执不是对话、一轮只回一次、做成了的事不重复做。**配套的硬护栏在 `internal/agent/toolguard.go`**：一轮之内同名同参的调用不再执行、同一个工具超过六次不再执行，拦下的次数达到三次就结束这一轮（走失败路径——前台由 `FailureTranslator` 演成一句走神，后台由发起方记一次失败）。`max_turns` 仍在，但它是最后一道闸，二十次迭代每次都重发整个上下文，等它拦下来已经烧掉几十万 token。
-
-**`[历史与时间]`（`internal/agent/historyrules.go`）说的是「历史里的话该怎么读」**，同层、整轮不变。它针对的错位是：角色某晚说「明天给你带菜」，那句话此后一直留在上下文里、措辞永远是「明天」，第二天读到时既没有东西说它已经兑现，也没有东西说那个「明天」指的是哪天——于是它被当成仍然待办，每晚重说一遍，而每重说一遍，最新的那句「明天」就又往后挪一天，自己把自己续上。两半分工：日界线（`dayMark`，见下）回答「那句话是哪天说的」，这段回答「说过不等于还没做」。措辞里引述的标注样式与 `dayMark` / `gapNote` 的实际输出由测试绑在一起——分头改就会指向一段模型在上下文里根本找不到的东西，说明反而变成误导。
-
-**历史里的时间标记有两种**，都只加在发出去的副本上、不落盘：日期翻篇处的日界线「（以下是 2026-08-20 星期四 的对话）」，与隔得久处的间隔「（此处距上一条消息约 12 小时）」。前者是绝对锚，后者是增量——只有增量的话，要定位历史里某句「明天」指哪天，模型得把那条消息到末尾的间隔逐段累加。标注优先前置到用户消息上；角色主动开口的那一轮（心跳注入的提示是一次性输入，后续上下文里已被剔掉）前面没有用户消息可依附，单独插一条程序标注——那类话此前一点时间信号都没有。插入位置要避开工具结果那几条：Anthropic 侧连续的 user 消息会合并成一条，`tool_result` block 必须排在最前，中间夹一段文字就把它们拆散了，跨零点的轮次因此把标注顺延到工具结果之后。这些标注由已落盘的时间戳推出、生成后再不变化，故不影响缓存前缀。
-
-同一份日界线也交给压缩器（`serializeHistory`），并由压缩提示词要求摘要把「今天/明天/昨天」换算成具体日期。这两件事必须一起做：只提要求不给原料，模型换算不出来；只给原料不提要求，它会照抄原文的相对说法。而摘要是 pinned 的、永不裁剪，一条不带日期的待办进去就等于永久留在上下文最前面，每天以同样的措辞重新出现。
-
-**要求模型「输出空回复」的提示词，必须同时说清「不要再调用工具」**。空回复是本项目里表示「这一轮不必开口」的既有写法（心跳、日程的几个后台轮次都用它），它在**不需要先调工具**的轮次里工作得很好；一旦那一轮要求先调工具再收尾，模型最不可能产出的恰恰是空回复，于是它改去重复调用工具。同理，**这类轮次的成功回执不能只是一份状态回声**（「今天的安排已定，共 3 项……」读起来像进展汇报），要自己说清「做完了，到此为止」——因为那句一次性的祈使句还留在上下文里，每次迭代都会被重新读到。
-
-压缩摘要末尾另有一个时间锚——摘要是 pinned 的、永不裁剪，不带锚的话它里面的时段描述会被一直当成「现在」。间隔的**计算与措辞归核心**，插件不要自己再报一遍（roleplay 原本有个 `[对话间隔]`，已并入核心，它现在只说间隔长了该怎么演）。
+- **当前时间与插件的每轮片段一律不进 system。** 两个理由：模型对「现在」的判断（历史里出现过的时刻是叙事事实，放在 system 开头离生成位置太远，多轮后会把上次的时刻当成现在），以及提示词缓存的前缀精确匹配。
+- 由此得到两条硬性要求：`SystemPrompt()` 的返回值整轮逐字节一致；`<本轮状态>` 里不放会话历史级别的长内容。`internal/agent/context_layout_test.go` 盯着这两条。
+- **`[工具与回复]`**（`internal/agent/toolrules.go`）：工具结果是回执不是对话；一轮只回一次；做成了的事不重复做。配套硬护栏在 `internal/agent/toolguard.go`：一轮之内同名同参不重复执行，同一工具超过六次不再执行，拦下三次即结束这一轮。
+- **`[历史与时间]`**（`internal/agent/historyrules.go`）：历史里说过的「明天」不等于还没做。标注的措辞与 `dayMark` / `gapNote` 的实际输出由测试绑在一起，别分头改。
+- 历史里的时间标记（日界线、间隔）只加在发出去的副本上，**不落盘**。插入位置要避开工具结果（`tool_result` 必须排在最前）。
+- 要求模型「输出空回复」的提示词，必须同时说清「不要再调用工具」。这类轮次的成功回执要说明「做完了，到此为止」，而不是一份状态回声。
+- 压缩器要把相对日期换算成具体日期，所以既给原料（日界线），也在压缩提示词里提要求。摘要末尾带时间锚，间隔的计算与措辞归核心。
+- 理由与细节见 [上下文分层](docs/decisions/context-layout.md)。
 
 ## 文档约定
 
-`README.md` 是门面，只到「这是什么、怎么跑起来、有哪些东西」为止；每个功能的细节、配置项表格与设计取舍一律放 `docs/`，README 里只留一句话与一个链接。判据是「读的人是刚来的还是已经在用的」——刚来的人要在一屏内决定值不值得试，配置项表格对他是噪声。新增插件时在 `docs/plugins/` 对应的分组文件里加一节，并在 `docs/plugins/README.md` 的总览表里补一行（分组与设置页的 `Category()` 一致），README 的插件表只在多出一个分组时才动。
-
-**每篇文档都有中英两版，改一处就要改另一处**：`README.md` / `README.en.md`，以及 `docs/<名>.md` / `docs/en/<名>.md`（插件文档同理落在 `docs/plugins/` 与 `docs/en/plugins/`）。中文是主版本，英文跟着它走——只改中文的话，英文那边会慢慢变成另一个项目的介绍。两边的导航行末尾都挂着语言切换链接（`中文　·　[English](...)`），新增文档时一并补上，否则读者从英文首页点进去就再也回不到英文了。英文版按英语的语法与用词写，不做逐句直译。**块名与枚举值在英文文档里写英文那一份**（`[Character]`、`[Today's Plan]`、`preference` / `boundary`）：程序发给英文用户的模型的就是那些字面量，写中文反而对不上——这条从前是反过来的，那时提示词只有中文。落盘的枚举值仍以中文为规范形式（见「国际化约定」的 `prompt.Enum`），文档里要提到磁盘上存的是什么时才说中文那一份。英文措辞以 `internal/i18n/locales/en.json` 与 `internal/prompt/locales/en.json` 为准，别在文档里另起一套说法。
-
-**不再提供样例配置**（`config.example*.yaml` 已删除）：新用户由首次运行向导配置，config.yaml 只在改启动期配置时才需要，各项说明集中在 `docs/configuration.md` 的表格里。新增 config.yaml 配置项时补那张表（中英两份），不要再造一份样例文件——样例与表格各写一遍，迟早会分叉。
-
-发布包里带的是 `README.md` + `README.en.md` + 整个 `docs/`（含 `docs/en/`，见 `.github/workflows/release.yml`）：README 里的链接全指向 docs，不一并打包的话下载下来的包里全是死链。
+- `README.md` 是门面，只到「这是什么、怎么跑、有哪些东西」为止。功能细节、配置表格与设计取舍一律放 `docs/`，README 只留一句话与一个链接。
+- **每篇文档都有中英两版，改一处就要改另一处**：`README.md` / `README.en.md`，以及 `docs/<名>.md` / `docs/en/<名>.md`（插件文档同理）。两边导航行末尾挂语言切换链接。英文版按英语的语法与用词写，不做逐句直译。
+- 英文版的块名与枚举值写英文字面量（`[Character]`、`preference` / `boundary`），因为程序发给英文用户的模型的就是这些。英文措辞以 `internal/i18n/locales/en.json` 与 `internal/prompt/locales/en.json` 为准。
+- 新增插件：在 `docs/plugins/` 对应分组文件里加一节，并在 `docs/plugins/README.md` 总览表补一行（分组与设置页的 `Category()` 一致）。
+- 新增 config.yaml 配置项：补 `docs/configuration.md` 的表格（中英两份）。**不再提供样例配置文件**，样例与表格各写一遍迟早会分叉。
+- 发布包含 `README.md` + `README.en.md` + 整个 `docs/`（含 `docs/en/`）。链接都要指向包内。
+- `docs/decisions/` 是设计决策记录，只有中文，不需要英文版。文档约定本身的判据（README 只到「是什么」、样例与表格不各写一遍）见 [文档约定](docs/decisions/docs-convention.md)。
 
 ## 国际化约定
 
-**两份语言包，按受众分。** 给人看的走 `internal/i18n`（界面文案、状态行、会话注记、日志、命令行输出），给模型看的走 `internal/prompt`（注入的提示词片段、块名、工具描述与参数 Schema、工具返回文本、面向模型的错误）。分成两份而不是一份，是因为判据与后果都不同：界面缺一条译文只是英文用户面前冒出一行中文，提示词缺一条译文是模型收到一份半中半英的指令——同一个块名在一处是中文、另一处是英文时，模型不会报错，只会照着一个空指代往下演。两份各有各的覆盖测试（`TestLocaleCoverage` / `TestPromptCoverage`），互不牵连。
-
-**中文两边都不进语言包**，它留在产生文案的 Go 代码里，同时充当查不到时的兜底。这样定有三个好处：任何时候都有非空兜底，界面上永远不会露出 `plugin.memory.field.decay.label` 这种键；作者继续中文优先地写代码，翻译是另一次纯追加的改动，不阻塞功能；读代码时看得见文案本身。回退是一条链而不是一步：日语缺 → 英语 → 代码里的中文，对一个日语用户来说英文远比中文近。因此 `T` 的 fallback 参数**永远不要传空串**。
-
-**调用点一律写成 `prompt.T(lang, "全写的键", zh)`，不写带前缀的 `p.tr("system", zh)`。** 覆盖检查是拿 `go/ast` 静态扫 (键, 中文原文) 这一对的（`cmd/wen/scan_test.go`），两个实参都得是本包内能求值的常量，拼出来的键它看不见，人也 grep 不到。声明在一张表里、用在别处的文本走 `prompt.Piece`（`Text(key, zh)` 把那一对留在声明处），日志走 `i18n.Logf(lang, key, zh, ...)`——它与 `Tf` 同形，只是去处换成日志，另起一个函数是因为 `go vet` 会对「非常量的格式串」报警，而 `Tf` 的返回值正是那种。
-
-**会落盘的枚举值走 `prompt.Enum`**（记忆的分类、天气的现况、健康的处理方式与严重度、人物的亲近度、日程的可挪度与忙碌档、心跳的保留情境）。规矩是：**中文值是规范形式**，Schema 按语言给候选，模型答回来的值在入口先 `Canonical` 换回中文再落盘，磁盘上因此只有一种写法，换语言不必迁移任何数据。`Canonical` 认所有语言而不只是当前那门——历史里可能有换语言之前写下的值。落盘之后的**全部比对点必须一起改**（排序、分组、`isWet` 那种判定）：漏一个只在英文下失效，而且不报错——天气插件那次是「刚下起雨」从此再也不产生，看上去只是它变安静了。
-
-**块名全部翻译，引用方与被引用方必须同键同语言。** 这条推翻了从前那句「译文里引用别的插件的块名要原样保留中文」：覆盖是全量的了，引用图在同一语言内自洽，留着中文反而指向一段不存在的内容。`cmd/wen/blockref_test.go` 盯两件事——中文里引用了块 B 的那句话，它的译文必须引用 B 的译名；以及被引用的块必须真的存在。后一条是顺手加的，却当场查出一个与语言无关的既有错误：`agenda` 的规划提示词引用 `[最近经历]`，而那个块从来没有过。
-
-**可编辑的提示词默认值仍归 `internal/i18n`**（`plugin.DefaultKey`，键形如 `plugin.heartbeat.field.prompt.default`），尽管它显然是发给模型的。归属按的是**「用户能不能在设置页把它整段改掉」**而不是「会不会发给模型」：能改的那些本来就是给他写的起点，与它旁边的 Label、Description 是一件东西，拆到两份语言包里只会让人找不着。**没存过值时生效的那一份由 `Manager.applyCfg` 在 `Init` 之前按进程语言解析好**（默认值经 `fieldsFor` → `LocalizeDefaults`），不能留给插件自己在 `Init` 里取 Go 常量兜底——那样英文用户只要没点过一次保存，界面上显示英文、模型收到中文，是两份东西。这个错在加语言维度之前一直看不出来：那时字段默认值与插件里的常量是同一个字符串。
-
-**语言分两档：按请求判定的仍按请求，另有一个进程级语言给没有请求可依附的路径。** Web UI 与在线的 `wen config` 走 `reqLang`（`?lang=` 优先于 `Accept-Language`，见 `internal/server/handlers.go`）——同一个服务可能同时连着一个中文浏览器和一个英文的 `wen config`，服务端记住「当前语言」就等于让后到的人改掉先到的人的界面。但模型上下文、插件状态行、会话注记、运行日志、`wen status` 这类一次性命令**根本没有 HTTP 请求可依附**，正是那条约定造成了这批遗留。进程语言的判定顺序是 `config.yaml` 的 `lang:` > 系统区域（`internal/oslocale`）> 中文，见 `cmd/wen/resolveLang`；配置里写了个不支持的语言名按没写算，退到下一档而不是报错——为一个拼错的名字让服务起不来不值得。下发经 `plugin.InitContext.Lang`（第 22 条通用机制）、`agent.Options.Lang`、`imbot.Config.Lang`、`server.Options.Lang`、`llm.Config.Lang`、`updater.Client.Lang` 与 `cmd/wen` 的 `uiLang`。由「离线也要能翻译」推出：**本地化必须是一次普通的库调用**（`plugin.Localize`），不能做成 HTTP 层的中间件，`wen config` 的离线模式下根本没有服务端。
-
-**提示词缓存不受影响**：进程语言在启动时定死，`SystemPrompt()` 的返回值整轮之间仍逐字节一致，system 前缀照常命中（见「上下文分层约定」）。
-
-**落盘的内容不随语言改写。** 换了 `lang:` 之后，旧的压缩摘要、记忆条目、日程、会话注记仍是写入时那门语言。这是对的——它们是当时发生的事实，不是界面文案；文档里说一句就够，不做迁移。
-
-**动态拼出来的文案不能整句进字典。** 单选候选项曾经由插件自己在标签后缀一句「（未启用）」，那句话得跟着界面语言变，而插件是进程级单实例、不知道是谁在看；静态翻译整个标签则会在通道其实已启用时也说「not enabled」，是一句谎话。改法是插件只说事实（`ConfigOption.Unavailable`），缀字的动作挪到翻译层。
-
-同一条的第二个实例是**插件操作的说明**：技能目录在哪儿、查到了哪一版、已经装了哪几个插件包——这些运行时事实一旦掺进 `Description`，那句话就进不了语言包（键查出来的是固定的一句，路径与版本号会在翻译时凭空消失），而 `self_update` 更早还有两套按钮文案，一个键装不下两句，另一套永远没有英文。改法相同：运行时事实放 `ActionDef.Detail`，`Description` 与 `Label` 保持静态且唯一，`Localize` 把 Detail 原样接在译文之后。**Detail 里只放事实本身，不写成句子**——它不翻译，成句的中文会原样出现在英文界面上；写成 `· fs-demo`、`· v0.7.1 · auto restart` 这样的记号，或者让 `Description` 以冒号收尾、Detail 接一个路径。要说的话归 `Description`，那一半才进得了语言包。以后再遇到「文案里有一段随运行时状态变化」的，照这条办。
-
-**服务端下发的那批文案（插件的名称与说明、配置项的标签与说明、单选的候选值、功能分组名）的键从插件已有的东西推出来，不给 `ConfigField` 加字段。** 键的形状是 `plugin.<插件名>.field.<配置项 Key>.label` 这一族（推导函数在 `internal/plugin/i18n.go`，三处调用方共用，分头拼字符串迟早会拼出两套）。给结构加一个 `LabelEN` 看着更直接，但下一门语言就得再加一个 `LabelJA`——那是「只有两种语言」的思路穿了件国际化的外衣。推导的代价是零：三十个内置插件一行代码都不用改，加一门语言只是多一份语言包。
-
-翻译发生在**展示的那一刻**：`Manager.List` 仍返回代码里的中文，`Localize` 按调用方的语言复制出一份。复制而不是就地改，否则翻译会被写回插件自己的切片，下一个人来问就拿到上一个人的语言了。分组同理：界面按 `category_key`（稳定标识）分组、按 `category`（译名）展示，拿译名当身份的话，同一组会因为语言不同而裂成两组。
-
-**浏览器那一侧的字典另有一份**，在 `internal/server/webui/i18n.js`（`{ zh: {...}, en: {...} }`，键同样是语义化的点分名，不拿中文原文当键——那样改一个错别字就会静默丢掉译文），取用一律 `t("键", { 变量 })`。**新增界面文案时两种语言一起补**：只补一边，缺的那边运行时回落中文，控制台有一行警告但界面上看不出来，要等到有人截图才发现。带变量的句子必须参数化，不要用字符串拼接凑——中英语序不同，拼出来的句子在另一种语言里必然是错的；英文的单复数把整句写成字典里的函数值（见 `status.session`）。同理，`app.js` 里与服务端取值比对或原样回传的中文（如插件分组名的兜底 `"其他"`）不译——译了就对不上后端给的分组名，是一次静默故障。
-
-**浏览器的语言是三态**（`跟随浏览器 / 中文 / English`，存 `localStorage["wen-lang"]`，取值 `auto | zh | en`），与主题控件同构。压成两态就丢了「我从没选过」与「我选了中文」的区别，用户之后改了浏览器语言，界面跟不动。`auto` 按 `navigator.languages` 逐个认而不是只看 `navigator.language`——排在最前的可能是本项目没有的第三种语言，而用户在后面还列了中文；`zh-TW` / `zh-HK` 归中文，繁体读者读简体比读英文近。**只存浏览器不上服务端**：同一个服务可能一台电脑一台手机各用一种语言，而 `lang:` 是共享的，因此这件事没有接口、没有配置项、不进 config.yaml。它与进程语言互不覆盖：一个管这张网页，一个管发给模型的与写进日志的。
-
-**文案必须在首屏之前填好**，否则英文用户会先看见一屏中文再跳成英文。`i18n.js` 在 `<head>` 里同步引入（本地 embed，没有网络成本），HTML 里挂了键的元素**留空**，由解析过程中的观察器就地填字——留着原文的话，解析器会在填好之后再把原文的文本节点追加上去，两份文字叠在一起。`<html lang>` 也在这时定下（影响读屏软件与浏览器的「要翻译此页吗」提示）。切换语言不刷新页面：`I18N.onChange` 上挂的 `retranslate()` 点名重画动态渲染的部分，刷新会把输入框里还没发出去的话一起清掉。
-
-`login.html` 自带一份四句话的小字典与同一套判定规则，不引用 `i18n.js`——认证中间件只放行登录页本身，为四句话多放行一个文件不划算（与它不引用 style.css 是同一个理由）。该页不放切换器：登录之前到不了设置页。
-
-**`wen config` 的语言刻意不持久化**：每次进去都跟随进程语言，选过的随进程结束就忘，顶层菜单第一项是 `Language: 中文`。它是几个月才进一次的东西，人就坐在终端前，多按两下方向键比多一个状态文件划算——而那个文件会带来「它和 config.yaml 那份谁说了算」这条必须记住的规则，正是插件配置踩过的坑。子菜单里也没有「跟随环境」那一项：没有持久化就没有「我从没选过」这个态要表达。「Language」这个词与各语言的名字（`中文` / `English` / `日本語`）都不翻译，理由与 Web UI 的语言选项一样：界面已经切成看不懂的语言时，那是唯一还认得出的一行。
-
-**改了配置项、操作、日志或任何一处注入的提示词，就跑那两条覆盖测试**（命令见「常用命令」）。漏译不会让程序出错，只会让英文用户面前冒出一行中文，而三十张卡片、一百多个配置项、一千多条文案没人会一条条看过去，所以把它交给测试：它推出全部键与语言包双向比对——缺译报缺，改了 Key 之后语言包里剩下的死键也报。操作的文案不经 `Manager.List`（那里只对已启用且初始化过的插件暴露 `Actions`），而是直接问插件本身——`Actions()` 按契约就是廉价、随时可调的，未初始化时它给出的正是默认那一档。
-
-**覆盖测试之外还有三条，查的是它按定义查不到的东西**：`TestFormatVerbsMatchAcrossLanguages` 比对译文的占位符（中英语序不同，译文常要用 `%[2]s` 调换顺序，调换时很容易多一个、少一个，或者把 `%d` 写成 `%s`——结果不是报错，是日志里一句 `%!d(MISSING)`；判据是实参类型的多重集而不是动词本身，中文用「」括起一个值、英文换成 `%q` 是对的译法）；`TestToolSchemasAreValidJSONInEveryLanguage` 解析每种语言的每份 Schema（少一个引号出来的仍是一个字符串，程序照常启动，只有模型那边收到一份解不开的 Schema）；`TestEnglishModelContextHasNoChinese` 那一族把整套插件建起来、拼出真正发出去的上下文直接扫汉字（键都填了但某一处忘了走 `prompt.T`，覆盖测试是发现不了的，它只知道语言包里有那条键）。反过来，中文那一侧由 `TestChinesePathUnchanged` 查「中文提示词里不该出现连续三个英文单词」，`internal/agent` 的 `TestChineseWordingUnchanged` 钉死几处最容易漂移的排版。
-
-**加一门新语言**要三处：`internal/i18n` 的 `langs` 加一行（含它用自己的文字写的名字），`internal/i18n/locales/<code>.json` 与 `internal/prompt/locales/<code>.json` 各放一份语言包。前端的字典在 `i18n.js` 里另有一份，同样加一门。
+- **两份语言包，按受众分**：界面文案、状态行、会话注记、日志、命令行输出走 `internal/i18n`；注入的提示词片段、块名、工具描述与参数 Schema、工具返回文本、面向模型的错误走 `internal/prompt`。两份各有覆盖测试（`TestLocaleCoverage` / `TestPromptCoverage`）。
+- **中文不进语言包**，它留在产生文案的 Go 代码里，同时是源语言与兜底。回退链是：目标语言 → 英语 → 代码里的中文。`fallback` 参数**永远不要传空串**。
+- 调用点一律写成 `prompt.T(lang, "全写的键", zh)`，两个实参都须是可求值的常量（覆盖检查靠 `go/ast` 静态扫描）。声明在表里、用在别处的文本走 `prompt.Piece`；日志走 `i18n.Logf`。
+- **会落盘的枚举值走 `prompt.Enum`**。中文值是规范形式，模型答回的值在入口先 `Canonical` 换回中文再落盘。`Canonical` 认所有语言。落盘之后的全部比对点（排序、分组、判定）必须一起改，漏一个只在英文下失效，而且不报错。
+- **块名全部翻译，引用方与被引用方必须同键同语言**。`cmd/wen/blockref_test.go` 盯着这件事。
+- 可编辑提示词的默认值归 `internal/i18n`（`plugin.DefaultKey`），由 `Manager.applyCfg` 在 `Init` 之前按进程语言解析好。**不能让插件在 `Init` 里取 Go 常量兜底**，否则界面与模型会收到两种语言。
+- **语言分两档**：有请求可依附的（Web UI、在线 `wen config`）走 `reqLang`（`?lang=` > `Accept-Language`）；没有请求可依附的（模型上下文、状态行、注记、日志、`wen status`）走进程语言（`config.yaml` 的 `lang:` > 系统区域 > 中文）。本地化必须是普通库调用 `plugin.Localize`，不能做成 HTTP 中间件。
+- 落盘的内容不随语言改写，不做迁移。
+- **动态拼出来的文案不能整句进字典。** 运行时事实放 `ActionDef.Detail`，只放事实本身，不写成句子；`Description` 与 `Label` 保持静态。插件只说事实（如 `ConfigOption.Unavailable`），缀字的动作挪到翻译层。
+- 服务端下发的文案（插件名与说明、配置项标签与说明、单选候选值、分组名）的键从插件已有的东西推出来：`plugin.<插件名>.field.<配置项 Key>.label` 这一族（推导在 `internal/plugin/i18n.go`），**不给 `ConfigField` 加字段**。翻译在展示时复制一份（`Manager.List` 仍返回中文）。分组按稳定的 `category_key` 分组，按译名展示。
+- **浏览器字典**在 `internal/server/webui/i18n.js`（`{ zh, en }`，键是语义化的点分名）。新增界面文案两种语言一起补；带变量的句子参数化，不拼接；与服务端比对或原样回传的中文（如兜底分组名「其他」）不译。
+- 浏览器语言三态（`auto | zh | en`，存 `localStorage["wen-lang"]`），**只存浏览器不上服务端**。`auto` 逐个认 `navigator.languages`；`zh-TW` / `zh-HK` 归中文。
+- 文案必须在首屏之前填好：`i18n.js` 同步引入，挂了键的元素留空，`<html lang>` 同时定下。切换语言不刷新页面，靠 `I18N.onChange` 上的 `retranslate()`。
+- `login.html` 自带四句话的小字典，不引用 `i18n.js`，不放切换器。
+- **`wen config` 的语言不持久化**，每次跟随进程语言。顶层第一项 `Language: 中文`；「Language」与各语言名字不译。
+- **改了配置项、操作、日志或注入的提示词，跑两条覆盖测试**（命令见「常用命令」）。另有几条覆盖测试查不到的：`TestFormatVerbsMatchAcrossLanguages`（占位符）、`TestToolSchemasAreValidJSONInEveryLanguage`（Schema 可解析）、`TestEnglishModelContextHasNoChinese`（发给模型的上下文里不得有汉字）、`TestChinesePathUnchanged` 与 `TestChineseWordingUnchanged`（中文侧的排版）。
+- 加一门新语言三处：`internal/i18n` 的 `langs` 加一行（含它自己的名字）；`internal/i18n/locales/<code>.json` 与 `internal/prompt/locales/<code>.json`；前端 `i18n.js` 里加一份。
+- 理由与细节见 [国际化](docs/decisions/i18n.md)。
 
 ## Git 工作流约定
 
