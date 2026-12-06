@@ -43,7 +43,7 @@
   19. `NoticeObserver`：只推插件后台工作的注记；前台旁注、带可见域标签的、通道自己发的一律不推。
   20. `CompactPrompter`：与 `SystemPrompt` 同契约；按域压缩时每组各调一次。
   21. `DayReporter`：不得在实现里回调 `InitContext.DayFacts`（无限递归）；答不上返回 nil。
-  22. `InitContext.Lang`：插件在 `Init` 里存下，此后提示词、工具描述、注记与日志都按它取。状态行**不**用它：`StatusLines(lang)` 的 `lang` 由调用方传入（Web 按请求语言，IM 与 `wen status` 按进程语言），插件必须用这个参数。
+  22. `InitContext.Lang`：插件在 `Init` 里存下，此后提示词、工具描述、注记与日志都按它取。状态行**不**用它：`StatusLines(lang)` 的 `lang` 由调用方传入（Web `/api/status` 按请求语言，IM `/status` 按进程语言），插件必须用这个参数。
   23. `WithReplyPreview`：送的是当前响应的全文而非增量；回调必须立即返回；转投的回复不预览。
   24. `StateReporter`：只读、不写盘、不调模型、不发网络请求，自己加锁；内容绝不进模型上下文。
   25. `Clock` / `ManualTime` / `BackgroundWorker` / `TurnSettler` 等：`plugin.ErrTurnNotStarted` 时必须回滚为执行而做的状态变更；耗时仍用真实时间。
@@ -60,7 +60,7 @@
   - 协议层（鉴权、收发、错误码、分段、格式降级、推送凭据）留在插件侧。
   - `Config.Allow` 为 nil 表示**一律拒绝**。
   - `Push` 必须如实报告「有没有真的交给平台」。
-  - 九个通道都实现 `TurnObserver`：后台轮次（`Origin` 非空，且不是通道发起的，即 `imbot.IsChannel(ev.Origin)` 为假）落在绑定会话上时，把助手最终文本推给绑定用户。前台轮次、自己发起的轮次与另一条通道发起的轮次都不推，否则两条通道绑同一会话时会互相回推。
+  - 九个通道都实现 `TurnObserver`：后台轮次（`Origin` 非空，且不是通道发起的，即 `imbot.IsChannel(ev.Origin)` 为假）落在绑定会话上时，把助手最终文本推给绑定用户。前台轮次、自己发起的轮次与另一条通道发起的轮次都不推，否则两条通道绑同一会话时会互相回推。还要经 `imbot.ServedBy(p.Name(), ev.SessionID)` 确认这个会话归本通道投递——装了分通道路由时，后台轮次也跟着路由走，不归本通道的会话不推。
 - 共享基础设施 `internal/cue`（开口理由）、`internal/availability`（忙碌状态）、`internal/clock`（现在几点）的约束，见 [共享公告板与时钟](docs/decisions/coordination-boards.md)。要点：cue 存事件、消费即清、必须带过期时刻；availability 存状态、查询不清；clock 跟着 context 走，**耗时仍用真实时间**。
 
 ## 版本与发布约定
@@ -200,7 +200,7 @@
 - **会落盘的枚举值走 `prompt.Enum`**。中文值是规范形式，模型答回的值在入口先 `Canonical` 换回中文再落盘。`Canonical` 认所有语言。落盘之后的全部比对点（排序、分组、判定）必须一起改，漏一个只在英文下失效，而且不报错。
 - **块名全部翻译，引用方与被引用方必须同键同语言**。`cmd/wen/blockref_test.go` 盯着这件事。
 - 可编辑提示词的默认值归 `internal/i18n`（`plugin.DefaultKey`），由 `Manager.applyCfg` 在 `Init` 之前按进程语言解析好。**不能让插件在 `Init` 里取 Go 常量兜底**，否则界面与模型会收到两种语言。
-- **语言分两档**：有请求可依附的（Web UI、在线 `wen config`）走 `reqLang`（`?lang=` > `Accept-Language`）；没有请求可依附的（模型上下文、状态行、注记、日志、`wen status`）走进程语言（`config.yaml` 的 `lang:` > 系统区域 > 中文）。本地化必须是普通库调用 `plugin.Localize`，不能做成 HTTP 中间件。
+- **语言分两档**：有请求可依附的（Web UI、在线 `wen config`）走 `reqLang`（`?lang=` > `Accept-Language`）；没有请求可依附的（模型上下文、会话注记、运行日志）走进程语言（`config.yaml` 的 `lang:` > 系统区域 > 中文）。**状态行按调用方传入的语言**：Web `/api/status` 传请求语言，IM `/status` 传进程语言；`wen status` 不输出插件状态行，不算调用方。本地化必须是普通库调用 `plugin.Localize`，不能做成 HTTP 中间件。
 - 落盘的内容不随语言改写，不做迁移。
 - **动态拼出来的文案不能整句进字典。** 运行时事实放 `ActionDef.Detail`，只放事实本身，不写成句子；`Description` 与 `Label` 保持静态。插件只说事实（如 `ConfigOption.Unavailable`），缀字的动作挪到翻译层。
 - 服务端下发的文案（插件名与说明、配置项标签与说明、单选候选值、分组名）的键从插件已有的东西推出来：`plugin.<插件名>.field.<配置项 Key>.label` 这一族（推导在 `internal/plugin/i18n.go`），**不给 `ConfigField` 加字段**。翻译在展示时复制一份（`Manager.List` 仍返回中文）。分组按稳定的 `category_key` 分组，按译名展示。

@@ -6,9 +6,7 @@
 >
 > 范围：插件的配置来源、核心扩展点清单、依赖方向、锁外回调与直接依赖的例外
 >
-> **更正（2026-12-06）**：下面原文第 13 条与第 22 条与代码不符，以此处为准。
-> 第 13 条：`WithTurnNotes` 有两类通知。`NoteThinking` 携带思考文本；`NoteToolCalls` 才只携带工具名，不送参数与结果。
-> 第 22 条：状态行不用 `InitContext.Lang`，`StatusLines(lang)` 的 `lang` 由调用方传入，插件须用该参数。
+> **更正（2026-12-06）**：下面原文第 22 条与代码不符，以此处为准。第 22 条：状态行不用 `InitContext.Lang`，`StatusLines(lang)` 的 `lang` 由调用方传入（Web `/api/status` 按请求语言，IM `/status` 按进程语言），插件须用该参数。
 
 ## 插件架构约定
 
