@@ -21,8 +21,14 @@ func Harden(root string) {
 	if root == "" || runtime.GOOS == "windows" {
 		return
 	}
-	// 末尾分隔符会让 Lstat 跟随最后的符号链接；先清掉再判断根节点。
+	// Clean 去掉末尾分隔符，也让 Lstat 不会跟随最后的符号链接。但路径里若有
+	// link/../ 这种组合，Clean 是字面计算，和内核对 link 的解析可能落到不同目录；
+	// 身份不一致时宁可跳过，也不能改到另一套数据。
+	orig := root
 	root = filepath.Clean(root)
+	if root != orig && !SameObject(orig, root) {
+		return
+	}
 	info, err := os.Lstat(root)
 	if err != nil {
 		return
@@ -66,4 +72,18 @@ func hardenFile(path string, info fs.FileInfo) {
 	if info.Mode().Perm()&0o077 != 0 {
 		_ = os.Chmod(path, 0o600)
 	}
+}
+
+// SameObject 报告 a 与 b 是否解析到同一个已存在的文件系统对象。
+// 用于 Clean 之后确认路径身份没有被 link/../ 这类组合换到另一个目录。
+func SameObject(a, b string) bool {
+	ai, err := os.Stat(a)
+	if err != nil {
+		return false
+	}
+	bi, err := os.Stat(b)
+	if err != nil {
+		return false
+	}
+	return os.SameFile(ai, bi)
 }

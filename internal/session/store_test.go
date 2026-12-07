@@ -191,6 +191,65 @@ func TestSessionDirSymlinkRootIsNotFollowed(t *testing.T) {
 	}
 }
 
+// Clean 是字面计算；link/../ 这类路径在内核里解析到的是另一个目录。
+// 两边都存在时，身份不一致必须跳过，不能改到清理后那套会话。
+func TestSessionDirLinkDotDotMismatchIsSkipped(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Windows 不区分权限位")
+	}
+	base := t.TempDir()
+	sep := string(filepath.Separator)
+	linkTarget := filepath.Join(base, "b", "sub")
+	if err := os.MkdirAll(linkTarget, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(linkTarget, base+sep+"link"); err != nil {
+		t.Fatal(err)
+	}
+	id := "20200101-000000-abcdef"
+	actualDir := filepath.Join(base, "b", "sessions")
+	cleanDir := filepath.Join(base, "sessions")
+	actualFile := filepath.Join(actualDir, id+".jsonl")
+	cleanFile := filepath.Join(cleanDir, id+".jsonl")
+	for _, d := range []string{actualDir, cleanDir} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, f := range []string{actualFile, cleanFile} {
+		if err := os.WriteFile(f, []byte("x"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for path, mode := range map[string]os.FileMode{
+		actualDir: 0o755, cleanDir: 0o755, actualFile: 0o644, cleanFile: 0o644,
+	} {
+		if err := os.Chmod(path, mode); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	original := base + sep + "link" + sep + ".." + sep + "sessions"
+	if _, err := NewStore(original); err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range []struct {
+		path string
+		want os.FileMode
+	}{
+		{actualDir, 0o755}, {actualFile, 0o644},
+		{cleanDir, 0o755}, {cleanFile, 0o644},
+	} {
+		info, err := os.Stat(c.path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := info.Mode().Perm(); got != c.want {
+			t.Errorf("%s 权限 = %o，want %o", c.path, got, c.want)
+		}
+	}
+}
+
 // 普通项目里的 export.jsonl.tmp 不是会话临时文件：不改它，也不因此收紧根目录。
 func TestTempFileDoesNotTriggerSessionDirHarden(t *testing.T) {
 	if runtime.GOOS == "windows" {

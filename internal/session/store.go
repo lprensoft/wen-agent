@@ -50,7 +50,13 @@ func hardenSessions(dir string) {
 		return // Windows 没有 Unix 权限位，os.Chmod 只会把只读属性清掉
 	}
 	// 末尾分隔符会让 Unix 的 Lstat 跟随最后的符号链接；先清掉再判断根节点。
+	// Clean 是字面计算，若路径里有 link/../ 这种组合，清理后的路径可能指向另一
+	// 个目录；身份不一致时跳过，避免改动另一套会话。
+	orig := dir
 	dir = filepath.Clean(dir)
+	if dir != orig && !privatefs.SameObject(orig, dir) {
+		return
+	}
 	root, err := os.Lstat(dir)
 	if err != nil || root.Mode()&os.ModeSymlink != 0 || !root.IsDir() {
 		// 根路径本身是链接时整棵树都不碰：它可能指向共享目录。

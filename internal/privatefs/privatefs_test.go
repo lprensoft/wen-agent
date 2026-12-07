@@ -82,6 +82,65 @@ func TestHardenSkipsSymlinkTarget(t *testing.T) {
 	}
 }
 
+// Clean 是字面计算；link/../ 这类路径在内核里解析到的是另一个目录。
+// 两边都存在时，身份不一致必须跳过，不能改到清理后那套数据。
+func TestHardenSkipsWhenCleanChangesObject(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Windows 的权限位与符号链接行为不适用")
+	}
+	base := t.TempDir()
+	sep := string(filepath.Separator)
+	linkTarget := filepath.Join(base, "b", "sub")
+	if err := os.MkdirAll(linkTarget, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(linkTarget, base+sep+"link"); err != nil {
+		t.Fatal(err)
+	}
+	// 内核实际访问：base/link/../sessions -> base/b/sessions
+	actualDir := filepath.Join(base, "b", "sessions")
+	actualFile := filepath.Join(actualDir, "a.md")
+	// Clean 得到的：base/sessions
+	cleanDir := filepath.Join(base, "sessions")
+	cleanFile := filepath.Join(cleanDir, "b.md")
+	for _, d := range []string{actualDir, cleanDir} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, f := range []string{actualFile, cleanFile} {
+		if err := os.WriteFile(f, []byte("x"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for path, mode := range map[string]os.FileMode{
+		actualDir: 0o755, cleanDir: 0o755, actualFile: 0o644, cleanFile: 0o644,
+	} {
+		if err := os.Chmod(path, mode); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	original := base + sep + "link" + sep + ".." + sep + "sessions"
+	Harden(original)
+
+	for _, c := range []struct {
+		path string
+		want os.FileMode
+	}{
+		{actualDir, 0o755}, {actualFile, 0o644},
+		{cleanDir, 0o755}, {cleanFile, 0o644},
+	} {
+		info, err := os.Stat(c.path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := info.Mode().Perm(); got != c.want {
+			t.Errorf("%s 权限 = %o，want %o", c.path, got, c.want)
+		}
+	}
+}
+
 // 根路径本身是链接时整棵树都不碰：它可能指向用户共享的目录。
 func TestHardenSkipsSymlinkedRoot(t *testing.T) {
 	if runtime.GOOS == "windows" {
