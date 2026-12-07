@@ -21,7 +21,7 @@ import (
 // 时间线：按日一行的「何时 + 什么转折」编年史。
 //
 // 长期记忆是按主题的（偏好/约定/事实/踩坑/经历），回答不了「我们最近经历了什么」——
-// 隔了几天再开口，模型只能靠检索碰运气。时间线补上这条轴：每天的对话攒进当日
+// 隔了几天再开口，模型只能靠检索碰运气。时间线补上这条轴：每天的对话与独白攒进当日
 // 缓冲（不新增模型调用），新一天的第一轮对话触发一次收束，把昨天提炼成一行
 // 「日期 | 关键事件」，最近若干条随 TurnPrompt 注入。
 //
@@ -46,12 +46,12 @@ const (
 
 // timelinePromptZH 把一天的对话收束成一行。SKIP 那条不能省：没有实质内容的一天
 // 硬凑一行，时间线很快会被「聊了聊天」这类废话填满。
-const timelinePromptZH = `下面是 %s 这一天的对话摘录。请把这一天概括成时间线上的一行记录：
+const timelinePromptZH = `下面是 %s 这一天的对话与独白摘录。请把这一天概括成时间线上的一行记录：
 这一天发生的关键事件、转折、决定或进展，一句话，不超过 60 字。
 只输出这一句话本身，不带日期、不带引号、不带任何解释。
 这一天没有实质内容（只是寒暄或没有要点的闲聊）时，只输出 SKIP。
 
-对话摘录：
+对话与独白摘录：
 %s`
 
 // timelineHeaderZH 领起本轮注入的时间线。
@@ -95,16 +95,21 @@ func dayOf(t time.Time) string { return t.Format("2006-01-02") }
 
 // ---------- 当日缓冲 ----------
 
-// appendDayBuf 把一轮对话追加进写入域的当日缓冲。在后台 goroutine 中执行，
-// 文件访问由 timelineMu 串行化。
+// appendDayBuf 把一轮对话或角色独白追加进写入域的当日缓冲。独白只记角色说了
+// 什么：机器注入的提示词不是对方说的话，写进去会把时间线读成一场不存在的对话。
+// 在后台 goroutine 中执行，文件访问由 timelineMu 串行化。
 func (p *Plugin) appendDayBuf(s settings, tag string, ev plugin.TurnEndEvent) {
 	dir := plugin.DomainDir(s.libBase, tag)
 	var b strings.Builder
-	if t := strings.TrimSpace(ev.UserInput); t != "" {
-		b.WriteString(prompt.Tf(s.lang, "prompt.memory.dialogue.user", "用户: %s\n", t))
-	}
-	if t := strings.TrimSpace(ev.FinalText); t != "" {
-		b.WriteString(prompt.Tf(s.lang, "prompt.memory.dialogue.assistant", "助手: %s\n", t))
+	if ev.Interactive {
+		if t := strings.TrimSpace(ev.UserInput); t != "" {
+			b.WriteString(prompt.Tf(s.lang, "prompt.memory.dialogue.user", "用户: %s\n", t))
+		}
+		if t := strings.TrimSpace(ev.FinalText); t != "" {
+			b.WriteString(prompt.Tf(s.lang, "prompt.memory.dialogue.assistant", "助手: %s\n", t))
+		}
+	} else if t := strings.TrimSpace(ev.FinalText); t != "" {
+		b.WriteString(prompt.Tf(s.lang, "prompt.memory.dialogue.solo", "角色独白: %s\n", t))
 	}
 	if b.Len() == 0 {
 		return

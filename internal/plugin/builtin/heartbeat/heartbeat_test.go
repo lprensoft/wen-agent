@@ -536,7 +536,7 @@ func TestGapNote(t *testing.T) {
 		{"跨天附冷唤醒提示", now.Add(-30 * time.Hour), "提示词\n\n【距上次对话】1 天 6 小时\n" + coldWakeNoteZH},
 	}
 	for _, c := range cases {
-		if got := gapNote("", "提示词", c.lastActive, now, 30*time.Minute); got != c.want {
+		if got := gapNote("", "提示词", c.lastActive, time.Time{}, now, 30*time.Minute); got != c.want {
 			t.Errorf("%s: gapNote = %q，期望 %q", c.name, got, c.want)
 		}
 	}
@@ -597,6 +597,71 @@ func TestLastBeatSurvivesRestart(t *testing.T) {
 	// 还剩约 20 分钟，不该立刻心跳
 	if left := time.Until(got.Add(60 * time.Minute)); left < 19*time.Minute {
 		t.Errorf("下次心跳只剩 %v，应还有约 20 分钟", left)
+	}
+}
+
+// 重启补跳会把倒计时起点拽进宽限期，但「距上次心跳」要给真实的上次心跳时刻：
+// 否则停机一整天后，模型看到的是「距上次心跳 28 分钟」，把很长一段空白当成刚醒过。
+func TestBeatGapUsesRealLastBeatAfterRestart(t *testing.T) {
+	stateDir := t.TempDir()
+	store := mustStore(t, t.TempDir())
+	m, err := store.Create()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.SetLastActive(m.ID, time.Now().Add(-48*time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	realBeat := time.Now().Add(-9 * time.Hour)
+	persistState(stateDir, state{
+		IntervalSeconds: int(60 * time.Minute / time.Second),
+		LastBeat:        realBeat,
+		LastBeatAt:      realBeat,
+	})
+
+	var sent string
+	turn := func(_ context.Context, _, input string) (string, error) {
+		sent = input
+		return "ok", nil
+	}
+	p := New()
+	if err := p.Init(plugin.InitContext{StateDir: stateDir, Sessions: store, RunTurn: turn},
+		map[string]any{"interval_minutes": 60, "dynamic": false}); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(p.Stop)
+
+	if err := p.beatAt(context.Background(), time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(sent, "距上次心跳") || !strings.Contains(sent, "9 小时") {
+		t.Errorf("距上次心跳应报真实的 9 小时，而不是宽限期里的倒计时起点：%q", sent)
+	}
+}
+
+// 首次启用时 Init 会把倒计时起点写进 LastBeat，但那一刻还没有真正心跳过。
+// 首拍前重启或保存配置，不能把这个起点当成「上次心跳」。
+func TestNoFakeLastBeatBeforeFirstBeat(t *testing.T) {
+	stateDir := t.TempDir()
+	store := mustStore(t, t.TempDir())
+	// 模拟首次启用后、首拍前落下的状态：只有倒计时起点，没有 LastBeatAt。
+	persistState(stateDir, state{
+		IntervalSeconds: int(60 * time.Minute / time.Second),
+		LastBeat:        time.Now().Add(-time.Minute),
+	})
+
+	p := New()
+	if err := p.Init(plugin.InitContext{StateDir: stateDir, Sessions: store, RunTurn: noTurn},
+		map[string]any{"interval_minutes": 60, "dynamic": false}); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(p.Stop)
+
+	p.mu.Lock()
+	got := p.lastBeatAt
+	p.mu.Unlock()
+	if !got.IsZero() {
+		t.Fatalf("首拍前不该有上次心跳，实际 %v", got)
 	}
 }
 

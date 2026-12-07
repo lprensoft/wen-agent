@@ -1,10 +1,13 @@
 package webfetch
 
 import (
+	"bufio"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -96,12 +99,98 @@ func TestRejectPrivateAddress(t *testing.T) {
 	} {
 		if _, err := fetch(t, tool, u); err == nil {
 			t.Errorf("%s should have been refused", u)
-		} else if !strings.Contains(err.Error(), "公网") {
-			t.Errorf("%s: expected the public-only message, got %v", u, err)
+		} else {
+			if !strings.Contains(err.Error(), "公网") {
+				t.Errorf("%s: expected the public-only message, got %v", u, err)
+			}
+			if plugin.IsRetryable(err) {
+				t.Errorf("%s: a blocked address must not be retryable", u)
+			}
 		}
 	}
 	if n := hits.Load(); n != 0 {
 		t.Errorf("a refused address must not reach the server, got %d requests", n)
+	}
+}
+
+// 只读请求的瞬时连接失败可以原地址重试。
+func TestTransientNetworkErrorIsRetryable(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
+	url := srv.URL
+	srv.Close()
+
+	_, err := fetch(t, newTool(t, nil), url)
+	if err == nil || !plugin.IsRetryable(err) {
+		t.Fatalf("连接失败应标记为可重试，实际 err=%v", err)
+	}
+}
+
+// Go 的传输层会把提前关闭的连接转成这个独立错误，也必须算可重试。
+func TestRetryableServerClosedIdle(t *testing.T) {
+	err := fmt.Errorf("Get %q: %w", "http://example.invalid/", errors.New("http: server closed idle connection"))
+	if !retryableNetworkErr(err) {
+		t.Fatalf("server closed idle connection 应可重试：%v", err)
+	}
+}
+
+// 响应头之前断开连接时，第一次失败应可重试；第二次连上就应成功。
+func TestHeadersClosedBeforeResponseIsRetryable(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	var first atomic.Bool
+	go func() {
+		for {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			// 先读完请求头，避免服务端在客户端还在写请求时就发响应/关连接，
+			// 否则会出现 unsolicited response 或连接被重置，断线时机不稳定。
+			br := bufio.NewReader(conn)
+			for {
+				line, err := br.ReadString('\n')
+				if err != nil || line == "\r\n" {
+					break
+				}
+			}
+			if first.CompareAndSwap(false, true) {
+				_ = conn.Close() // 第一次：响应头之前断开
+				continue
+			}
+			_, _ = io.WriteString(conn,
+				"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nhi")
+			_ = conn.Close()
+		}
+	}()
+
+	tool := newTool(t, map[string]any{"timeout_seconds": 2})
+	url := "http://" + ln.Addr().String()
+	if _, err := fetch(t, tool, url); err == nil || !plugin.IsRetryable(err) {
+		t.Fatalf("响应头前断开应标记为可重试，实际 err=%v", err)
+	}
+	out, err := fetch(t, tool, url)
+	if err != nil {
+		t.Fatalf("第二次请求应成功，实际 err=%v", err)
+	}
+	if !strings.Contains(out, "hi") {
+		t.Errorf("第二次请求内容不对：%q", out)
+	}
+}
+
+// 重定向循环不是瞬时故障：重试同一个地址还会循环，不能放行。
+func TestRedirectLoopIsNotRetryable(t *testing.T) {
+	var srv *httptest.Server
+	srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, srv.URL, http.StatusFound)
+	}))
+	defer srv.Close()
+
+	_, err := fetch(t, newTool(t, nil), srv.URL)
+	if err == nil || plugin.IsRetryable(err) || !strings.Contains(err.Error(), "重定向") {
+		t.Fatalf("重定向循环应返回不可重试的错误，实际 err=%v", err)
 	}
 }
 

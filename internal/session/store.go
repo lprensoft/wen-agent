@@ -8,12 +8,15 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
+	"runtime"
 	"sort"
 	"strings"
 	"sync"
 	"time"
 
 	"wen/internal/atomicfile"
+	"wen/internal/privatefs"
 )
 
 // Store 以 JSONL 文件形式管理 session：<dir>/<id>.jsonl，
@@ -26,10 +29,104 @@ type Store struct {
 }
 
 func NewStore(dir string) (*Store, error) {
-	if err := os.MkdirAll(dir, 0o755); err != nil {
+	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return nil, fmt.Errorf("create session dir: %w", err)
 	}
+	// 升级前留下的正文与附件可能还是 0644 / 0755。只收紧本插件认识的会话文件与
+	// images/files 附件目录：dir 允许指向用户已有的目录，不能把旁边的脚本也改掉。
+	hardenSessions(dir)
 	return &Store{dir: dir, locks: map[string]*sync.Mutex{}}, nil
+}
+
+// sessionIDPattern 是 CreateAt 生成的会话 ID 形状：20060102-150405 + 3 字节十六进制。
+// 迁移只认这个形状，避免把用户目录里同名的普通文件当成会话。
+var sessionIDPattern = regexp.MustCompile(`^\d{8}-\d{6}-[0-9a-f]{6}$`)
+
+// hardenSessions 收紧一个会话目录里已有的会话正文、附件目录与附件文件。
+// 不递归整棵树：dir 可能是用户指定的项目目录。只有当目录里全部是本插件认识的
+// 会话文件/目录时，才顺带把根目录收紧到 0700；混有普通项目文件就保持原样。
+func hardenSessions(dir string) {
+	if runtime.GOOS == "windows" {
+		return // Windows 没有 Unix 权限位，os.Chmod 只会把只读属性清掉
+	}
+	// 末尾分隔符会让 Unix 的 Lstat 跟随最后的符号链接；先清掉再判断根节点。
+	// Clean 是字面计算，若路径里有 link/../ 这种组合，清理后的路径可能指向另一
+	// 个目录；身份不一致时跳过，避免改动另一套会话。
+	orig := dir
+	dir = filepath.Clean(dir)
+	if dir != orig && !privatefs.SameObject(orig, dir) {
+		return
+	}
+	root, err := os.Lstat(dir)
+	if err != nil || root.Mode()&os.ModeSymlink != 0 || !root.IsDir() {
+		// 根路径本身是链接时整棵树都不碰：它可能指向共享目录。
+		return
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return
+	}
+	allManaged := true
+	managed := false
+	for _, e := range entries {
+		name := e.Name()
+		if e.Type()&os.ModeSymlink != 0 {
+			allManaged = false // 链接指向的可能是别处的文件，不能改它的权限
+			continue
+		}
+		if e.IsDir() {
+			if !sessionIDPattern.MatchString(name) {
+				allManaged = false
+				continue
+			}
+			managed = true
+			base := filepath.Join(dir, name)
+			hardenDir(base)
+			for _, sub := range []string{"images", "files"} {
+				privatefs.Harden(filepath.Join(base, sub))
+			}
+			continue
+		}
+		info, err := e.Info()
+		if err != nil || !info.Mode().IsRegular() {
+			allManaged = false
+			continue
+		}
+		if strings.HasSuffix(name, ".jsonl") {
+			if !sessionIDPattern.MatchString(strings.TrimSuffix(name, ".jsonl")) {
+				allManaged = false
+				continue
+			}
+			managed = true
+			_ = os.Chmod(filepath.Join(dir, name), 0o600)
+			continue
+		}
+		if strings.HasSuffix(name, ".jsonl.tmp") {
+			// 原子回写留下的临时文件；只有去掉后缀后仍是会话 ID 才认。
+			if !sessionIDPattern.MatchString(strings.TrimSuffix(name, ".jsonl.tmp")) {
+				allManaged = false
+				continue
+			}
+			managed = true
+			_ = os.Chmod(filepath.Join(dir, name), 0o600)
+			continue
+		}
+		allManaged = false
+	}
+	if allManaged && managed {
+		hardenDir(dir)
+	}
+}
+
+// hardenDir 只处理真实目录，跳过链接与普通文件。
+func hardenDir(path string) {
+	info, err := os.Lstat(path)
+	if err != nil || !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
+		return
+	}
+	if info.Mode().Perm() != 0o700 {
+		_ = os.Chmod(path, 0o700)
+	}
 }
 
 func (s *Store) lock(id string) *sync.Mutex {
@@ -72,9 +169,10 @@ func (s *Store) CreateAt(now time.Time) (Meta, error) {
 		return Meta{}, err
 	}
 	line, _ := json.Marshal(meta)
-	if err := os.WriteFile(p, append(line, '\n'), 0o644); err != nil {
+	if err := os.WriteFile(p, append(line, '\n'), 0o600); err != nil {
 		return Meta{}, fmt.Errorf("create session: %w", err)
 	}
+	_ = os.Chmod(p, 0o600)
 	return meta, nil
 }
 
@@ -180,11 +278,13 @@ func (s *Store) Append(id string, msg StoredMessage) error {
 	if _, err := os.Stat(p); err != nil {
 		return fmt.Errorf("session %s: %w", id, err)
 	}
-	f, err := os.OpenFile(p, os.O_APPEND|os.O_WRONLY, 0o644)
+	f, err := os.OpenFile(p, os.O_APPEND|os.O_WRONLY, 0o600)
 	if err != nil {
 		return err
 	}
 	defer f.Close()
+	// 正文与附件同级：收紧升级前留下的 0644，别让会话内容比密钥更松。
+	_ = os.Chmod(p, 0o600)
 	line, err := json.Marshal(msg)
 	if err != nil {
 		return err
@@ -354,9 +454,10 @@ func (s *Store) updateMeta(id string, mutate func(*Meta)) error {
 
 	tmp := p + ".tmp"
 	out := append(line, raw[idx:]...)
-	if err := os.WriteFile(tmp, out, 0o644); err != nil {
+	if err := os.WriteFile(tmp, out, 0o600); err != nil {
 		return err
 	}
+	_ = os.Chmod(tmp, 0o600)
 	return atomicfile.Rename(tmp, p)
 }
 
@@ -387,9 +488,10 @@ func (s *Store) Replace(id string, msgs []StoredMessage) error {
 		buf = append(buf, '\n')
 	}
 	tmp := p + ".tmp"
-	if err := os.WriteFile(tmp, buf, 0o644); err != nil {
+	if err := os.WriteFile(tmp, buf, 0o600); err != nil {
 		return err
 	}
+	_ = os.Chmod(tmp, 0o600)
 	return atomicfile.Rename(tmp, p)
 }
 

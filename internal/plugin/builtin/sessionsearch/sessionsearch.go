@@ -15,6 +15,7 @@ import (
 
 	"wen/internal/i18n"
 	"wen/internal/plugin"
+	"wen/internal/privatefs"
 	"wen/internal/prompt"
 	"wen/internal/session"
 )
@@ -121,6 +122,17 @@ func (p *Plugin) Init(ictx plugin.InitContext, cfg map[string]any) error {
 		return fmt.Errorf(i18n.T(ictx.Lang, "plugin.session_search.err.open_dir",
 			"打开会话目录失败: %w"), err)
 	}
+	archiveDir := ""
+	if ictx.StateDir != "" {
+		archiveDir = filepath.Join(ictx.StateDir, "archives")
+	}
+	// 升级前留下的归档目录与文件可能还是 0755 / 0644；热重载不必重扫。
+	if !ictx.Reload && archiveDir != "" {
+		privatefs.Harden(ictx.StateDir)
+		for _, tag := range plugin.ReadDomains(archiveDir, plugin.Scope{}) {
+			privatefs.Harden(plugin.DomainDir(archiveDir, tag))
+		}
+	}
 
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -128,10 +140,7 @@ func (p *Plugin) Init(ictx plugin.InitContext, cfg map[string]any) error {
 	p.lang = ictx.Lang
 	p.dir = ictx.SessionDir
 	p.store = store
-	p.archiveDir = ""
-	if ictx.StateDir != "" {
-		p.archiveDir = filepath.Join(ictx.StateDir, "archives")
-	}
+	p.archiveDir = archiveDir
 	p.maxScanSessions = plugin.CfgInt(cfg, "max_scan_sessions", defaultMaxScanSessions)
 	p.maxSnippets = plugin.CfgInt(cfg, "max_snippets", defaultMaxSnippets)
 	p.maxBytes = plugin.CfgInt(cfg, "max_bytes", defaultMaxBytes)

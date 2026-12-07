@@ -115,6 +115,10 @@ type Plugin struct {
 	adjusted   bool          // cur 是动态判定调整出来的，而非基础间隔的副本
 	lastActive time.Time     // 最近一次真人交互轮次的时间
 	lastBeat   time.Time
+	// lastBeatAt 是上一次心跳真正发生的时刻。lastBeat 是倒计时起点，真人开口会把它
+	// 重置到那一刻、重启补跳又会把它拽进宽限期，都不能代表「上次心跳」。提示词里的
+	// 「距上次心跳」只认这个值。
+	lastBeatAt time.Time
 	lastDecay  time.Time // 上一次空闲衰减检查的计划时刻（按 decayEvery 推进，不跟随实际处理时刻）
 	// clockGen 每收到一次倒计时重设就加一，即使新时刻没有前移（延迟到达的轮次
 	// 结束通知会带早于本次尝试的时间戳）。撞忙结果回来时凭它认出「这次尝试的
@@ -506,6 +510,10 @@ func (p *Plugin) Init(ictx plugin.InitContext, cfg map[string]any) error {
 	p.cur, p.adjusted = st.resolve(p.base, p.dynamic, p.normalize)
 	p.lastActive = p.probeLastActiveLocked()
 	p.lastBeat = p.resumeLastBeat(st.LastBeat, p.lastActive, p.nowTime())
+	// 只认真正记过心跳的时刻。旧状态没有这个字段时留零：宁可第一次醒来先不报
+	// 「距上次心跳」，也不能把 LastBeat（可能只是首次启用时写下的倒计时起点）
+	// 当成一次真实心跳。
+	p.lastBeatAt = st.LastBeatAt
 	p.lastDecay = p.nowTime()
 	// 情境跟着状态走；配置里已经删掉的情境名不保留，否则 beat 会去查一个不存在的键
 	if _, ok := p.contexts[st.Context]; ok {
@@ -592,7 +600,8 @@ func (p *Plugin) Stop() {
 
 // ---------- 状态持久化（state.json） ----------
 
-// state 是重启后要接着用的东西：当前间隔，以及上一次心跳发生在什么时刻。
+// state 是重启后要接着用的东西：当前间隔、倒计时起点，以及上一次心跳真正发生的
+// 时刻（两者不是一回事，见 LastBeatAt）。
 //
 // 此前只存了间隔，Init 把倒计时清零重算，于是重启比心跳间隔更频繁时，心跳一次都
 // 不会触发。定时类状态一律记「上一次发生的时刻」而不是「还剩多久」——进程内的
@@ -606,6 +615,10 @@ type state struct {
 	// 会盖住新配的基础间隔——设置页上那一项就永远改不动了。
 	Adjusted bool      `json:"adjusted,omitempty"`
 	LastBeat time.Time `json:"last_beat,omitempty"`
+	// LastBeatAt 是上一次心跳真正发生的时刻。与 LastBeat 分开：后者倒数计时用，
+	// 真人说话会把它重置到谈话时刻，重启补跳又会把它拽进宽限期；提示词里的
+	// 「距上次心跳」不能拿它算。
+	LastBeatAt time.Time `json:"last_beat_at,omitempty"`
 	// Context 是模型切到的情境（对应配置里的情境提示词名）。
 	Context string `json:"context,omitempty"`
 	// PausedUntil / PausedAt：暂停到何时、设于何时。要恢复暂停必须两个都看——
@@ -689,6 +702,7 @@ func (p *Plugin) stateLocked() state {
 		IntervalSeconds: int(p.cur / time.Second),
 		Adjusted:        p.adjusted,
 		LastBeat:        p.lastBeat,
+		LastBeatAt:      p.lastBeatAt,
 		Context:         p.curContext,
 		PausedUntil:     p.pausedUntil,
 		PausedAt:        p.pausedAt,

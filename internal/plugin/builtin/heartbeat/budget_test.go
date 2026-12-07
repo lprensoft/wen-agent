@@ -49,6 +49,9 @@ func TestBudgetExceededKeepsBeat(t *testing.T) {
 	if !paused {
 		t.Fatal("应记下「后台因预算暂停」")
 	}
+	if p.lastBeatAt.Equal(now) {
+		t.Fatal("入口就被预算拦下的这一拍没有醒过，不该记作上次心跳")
+	}
 	// 下一拍是正常间隔之后，不是立刻——紧凑循环正是要避免的
 	if got := next.Sub(now); got != 30*time.Minute {
 		t.Fatalf("下一拍应在 %v 之后，实际 %v", 30*time.Minute, got)
@@ -101,13 +104,16 @@ func TestMidTurnBudgetStillKeepsBeat(t *testing.T) {
 		t.Fatalf("预算用尽不该把错误抛给调度方: %v", err)
 	}
 	p.mu.Lock()
-	beat, paused := p.lastBeat, p.budgetPaused
+	beat, paused, beatAt := p.lastBeat, p.budgetPaused, p.lastBeatAt
 	p.mu.Unlock()
 	if !beat.Equal(now) {
 		t.Fatalf("轮次中途被预算拦下同样不该回滚 lastBeat: %v，期望 %v", beat, now)
 	}
 	if !paused {
 		t.Fatal("应记下「后台因预算暂停」")
+	}
+	if !beatAt.Equal(now) {
+		t.Fatalf("轮次已经跑过再被预算拦下，应记下这次醒来：%v，期望 %v", beatAt, now)
 	}
 }
 

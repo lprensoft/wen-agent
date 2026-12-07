@@ -4,12 +4,110 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
 	"wen/internal/plugin"
 )
+
+// 升级前留下的记忆目录与文件可能还是 0755 / 0644；初始化时要把已有库一并收紧。
+func TestInitHardensExistingLibrary(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Windows 不区分权限位")
+	}
+	stateDir := t.TempDir()
+	lib := filepath.Join(stateDir, "memories")
+	forgotten := filepath.Join(lib, "forgotten")
+	if err := os.MkdirAll(forgotten, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	files := []string{filepath.Join(lib, "a.md"), filepath.Join(lib, "a.md.bak"), filepath.Join(forgotten, "b.md")}
+	for _, p := range files {
+		if err := os.WriteFile(p, []byte("x"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// 显式设权，避免测试进程的 umask 让初始权限不一致。
+	for path, mode := range map[string]os.FileMode{
+		lib: 0o755, forgotten: 0o755, files[0]: 0o644, files[1]: 0o644, files[2]: 0o644,
+	} {
+		if err := os.Chmod(path, mode); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	p := New()
+	if err := p.Init(plugin.InitContext{StateDir: stateDir}, nil); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(p.Stop)
+
+	check := func(path string, want os.FileMode) {
+		t.Helper()
+		info, err := os.Stat(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := info.Mode().Perm(); got != want {
+			t.Errorf("%s 权限 = %o，want %o", path, got, want)
+		}
+	}
+	check(lib, 0o700)
+	check(forgotten, 0o700)
+	for _, p := range files {
+		check(p, 0o600)
+	}
+}
+
+// 运行中从全局库切到项目库时，目标项目库可能第一次打开，Reload=true 也不能跳过迁移。
+func TestSwitchToProjectLibraryHardensIt(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Windows 不区分权限位")
+	}
+	work := t.TempDir()
+	stateDir := t.TempDir()
+	lib := filepath.Join(work, ".wen", "memories")
+	if err := os.MkdirAll(lib, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	file := filepath.Join(lib, "old.md")
+	if err := os.WriteFile(file, []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(lib, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(file, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	p := New()
+	if err := p.Init(plugin.InitContext{StateDir: stateDir}, nil); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(p.Stop)
+	// 模拟设置页从全局库切到项目库：同一个插件实例，Reload 为真。
+	if err := p.Init(plugin.InitContext{StateDir: stateDir, Workdir: work, Reload: true},
+		map[string]any{"scope": "project"}); err != nil {
+		t.Fatal(err)
+	}
+
+	check := func(path string, want os.FileMode) {
+		t.Helper()
+		info, err := os.Stat(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := info.Mode().Perm(); got != want {
+			t.Errorf("%s 权限 = %o，want %o", path, got, want)
+		}
+	}
+	check(lib, 0o700)
+	check(file, 0o600)
+}
 
 // newTestPlugin 返回一个已初始化到临时目录的插件。
 func newTestPlugin(t *testing.T, cfg map[string]any) *Plugin {

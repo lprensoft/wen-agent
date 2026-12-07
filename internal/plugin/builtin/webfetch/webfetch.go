@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"strings"
@@ -196,6 +197,14 @@ func (t *tool) Execute(ctx context.Context, args json.RawMessage) (string, error
 		if errors.Is(err, plugin.ErrBlockedAddr) {
 			return "", blockedErr(s.lang)
 		}
+		if errors.Is(err, errTooManyRedirectsSentinel) {
+			return "", errTooManyRedirects(s.lang)
+		}
+		// 只读请求：连接拒绝、超时、临时 DNS 失败这类可恢复问题时，服务恢复后
+		// 用原地址再试是安全的；地址写错、证书错误不标记。
+		if retryableNetworkErr(err) {
+			return "", plugin.Retryable(err)
+		}
 		return "", err
 	}
 	defer resp.Body.Close()
@@ -203,7 +212,8 @@ func (t *tool) Execute(ctx context.Context, args json.RawMessage) (string, error
 	// 多读 1 字节以判断是否超限
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, int64(s.maxBytes)+1))
 	if err != nil {
-		return "", err
+		// 读到一半断开同样是只读请求的瞬时失败，可以原地址重试。
+		return "", plugin.Retryable(err)
 	}
 	raw = plugin.NormalizeEncoding(raw)
 	raw, truncated := plugin.TruncateUTF8(raw, s.maxBytes)
@@ -229,8 +239,44 @@ func blockedErr(lang string) error {
 		"这个地址指向本机或内网，抓不了；只能抓公网地址。"))
 }
 
+// retryableNetworkErr 只认能指望重试成功的网络失败：拨号/读写错误、超时、临时 DNS。
+// DNS 查无此名、证书错误等重试同一个地址也不会变，不标记。
+func retryableNetworkErr(err error) bool {
+	if errors.Is(err, context.DeadlineExceeded) {
+		return true
+	}
+	// 服务器或代理在发响应头之前关闭连接时，client.Do 可能只包一个 io.EOF；
+	// 下一次连接通常就好了。Go 的传输层也可能把它转成这个独立错误。
+	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) ||
+		strings.Contains(err.Error(), "server closed idle connection") {
+		return true
+	}
+	var dns *net.DNSError
+	if errors.As(err, &dns) {
+		return !dns.IsNotFound
+	}
+	var op *net.OpError
+	if errors.As(err, &op) {
+		return true
+	}
+	var ne net.Error
+	if errors.As(err, &ne) {
+		return ne.Timeout() || ne.Temporary()
+	}
+	return false
+}
+
+// errTooManyRedirectsSentinel 只用来分类：重定向错误不能当成瞬时网络失败去重试。
+var errTooManyRedirectsSentinel = errors.New("too many redirects")
+
+type redirectsError struct{ msg string }
+
+func (e *redirectsError) Error() string        { return e.msg }
+func (e *redirectsError) Unwrap() error        { return errTooManyRedirectsSentinel }
+func (e *redirectsError) Is(target error) bool { return target == errTooManyRedirectsSentinel }
+
 func errTooManyRedirects(lang string) error {
-	return fmt.Errorf("%s", prompt.T(lang, "prompt.web_fetch.result.redirects", "重定向太多次，抓不到这个页面。"))
+	return &redirectsError{msg: prompt.T(lang, "prompt.web_fetch.result.redirects", "重定向太多次，抓不到这个页面。")}
 }
 
 func looksLikeHTML(s string) bool {

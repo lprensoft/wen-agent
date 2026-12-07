@@ -82,7 +82,7 @@ People change over time together: they pick up a phrase from the other person, g
 - **Visible and under your control**: when a reflection changes something, a line "🌱 Growth: …" is left in the session (for you only; it never enters the model's context), and `/status` gets a summary line. The gear on the settings page has "Approve this change" and "Reject this change" (with the proposal's text after the description), "Undo the last change", "View growth log" (with basis and reasons) and "Clear all growth".
 - **Character state page**: small changes, core changes and the one awaiting approval, per persona; small changes can be edited or let go, and the pending one approved or rejected there (same rules as the card's buttons).
 - **Settled changes are not written back into the character sheet**: they stay a separate layer, so you can always tell what you wrote from what the character grew. To make one permanent, copy it into the sheet yourself and clear it here.
-- **Injection**: approved bigger changes and the small changes are injected every turn as `[Changes These Days]`, with guidance to let them show naturally rather than announce "I have changed". Nothing is injected until something has grown, so it costs nothing before then.
+- **Injection**: approved bigger changes and the small changes are injected every turn as `[Changes These Days]`, each with its basis and why it is still the same person underneath, so the model can connect a change to the event it grew out of. The guidance says to let them show naturally rather than announce "I have changed", and never to read the basis aloud. Nothing is injected until something has grown, so it costs nothing before then.
 
 | Setting | Default | Description |
 |---|---|---|

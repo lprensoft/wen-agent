@@ -235,6 +235,7 @@ func (p *Plugin) beat(ctx context.Context) { _ = p.beatAt(ctx, p.nowTime()) }
 func (p *Plugin) beatAt(ctx context.Context, now time.Time) error {
 	p.mu.Lock()
 	prevBeat := p.lastBeat
+	prevBeatAt := p.lastBeatAt
 	// 暂停到点后的第一拍是「睡醒」：节奏恢复到基础值——睡前的快慢都属于睡前那段
 	// 对话，人睡一觉起来回到平常状态。与 OnTurnEnd 的「见人恢复常态」是同一条规则，
 	// 只是醒来这一次连快节奏也不保留：隔了一觉，热聊的势头已经不在了。
@@ -271,7 +272,7 @@ func (p *Plugin) beatAt(ctx context.Context, now time.Time) error {
 	defer cancel()
 	// 心跳提示词是一次性输入：只发给当轮模型，不留在后续上下文，界面不按用户消息展示
 	tctx = plugin.WithEphemeralInput(tctx)
-	input := gapNote(lang, beatPrompt, lastActive, now, cur)
+	input := gapNote(lang, beatPrompt, lastActive, prevBeatAt, now, cur)
 	_, err = runTurn(tctx, sid, input)
 	// 理由在 TurnPrompt（可见域裁决之后）才被领取；失败就放回公告板等下一拍。
 	p.settleCues(err == nil)
@@ -286,6 +287,11 @@ func (p *Plugin) beatAt(ctx context.Context, now time.Time) error {
 		if first {
 			i18n.Logf(p.langOf(), "log.heartbeat.budget_paused",
 				"heartbeat: 本月用量预算已用尽，心跳轮次暂停（调高预算或下个月恢复后继续）")
+		}
+		// 入口就被拦下的那一拍没有醒过；轮次已经发出请求后才耗尽额度的，模型可能
+		// 已经响应甚至执行过工具，这一次醒来要记下来。
+		if plugin.BudgetStoppedMidTurn(err) {
+			p.recordBeatAt(now)
 		}
 		return nil
 	}
@@ -331,7 +337,22 @@ func (p *Plugin) beatAt(ctx context.Context, now time.Time) error {
 	case err != nil && ctx.Err() == nil: // 停止时的取消错误不值得记
 		i18n.Logf(p.langOf(), "log.heartbeat.turn_failed", "heartbeat: 心跳轮次失败: %v", err)
 	}
+	// 这一拍真的醒过了才更新「上次心跳」。撞忙跳过的那一拍没有跑轮次，提示词里
+	// 要报的仍是上一次真正醒来的时刻；否则一次长时间的会话忙会把这段空白抹平。
+	if !errors.Is(err, plugin.ErrSessionBusy) {
+		p.recordBeatAt(now)
+	}
 	return nil
+}
+
+// recordBeatAt 记下这一拍确实醒过并落盘。倒计时起点 lastBeat 会被真人开口重置、
+// 被重启宽限期拽近，不能拿它当「上次心跳」。
+func (p *Plugin) recordBeatAt(at time.Time) {
+	p.mu.Lock()
+	p.lastBeatAt = at
+	dir, st := p.snapshotStateLocked()
+	p.mu.Unlock()
+	p.commitState(dir, st)
 }
 
 // withCues 把待说的开口理由附在心跳输入末尾。理由给出的是「发生了什么」，
@@ -382,26 +403,35 @@ const coldWakeNoteZH = "距上次对话已久：先回顾已保存的记忆与�
 // 心跳本来就以天计的人，半天不算「久」。
 const coldWakeAfter = 12 * time.Hour
 
-// gapNote 在心跳提示词末尾附上距上次真人对话的时长。
+// gapNote 在心跳提示词末尾附上距上次真人对话、距上次心跳的时长。
 //
 // 模型能从环境块知道“现在几点”，却无从得知“上一条消息是什么时候”——历史消息
 // 进上下文时只带 role 与 content，时间戳留在了盘上。没有这一行，提示词只能写“很久
 // 没聊了”这类写死的模糊措辞，而刚聊完五分钟与隔了一夜显然该说不同的话。
 //
+// 还要单独说「距上次心跳」：上一次对话可能在几天前，而心跳一直按小时醒着，只给
+// 「距上次对话」时，提示词里「变化的幅度要与实际过去的时间相称」就失去参照——角色
+// 会以为已经很久没动，其实半小时前刚醒过。只在上一次心跳晚于上一次对话时附：真人
+// 刚说过话时，最近一次交互是那场对话，再报一个更早的心跳间隔只会把两段时间混在一起。
+//
 // 时间未知或不足一分钟时不附：“未知”只是噪声，而刚聊完就心跳本就不应发生（真人
 // 轮次会重置心跳时钟）。间隔超过冷唤醒门槛时另附一句重定向提示。
-func gapNote(lang, beatPrompt string, lastActive, now time.Time, cur time.Duration) string {
-	if lastActive.IsZero() {
-		return beatPrompt
+func gapNote(lang, beatPrompt string, lastActive, lastBeat, now time.Time, cur time.Duration) string {
+	out := beatPrompt
+	if !lastActive.IsZero() {
+		if gap := now.Sub(lastActive); gap >= time.Minute {
+			out += prompt.Tf(lang, "prompt.heartbeat.gap_note", "\n\n【距上次对话】%s",
+				humanDur(lang, gap))
+			if gap >= max(coldWakeAfter, 3*cur) {
+				out += "\n" + prompt.T(lang, "prompt.heartbeat.cold_wake", coldWakeNoteZH)
+			}
+		}
 	}
-	gap := now.Sub(lastActive)
-	if gap < time.Minute {
-		return beatPrompt
-	}
-	out := beatPrompt + prompt.Tf(lang, "prompt.heartbeat.gap_note", "\n\n【距上次对话】%s",
-		humanDur(lang, gap))
-	if gap >= max(coldWakeAfter, 3*cur) {
-		out += "\n" + prompt.T(lang, "prompt.heartbeat.cold_wake", coldWakeNoteZH)
+	if !lastBeat.IsZero() && lastBeat.After(lastActive) {
+		if gap := now.Sub(lastBeat); gap >= time.Minute {
+			out += prompt.Tf(lang, "prompt.heartbeat.beat_note", "\n【距上次心跳】%s",
+				humanDur(lang, gap))
+		}
 	}
 	return out
 }

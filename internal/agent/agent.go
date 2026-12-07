@@ -13,6 +13,7 @@ import (
 	"wen/internal/i18n"
 	"wen/internal/llm"
 	"wen/internal/plugin"
+	"wen/internal/prompt"
 	"wen/internal/session"
 	"wen/internal/usage"
 )
@@ -749,10 +750,14 @@ func (a *Agent) run(ctx context.Context, sessionID, userInput string, images []l
 
 		for _, call := range r.toolCalls {
 			emit(Event{Type: EventToolStart, ToolCallID: call.ID, ToolName: call.Name, ToolArgs: call.Arguments})
-			// 护栏先看一眼：重复的调用不执行，把「已经做完了」当场告诉模型
+			// 护栏先看一眼：重复的调用不执行，把「不要再提交」当场告诉模型
 			result := guard.check(a.opts.Lang, call)
 			if result == "" {
-				result = a.execute(ctx, call)
+				var done bool
+				result, done = a.execute(ctx, call)
+				if done {
+					guard.done(call)
+				}
 			} else {
 				i18n.Logf(a.opts.Lang, "log.agent.tool_blocked", "agent: 拦下重复的工具调用 %s（本轮第 %d 次拦截）", call.Name, guard.hits)
 			}
@@ -1187,20 +1192,32 @@ func (a *Agent) toolSpecs() []llm.ToolSpec {
 	return specs
 }
 
-func (a *Agent) execute(ctx context.Context, call llm.ToolCall) string {
+// execute 跑一个工具。第二个返回值报告这次调用是否已经「用掉了」：成功，或者失败
+// 但明确不可重试（可能已送达、被用户拒绝、参数错误）都为真，同名同参的重试会被
+// 护栏拦下；可安全重试的失败（超时、临时连接失败）为假，模型可以用原参数再试。
+func (a *Agent) execute(ctx context.Context, call llm.ToolCall) (string, bool) {
 	tool, ok := a.plugins.FindTool(call.Name)
 	if !ok {
-		return fmt.Sprintf("error: unknown tool %q", call.Name)
+		return fmt.Sprintf("error: unknown tool %q", call.Name), true
 	}
 	result, err := tool.Execute(ctx, call.Arguments)
 	if err != nil {
-		// 错误也作为结果反馈给模型，让其决定下一步
-		return fmt.Sprintf("error: %v", err)
+		// 错误也作为结果反馈给模型；有部分输出时一并保留（命令非零退出、超时）。
+		msg := fmt.Sprintf("error: %v", err)
+		if result != "" {
+			msg = result + "\n" + msg
+		}
+		retryable := plugin.IsRetryable(err)
+		if retryable {
+			// 模型受系统提示约束，不会主动重试同一个调用；可重试的失败必须明说。
+			msg += prompt.T(a.opts.Lang, "prompt.core.tool_guard.retryable", guardRetryableZH)
+		}
+		return msg, !retryable
 	}
 	if result == "" {
 		result = "(empty output)"
 	}
-	return result
+	return result, true
 }
 
 // append 落盘一条消息。tag 是本轮的可见域标签，一轮内的 user / assistant / tool

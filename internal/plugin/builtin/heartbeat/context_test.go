@@ -350,14 +350,31 @@ func TestStatusLinesShowPauseAndContext(t *testing.T) {
 func TestColdWakeThresholdScalesWithInterval(t *testing.T) {
 	now := time.Now()
 	// 间隔 30 分钟：门槛 12 小时
-	if got := gapNote("", "p", now.Add(-13*time.Hour), now, 30*time.Minute); !strings.Contains(got, coldWakeNoteZH) {
+	if got := gapNote("", "p", now.Add(-13*time.Hour), time.Time{}, now, 30*time.Minute); !strings.Contains(got, coldWakeNoteZH) {
 		t.Error("超过 12 小时应附冷唤醒提示")
 	}
-	if got := gapNote("", "p", now.Add(-11*time.Hour), now, 30*time.Minute); strings.Contains(got, coldWakeNoteZH) {
+	if got := gapNote("", "p", now.Add(-11*time.Hour), time.Time{}, now, 30*time.Minute); strings.Contains(got, coldWakeNoteZH) {
 		t.Error("不足 12 小时不该附")
 	}
 	// 间隔 8 小时：门槛抬到 24 小时，13 小时不算「久」
-	if got := gapNote("", "p", now.Add(-13*time.Hour), now, 8*time.Hour); strings.Contains(got, coldWakeNoteZH) {
+	if got := gapNote("", "p", now.Add(-13*time.Hour), time.Time{}, now, 8*time.Hour); strings.Contains(got, coldWakeNoteZH) {
 		t.Error("心跳以天计时门槛应随间隔抬高")
+	}
+}
+
+// 上一次心跳晚于上一次对话时要单独给出「距上次心跳」：只有「距上次对话」时，
+// 心跳连续醒着的那几个小时在提示词里看不见。
+func TestGapNoteIncludesLastBeat(t *testing.T) {
+	now := time.Now()
+	got := gapNote("", "p", now.Add(-48*time.Hour), now.Add(-30*time.Minute), now, 30*time.Minute)
+	for _, want := range []string{"距上次对话", "距上次心跳"} {
+		if !strings.Contains(got, want) {
+			t.Errorf("应附 %q：%q", want, got)
+		}
+	}
+	// 真人刚说过话时心跳时钟被重置到那一刻，两行说的是同一件事，不重复
+	got = gapNote("", "p", now.Add(-time.Hour), now.Add(-time.Hour), now, 30*time.Minute)
+	if strings.Contains(got, "距上次心跳") {
+		t.Errorf("与上次对话同一时刻时不该重复：%q", got)
 	}
 }

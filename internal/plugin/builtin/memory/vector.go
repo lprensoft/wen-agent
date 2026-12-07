@@ -183,10 +183,10 @@ func (ix *vecIndex) saveLocked() error {
 	if err != nil {
 		return err
 	}
-	if err := os.MkdirAll(filepath.Dir(ix.path), 0o755); err != nil {
+	if err := os.MkdirAll(filepath.Dir(ix.path), 0o700); err != nil {
 		return err
 	}
-	return atomicfile.WriteFile(ix.path, raw, 0o644)
+	return atomicfile.WriteFile(ix.path, raw, 0o600)
 }
 
 func encodeVec(v []float32) string {
