@@ -49,6 +49,8 @@ func hardenSessions(dir string) {
 	if runtime.GOOS == "windows" {
 		return // Windows 没有 Unix 权限位，os.Chmod 只会把只读属性清掉
 	}
+	// 末尾分隔符会让 Unix 的 Lstat 跟随最后的符号链接；先清掉再判断根节点。
+	dir = filepath.Clean(dir)
 	root, err := os.Lstat(dir)
 	if err != nil || root.Mode()&os.ModeSymlink != 0 || !root.IsDir() {
 		// 根路径本身是链接时整棵树都不碰：它可能指向共享目录。

@@ -21,6 +21,8 @@ func Harden(root string) {
 	if root == "" || runtime.GOOS == "windows" {
 		return
 	}
+	// 末尾分隔符会让 Lstat 跟随最后的符号链接；先清掉再判断根节点。
+	root = filepath.Clean(root)
 	info, err := os.Lstat(root)
 	if err != nil {
 		return

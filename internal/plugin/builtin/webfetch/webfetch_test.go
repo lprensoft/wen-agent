@@ -1,6 +1,7 @@
 package webfetch
 
 import (
+	"bufio"
 	"context"
 	"encoding/json"
 	"errors"
@@ -124,6 +125,14 @@ func TestTransientNetworkErrorIsRetryable(t *testing.T) {
 	}
 }
 
+// Go 的传输层会把提前关闭的连接转成这个独立错误，也必须算可重试。
+func TestRetryableServerClosedIdle(t *testing.T) {
+	err := fmt.Errorf("Get %q: %w", "http://example.invalid/", errors.New("http: server closed idle connection"))
+	if !retryableNetworkErr(err) {
+		t.Fatalf("server closed idle connection 应可重试：%v", err)
+	}
+}
+
 // 响应头之前断开连接时，第一次失败应可重试；第二次连上就应成功。
 func TestHeadersClosedBeforeResponseIsRetryable(t *testing.T) {
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
@@ -138,8 +147,17 @@ func TestHeadersClosedBeforeResponseIsRetryable(t *testing.T) {
 			if err != nil {
 				return
 			}
+			// 先读完请求头，避免服务端在客户端还在写请求时就发响应/关连接，
+			// 否则会出现 unsolicited response 或连接被重置，断线时机不稳定。
+			br := bufio.NewReader(conn)
+			for {
+				line, err := br.ReadString('\n')
+				if err != nil || line == "\r\n" {
+					break
+				}
+			}
 			if first.CompareAndSwap(false, true) {
-				_ = conn.Close()
+				_ = conn.Close() // 第一次：响应头之前断开
 				continue
 			}
 			_, _ = io.WriteString(conn,

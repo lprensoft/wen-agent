@@ -106,8 +106,9 @@ func TestHardenSkipsSymlinkedRoot(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	Harden(link)
-
+	for _, root := range []string{link, link + string(filepath.Separator)} {
+		Harden(root)
+	}
 	check := func(path string, want os.FileMode) {
 		t.Helper()
 		info, err := os.Lstat(path)

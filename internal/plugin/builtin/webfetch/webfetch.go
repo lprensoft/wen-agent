@@ -246,8 +246,9 @@ func retryableNetworkErr(err error) bool {
 		return true
 	}
 	// 服务器或代理在发响应头之前关闭连接时，client.Do 可能只包一个 io.EOF；
-	// 下一次连接通常就好了。
-	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+	// 下一次连接通常就好了。Go 的传输层也可能把它转成这个独立错误。
+	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) ||
+		strings.Contains(err.Error(), "server closed idle connection") {
 		return true
 	}
 	var dns *net.DNSError

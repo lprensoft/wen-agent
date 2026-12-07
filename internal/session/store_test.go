@@ -172,8 +172,10 @@ func TestSessionDirSymlinkRootIsNotFollowed(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if _, err := NewStore(link); err != nil {
-		t.Fatal(err)
+	for _, dir := range []string{link, link + string(filepath.Separator)} {
+		if _, err := NewStore(dir); err != nil {
+			t.Fatal(err)
+		}
 	}
 	for _, c := range []struct {
 		path string
