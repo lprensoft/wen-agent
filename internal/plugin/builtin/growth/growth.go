@@ -280,8 +280,9 @@ func (p *Plugin) TurnPrompt(ctx context.Context, ev plugin.TurnEvent) (string, e
 }
 
 // renderBlock 按预算渲染注入块。先保「结论 + 依据」，再按预算逐级降级：去掉起始
-// 日期 → 只留最近几条小变化（仍带依据）→ 依据也放不下时退回只留正文 → 再截条数。
-// 核心条数少且分量重，永远保留。
+// 日期 → 只留最近几条小变化（仍带依据）→ 依据放不下时退回只留正文 → 再截条数。
+// 截条数时至少留一条，不能为了保住依据提示把最后一条结论也省掉。核心条数少且
+// 分量重，永远保留。
 func renderBlock(lang string, st State, maxBytes int) string {
 	build := func(withDate, withEvidence bool, details []Entry, omitted int) string {
 		var b strings.Builder
@@ -321,16 +322,18 @@ func renderBlock(lang string, st State, maxBytes int) string {
 	if out := build(false, true, st.Details, 0); len(out) <= maxBytes {
 		return out
 	}
-	for keep := len(st.Details) - 1; keep >= 0; keep-- {
+	// 先截条数，但至少留一条：为了省下依据把最后一条结论也丢掉，模型就看不到
+	// 「还有一条变化」本身了。最后一条放不下时，先走下面的去依据版本。
+	for keep := len(st.Details) - 1; keep >= 1; keep-- {
 		if out := build(false, true, st.Details[len(st.Details)-keep:], len(st.Details)-keep); len(out) <= maxBytes {
 			return out
 		}
 	}
-	// 核心条目带依据仍然超预算：放依据，先保住结论与「还有多少条」。
+	// 依据比结论更贵时先放依据：纯结论块往往能装下所有条目。
 	if out := build(false, false, st.Details, 0); len(out) <= maxBytes {
 		return out
 	}
-	for keep := len(st.Details) - 1; keep >= 0; keep-- {
+	for keep := len(st.Details) - 1; keep >= 1; keep-- {
 		if out := build(false, false, st.Details[len(st.Details)-keep:], len(st.Details)-keep); len(out) <= maxBytes {
 			return out
 		}

@@ -4,12 +4,58 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
 	"wen/internal/plugin"
 )
+
+// 升级前留下的记忆目录与文件可能还是 0755 / 0644；初始化时要把已有库一并收紧。
+func TestInitHardensExistingLibrary(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Windows 不区分权限位")
+	}
+	stateDir := t.TempDir()
+	lib := filepath.Join(stateDir, "memories")
+	forgotten := filepath.Join(lib, "forgotten")
+	if err := os.MkdirAll(forgotten, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	files := []string{filepath.Join(lib, "a.md"), filepath.Join(lib, "a.md.bak"), filepath.Join(forgotten, "b.md")}
+	for _, p := range files {
+		if err := os.WriteFile(p, []byte("x"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.Chmod(lib, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	p := New()
+	if err := p.Init(plugin.InitContext{StateDir: stateDir}, nil); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(p.Stop)
+
+	check := func(path string, want os.FileMode) {
+		t.Helper()
+		info, err := os.Stat(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := info.Mode().Perm(); got != want {
+			t.Errorf("%s 权限 = %o，want %o", path, got, want)
+		}
+	}
+	check(lib, 0o700)
+	check(forgotten, 0o700)
+	for _, p := range files {
+		check(p, 0o600)
+	}
+}
 
 // newTestPlugin 返回一个已初始化到临时目录的插件。
 func newTestPlugin(t *testing.T, cfg map[string]any) *Plugin {

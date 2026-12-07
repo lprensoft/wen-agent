@@ -290,6 +290,22 @@ func TestRenderBlockDropsEvidenceBeforeEntries(t *testing.T) {
 	}
 }
 
+// 只有一条小变化、预算只够纯结论时，不能为了带依据提示把它省成一句「另有 1 条」。
+func TestRenderBlockKeepsLastDetailBeforeDroppingIt(t *testing.T) {
+	st := State{Details: []Entry{{
+		Text:  "开始喝手冲咖啡",
+		Basis: strings.Repeat("据", 80),
+		Why:   strings.Repeat("由", 80),
+	}}}
+	out := renderBlock("", st, 512)
+	if !strings.Contains(out, "开始喝手冲咖啡") {
+		t.Fatalf("最后一条结论不该被省掉：%q", out)
+	}
+	if strings.Contains(out, "另有") {
+		t.Errorf("还有结论放得下时不该只报剩余条数：%q", out)
+	}
+}
+
 // ---------- 反思的触发 ----------
 
 type turnRec struct {

@@ -4,6 +4,7 @@ package execcmd
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os/exec"
 	"runtime"
@@ -142,7 +143,8 @@ func (t *tool) Name() string { return "exec_command" }
 func (t *tool) Description() string {
 	return prompt.T(t.p.snapshot().lang, "prompt.exec_command.tool.exec_command.desc",
 		"在工作目录下执行一条 shell 命令并返回其输出（stdout 与 stderr 合并）。使用的 shell 见系统环境信息。"+
-			"有超时限制，输出过长会被截断。可能造成不可逆后果的命令会先交由对方确认，个别极高危的命令直接拒绝。")
+			"有超时限制，输出过长会被截断。命令非零退出或超时时，已有输出照常返回，同时明确报告这次执行没有成功；"+
+			"可能造成不可逆后果的命令会先交由对方确认，个别极高危的命令直接拒绝。")
 }
 
 // schemaZH 是参数 Schema。整段一个键：它是手写的 JSON，拆成一个字段一个键的话，
@@ -200,14 +202,19 @@ func (t *tool) Execute(ctx context.Context, args json.RawMessage) (string, error
 			"\n...[输出超过 %d 字节，已截断]", outputMaxBytes)
 	}
 	if ctx.Err() == context.DeadlineExceeded {
-		result += prompt.Tf(s.lang, "prompt.exec_command.result.timeout",
-			"\n[命令超时（%s），已终止]", timeout)
-		return result, nil
+		return result, plugin.Retryable(fmt.Errorf("%s", prompt.Tf(s.lang,
+			"prompt.exec_command.err.timeout", "命令超时（%s），已终止", timeout)))
 	}
 	if err != nil {
-		// 命令非零退出也把输出带回给模型，方便其自行判断
-		result += prompt.Tf(s.lang, "prompt.exec_command.result.exit_error",
-			"\n[命令退出异常: %v]", err)
+		// 命令非零退出也把输出带回给模型，同时明确报告这次没有成功；
+		// 标记为可重试：连接失败这类瞬时问题在服务恢复后原参数重跑是合理的。
+		var exitErr *exec.ExitError
+		if errors.As(err, &exitErr) {
+			return result, plugin.Retryable(fmt.Errorf("%s", prompt.Tf(s.lang,
+				"prompt.exec_command.err.exit_code", "命令以状态码 %d 退出", exitErr.ExitCode())))
+		}
+		return result, plugin.Retryable(fmt.Errorf("%s", prompt.Tf(s.lang,
+			"prompt.exec_command.err.run", "命令执行失败: %v", err)))
 	}
 	return result, nil
 }

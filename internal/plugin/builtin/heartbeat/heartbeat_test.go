@@ -639,6 +639,32 @@ func TestBeatGapUsesRealLastBeatAfterRestart(t *testing.T) {
 	}
 }
 
+// 首次启用时 Init 会把倒计时起点写进 LastBeat，但那一刻还没有真正心跳过。
+// 首拍前重启或保存配置，不能把这个起点当成「上次心跳」。
+func TestNoFakeLastBeatBeforeFirstBeat(t *testing.T) {
+	stateDir := t.TempDir()
+	store := mustStore(t, t.TempDir())
+	// 模拟首次启用后、首拍前落下的状态：只有倒计时起点，没有 LastBeatAt。
+	persistState(stateDir, state{
+		IntervalSeconds: int(60 * time.Minute / time.Second),
+		LastBeat:        time.Now().Add(-time.Minute),
+	})
+
+	p := New()
+	if err := p.Init(plugin.InitContext{StateDir: stateDir, Sessions: store, RunTurn: noTurn},
+		map[string]any{"interval_minutes": 60, "dynamic": false}); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(p.Stop)
+
+	p.mu.Lock()
+	got := p.lastBeatAt
+	p.mu.Unlock()
+	if !got.IsZero() {
+		t.Fatalf("首拍前不该有上次心跳，实际 %v", got)
+	}
+}
+
 // 热重载（保存配置）要接着内存里的最新状态：暂停已更新内存、快照还没落盘时，
 // 不能从磁盘读回暂停前的旧值，也不能让随后到达的旧快照把暂停抹掉。
 func TestHotReloadKeepsUnpersistedPause(t *testing.T) {

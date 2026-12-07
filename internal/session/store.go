@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"wen/internal/atomicfile"
+	"wen/internal/privatefs"
 )
 
 // Store 以 JSONL 文件形式管理 session：<dir>/<id>.jsonl，
@@ -29,6 +30,8 @@ func NewStore(dir string) (*Store, error) {
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return nil, fmt.Errorf("create session dir: %w", err)
 	}
+	// 升级前留下的目录与文件可能还是 0755 / 0644；启动时一并收紧。
+	privatefs.Harden(dir)
 	return &Store{dir: dir, locks: map[string]*sync.Mutex{}}, nil
 }
 

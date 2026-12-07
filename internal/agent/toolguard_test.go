@@ -137,10 +137,85 @@ func TestRunAbortsOnRepeatedToolCalls(t *testing.T) {
 }
 
 // toolOnlyPlugin 是只提供一个工具的测试插件。
-type toolOnlyPlugin struct{ tool countingTool }
+type toolOnlyPlugin struct{ tool plugin.Tool }
 
 func (toolOnlyPlugin) Name() string                                  { return "counting_plugin" }
 func (toolOnlyPlugin) Description() string                           { return "测试插件" }
 func (toolOnlyPlugin) Init(plugin.InitContext, map[string]any) error { return nil }
 func (toolOnlyPlugin) SystemPrompt() string                          { return "" }
 func (p toolOnlyPlugin) Tools() []plugin.Tool                        { return []plugin.Tool{p.tool} }
+
+// flakyTool 第一次用可重试错误失败，第二次成功。
+type flakyTool struct{ runs *int }
+
+func (flakyTool) Name() string            { return "flaky" }
+func (flakyTool) Description() string     { return "fails once then succeeds" }
+func (flakyTool) Schema() json.RawMessage { return json.RawMessage(`{"type":"object"}`) }
+func (t flakyTool) Execute(context.Context, json.RawMessage) (string, error) {
+	*t.runs++
+	if *t.runs == 1 {
+		return "", plugin.Retryable(errors.New("temporary"))
+	}
+	return "ok", nil
+}
+
+// terminalTool 每次都按不可重试的错误失败（像用户拒绝或送达状态未知）。
+type terminalTool struct{ runs *int }
+
+func (terminalTool) Name() string            { return "terminal" }
+func (terminalTool) Description() string     { return "always fails terminally" }
+func (terminalTool) Schema() json.RawMessage { return json.RawMessage(`{"type":"object"}`) }
+func (t terminalTool) Execute(context.Context, json.RawMessage) (string, error) {
+	*t.runs++
+	return "", errors.New("denied")
+}
+
+// 可重试的失败不记「已经做过」：模型用原参数再试必须真正执行。
+func TestRunRetriesRetryableToolError(t *testing.T) {
+	store, err := session.NewStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	meta, _ := store.Create()
+	call := llm.ToolCall{ID: "c", Name: "flaky", Arguments: json.RawMessage(`{"x":1}`)}
+	provider := &mockProvider{turns: []mockTurn{
+		{toolCalls: []llm.ToolCall{call}},
+		{toolCalls: []llm.ToolCall{call}},
+		{content: "done"},
+	}}
+	runs := 0
+	ag := New(provider, newTestManager(t, toolOnlyPlugin{flakyTool{runs: &runs}}), store,
+		Options{Model: "test", MaxTurns: 10})
+
+	if _, err := ag.RunTurn(context.Background(), meta.ID, "你好"); err != nil {
+		t.Fatal(err)
+	}
+	if runs != 2 {
+		t.Fatalf("可重试的失败后应再执行一次，实际 %d 次", runs)
+	}
+}
+
+// 送达未知、用户拒绝这类失败按「已经试过」处理：同参重试不执行。
+func TestRunBlocksRetryAfterTerminalToolError(t *testing.T) {
+	store, err := session.NewStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	meta, _ := store.Create()
+	call := llm.ToolCall{ID: "c", Name: "terminal", Arguments: json.RawMessage(`{}`)}
+	provider := &mockProvider{turns: []mockTurn{
+		{toolCalls: []llm.ToolCall{call}},
+		{toolCalls: []llm.ToolCall{call}},
+		{content: "done"},
+	}}
+	runs := 0
+	ag := New(provider, newTestManager(t, toolOnlyPlugin{terminalTool{runs: &runs}}), store,
+		Options{Model: "test", MaxTurns: 10})
+
+	if _, err := ag.RunTurn(context.Background(), meta.ID, "你好"); err != nil {
+		t.Fatal(err)
+	}
+	if runs != 1 {
+		t.Fatalf("不可重试的失败后同参调用不该再执行，实际 %d 次", runs)
+	}
+}

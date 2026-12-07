@@ -288,6 +288,11 @@ func (p *Plugin) beatAt(ctx context.Context, now time.Time) error {
 			i18n.Logf(p.langOf(), "log.heartbeat.budget_paused",
 				"heartbeat: 本月用量预算已用尽，心跳轮次暂停（调高预算或下个月恢复后继续）")
 		}
+		// 入口就被拦下的那一拍没有醒过；轮次已经发出请求后才耗尽额度的，模型可能
+		// 已经响应甚至执行过工具，这一次醒来要记下来。
+		if plugin.BudgetStoppedMidTurn(err) {
+			p.recordBeatAt(now)
+		}
 		return nil
 	}
 	// 除预算以外的任何结果（成功、会话忙、模型报错）都说明后台又能动了：这个标记
@@ -335,13 +340,19 @@ func (p *Plugin) beatAt(ctx context.Context, now time.Time) error {
 	// 这一拍真的醒过了才更新「上次心跳」。撞忙跳过的那一拍没有跑轮次，提示词里
 	// 要报的仍是上一次真正醒来的时刻；否则一次长时间的会话忙会把这段空白抹平。
 	if !errors.Is(err, plugin.ErrSessionBusy) {
-		p.mu.Lock()
-		p.lastBeatAt = now
-		snapDir, snap := p.snapshotStateLocked()
-		p.mu.Unlock()
-		p.commitState(snapDir, snap)
+		p.recordBeatAt(now)
 	}
 	return nil
+}
+
+// recordBeatAt 记下这一拍确实醒过并落盘。倒计时起点 lastBeat 会被真人开口重置、
+// 被重启宽限期拽近，不能拿它当「上次心跳」。
+func (p *Plugin) recordBeatAt(at time.Time) {
+	p.mu.Lock()
+	p.lastBeatAt = at
+	dir, st := p.snapshotStateLocked()
+	p.mu.Unlock()
+	p.commitState(dir, st)
 }
 
 // withCues 把待说的开口理由附在心跳输入末尾。理由给出的是「发生了什么」，

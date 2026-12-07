@@ -510,11 +510,10 @@ func (p *Plugin) Init(ictx plugin.InitContext, cfg map[string]any) error {
 	p.cur, p.adjusted = st.resolve(p.base, p.dynamic, p.normalize)
 	p.lastActive = p.probeLastActiveLocked()
 	p.lastBeat = p.resumeLastBeat(st.LastBeat, p.lastActive, p.nowTime())
+	// 只认真正记过心跳的时刻。旧状态没有这个字段时留零：宁可第一次醒来先不报
+	// 「距上次心跳」，也不能把 LastBeat（可能只是首次启用时写下的倒计时起点）
+	// 当成一次真实心跳。
 	p.lastBeatAt = st.LastBeatAt
-	if p.lastBeatAt.IsZero() {
-		// 升级前的状态只有倒计时起点；退回用它，至少比没有强。
-		p.lastBeatAt = st.LastBeat
-	}
 	p.lastDecay = p.nowTime()
 	// 情境跟着状态走；配置里已经删掉的情境名不保留，否则 beat 会去查一个不存在的键
 	if _, ok := p.contexts[st.Context]; ok {

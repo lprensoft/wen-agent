@@ -54,20 +54,51 @@ func TestCreateAppendGet(t *testing.T) {
 	}
 }
 
-// 会话正文是私密内容，和同目录的附件同一档；升级前留下的 0644 在下次追加时收紧。
+// 会话正文是私密内容，和同目录的附件同一档；升级前留下的 0755 目录与 0644 文件
+// 在启动打开会话目录时一并收紧，之后的新建与追加也保持 0600。
 func TestSessionFileModeIsPrivate(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("Windows 不区分权限位")
 	}
-	s, err := NewStore(filepath.Join(t.TempDir(), "sessions"))
+	dir := filepath.Join(t.TempDir(), "sessions")
+	// 模拟旧版本留下的目录树：目录 0755、正文与附件 0644。
+	old := filepath.Join(dir, "20200101-000000-old")
+	oldImageDir := filepath.Join(old, "images")
+	if err := os.MkdirAll(oldImageDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	oldSession := filepath.Join(dir, "20200101-000000-old.jsonl")
+	oldImage := filepath.Join(oldImageDir, "a.png")
+	if err := os.WriteFile(oldSession, []byte("{}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(oldImage, []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	s, err := NewStore(dir)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if info, err := os.Stat(s.dir); err != nil {
-		t.Fatal(err)
-	} else if got := info.Mode().Perm(); got != 0o700 {
-		t.Fatalf("会话目录权限 = %o，want 700", got)
+	checkPath := func(path string, want os.FileMode) {
+		t.Helper()
+		info, err := os.Stat(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := info.Mode().Perm(); got != want {
+			t.Fatalf("%s 权限 = %o，want %o", path, got, want)
+		}
 	}
+	checkPath(dir, 0o700)
+	checkPath(old, 0o700)
+	checkPath(oldImageDir, 0o700)
+	checkPath(oldSession, 0o600)
+	checkPath(oldImage, 0o600)
+
 	meta, err := s.Create()
 	if err != nil {
 		t.Fatal(err)
@@ -76,24 +107,14 @@ func TestSessionFileModeIsPrivate(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	check := func(when string) {
-		t.Helper()
-		info, err := os.Stat(p)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if got := info.Mode().Perm(); got != 0o600 {
-			t.Fatalf("%s后权限 = %o，want 600", when, got)
-		}
-	}
-	check("创建")
+	checkPath(p, 0o600)
 	if err := os.Chmod(p, 0o644); err != nil {
 		t.Fatal(err)
 	}
 	if err := s.Append(meta.ID, StoredMessage{Message: llm.Message{Role: "user", Content: "x"}}); err != nil {
 		t.Fatal(err)
 	}
-	check("追加")
+	checkPath(p, 0o600)
 }
 
 func TestTagRoundTrip(t *testing.T) {

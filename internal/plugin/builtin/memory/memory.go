@@ -12,6 +12,7 @@ import (
 	"wen/internal/clock"
 	"wen/internal/i18n"
 	"wen/internal/plugin"
+	"wen/internal/privatefs"
 	"wen/internal/prompt"
 )
 
@@ -302,7 +303,7 @@ func (p *Plugin) ConfigFields() []plugin.ConfigField {
 			Key:   "turn_extract",
 			Label: "对话中定期提炼记忆",
 			Type:  plugin.FieldBool,
-			Description: "每隔若干轮对话，用一次独立的模型调用从这段对话中提炼值得长期保留的结论，" +
+			Description: "每隔若干轮对话，用一次独立的模型调用从这段对话与独白中提炼值得长期保留的结论，" +
 				"顺带修订与之矛盾的旧记忆。不必等到压缩，大部分对话本来也走不到那一步。" +
 				"每个提炼窗口会因此多一次模型调用。",
 			Default: defaultTurnExtract,
@@ -311,7 +312,7 @@ func (p *Plugin) ConfigFields() []plugin.ConfigField {
 			Key:   "turn_extract_every",
 			Label: "提炼间隔（轮）",
 			Type:  plugin.FieldInt,
-			Description: "每多少轮真人对话提炼一次。机器自发的轮次（心跳、定时任务）不计入。" +
+			Description: "每多少轮对话提炼一次。机器自发的轮次（心跳、定时任务）以角色独白计入。" +
 				"距上次对话超过半小时再开口时，会先把攒着的部分提炼掉。",
 			Default: defaultTurnEvery,
 			Min:     plugin.IntPtr(5),
@@ -321,8 +322,8 @@ func (p *Plugin) ConfigFields() []plugin.ConfigField {
 			Key:   "timeline",
 			Label: "按日时间线",
 			Type:  plugin.FieldBool,
-			Description: "把每天的对话在次日收束成一行「日期 | 关键事件」，最近几天随对话注入，" +
-				"回答「我们最近经历了什么」。每个有对话的自然日多一次模型调用。",
+			Description: "把每天的对话与独白在次日收束成一行「日期 | 关键事件」，最近几天随对话注入，" +
+				"回答「我们最近经历了什么」。每个有对话或独白的自然日多一次模型调用。",
 			Default: defaultTimeline,
 		},
 		{
@@ -386,6 +387,15 @@ func (p *Plugin) Init(ictx plugin.InitContext, cfg map[string]any) error {
 	p.storesMu.Lock()
 	p.stores = map[string]*Store{}
 	p.storesMu.Unlock()
+
+	// 升级前建出来的记忆目录与文件可能还是 0755 / 0644。热重载不必重扫，
+	// 新建的目录与文件在写路径上已经是 0700 / 0600。
+	if !ictx.Reload {
+		privatefs.Harden(ictx.StateDir)
+		for _, tag := range plugin.ReadDomains(dir, plugin.Scope{}) {
+			privatefs.Harden(plugin.DomainDir(dir, tag))
+		}
+	}
 
 	p.mu.Lock()
 	defer p.mu.Unlock()

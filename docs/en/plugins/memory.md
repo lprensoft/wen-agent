@@ -35,7 +35,7 @@ Session history is not reliable memory: over the context budget, the oldest turn
 | `turn_extract` | on | Distil periodically during a conversation (one extra model call per window) |
 | `turn_extract_every` | 10 | Turns of dialogue between distillations, minimum 5; turns the machine starts on its own (heartbeats, scheduled tasks) count as the character's monologue. If more than half an hour has passed since the last exchange, whatever has piled up is distilled first |
 | `max_extract` | 5 | The most entries one distillation may produce |
-| `timeline` | on | The daily timeline (one extra model call per calendar day with conversation) |
+| `timeline` | on | The daily timeline (one extra model call per calendar day with conversation or monologue) |
 | `timeline_days` | 7 | How many recent timeline entries are injected alongside the conversation |
 | `decay` | off | Gradual forgetting (only ever applied to memories that were marked) |
 | `decay_blur_days` | 30 | Days unmentioned before the body collapses into its summary |
