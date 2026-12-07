@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"sort"
 	"strings"
 	"sync"
@@ -45,6 +46,14 @@ var sessionIDPattern = regexp.MustCompile(`^\d{8}-\d{6}-[0-9a-f]{6}$`)
 // 不递归整棵树：dir 可能是用户指定的项目目录。只有当目录里全部是本插件认识的
 // 会话文件/目录时，才顺带把根目录收紧到 0700；混有普通项目文件就保持原样。
 func hardenSessions(dir string) {
+	if runtime.GOOS == "windows" {
+		return // Windows 没有 Unix 权限位，os.Chmod 只会把只读属性清掉
+	}
+	root, err := os.Lstat(dir)
+	if err != nil || root.Mode()&os.ModeSymlink != 0 || !root.IsDir() {
+		// 根路径本身是链接时整棵树都不碰：它可能指向共享目录。
+		return
+	}
 	entries, err := os.ReadDir(dir)
 	if err != nil {
 		return
@@ -70,6 +79,11 @@ func hardenSessions(dir string) {
 			}
 			continue
 		}
+		info, err := e.Info()
+		if err != nil || !info.Mode().IsRegular() {
+			allManaged = false
+			continue
+		}
 		if strings.HasSuffix(name, ".jsonl") {
 			if !sessionIDPattern.MatchString(strings.TrimSuffix(name, ".jsonl")) {
 				allManaged = false
@@ -80,7 +94,11 @@ func hardenSessions(dir string) {
 			continue
 		}
 		if strings.HasSuffix(name, ".jsonl.tmp") {
-			// 原子回写留下的临时文件；内容同样是正文，顺手收紧。
+			// 原子回写留下的临时文件；只有去掉后缀后仍是会话 ID 才认。
+			if !sessionIDPattern.MatchString(strings.TrimSuffix(name, ".jsonl.tmp")) {
+				allManaged = false
+				continue
+			}
 			managed = true
 			_ = os.Chmod(filepath.Join(dir, name), 0o600)
 			continue

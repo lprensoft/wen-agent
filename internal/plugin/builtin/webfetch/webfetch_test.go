@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -119,6 +121,44 @@ func TestTransientNetworkErrorIsRetryable(t *testing.T) {
 	_, err := fetch(t, newTool(t, nil), url)
 	if err == nil || !plugin.IsRetryable(err) {
 		t.Fatalf("连接失败应标记为可重试，实际 err=%v", err)
+	}
+}
+
+// 响应头之前断开连接时，第一次失败应可重试；第二次连上就应成功。
+func TestHeadersClosedBeforeResponseIsRetryable(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	var first atomic.Bool
+	go func() {
+		for {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			if first.CompareAndSwap(false, true) {
+				_ = conn.Close()
+				continue
+			}
+			_, _ = io.WriteString(conn,
+				"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nhi")
+			_ = conn.Close()
+		}
+	}()
+
+	tool := newTool(t, map[string]any{"timeout_seconds": 2})
+	url := "http://" + ln.Addr().String()
+	if _, err := fetch(t, tool, url); err == nil || !plugin.IsRetryable(err) {
+		t.Fatalf("响应头前断开应标记为可重试，实际 err=%v", err)
+	}
+	out, err := fetch(t, tool, url)
+	if err != nil {
+		t.Fatalf("第二次请求应成功，实际 err=%v", err)
+	}
+	if !strings.Contains(out, "hi") {
+		t.Errorf("第二次请求内容不对：%q", out)
 	}
 }
 

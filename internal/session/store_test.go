@@ -147,6 +147,85 @@ func TestSessionFileModeIsPrivate(t *testing.T) {
 	checkPath(p, 0o600)
 }
 
+// 根目录本身是符号链接时整棵树都不碰：它可能指向共享的会话目录。
+func TestSessionDirSymlinkRootIsNotFollowed(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Windows 不区分权限位")
+	}
+	target := filepath.Join(t.TempDir(), "shared")
+	if err := os.MkdirAll(target, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	id := "20200101-000000-abcdef"
+	file := filepath.Join(target, id+".jsonl")
+	if err := os.WriteFile(file, []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(target, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(file, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(t.TempDir(), "sessions")
+	if err := os.Symlink(target, link); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := NewStore(link); err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range []struct {
+		path string
+		want os.FileMode
+	}{{target, 0o755}, {file, 0o644}} {
+		info, err := os.Stat(c.path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := info.Mode().Perm(); got != c.want {
+			t.Errorf("%s 权限 = %o，want %o", c.path, got, c.want)
+		}
+	}
+}
+
+// 普通项目里的 export.jsonl.tmp 不是会话临时文件：不改它，也不因此收紧根目录。
+func TestTempFileDoesNotTriggerSessionDirHarden(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Windows 不区分权限位")
+	}
+	dir := filepath.Join(t.TempDir(), "project")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	tmp := filepath.Join(dir, "export.jsonl.tmp")
+	if err := os.WriteFile(tmp, []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(tmp, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := NewStore(dir); err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range []struct {
+		path string
+		want os.FileMode
+	}{{dir, 0o755}, {tmp, 0o644}} {
+		info, err := os.Stat(c.path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := info.Mode().Perm(); got != c.want {
+			t.Errorf("%s 权限 = %o，want %o", c.path, got, c.want)
+		}
+	}
+}
+
 // 只含会话文件的目录是应用自管的，根目录也收紧到 0700。
 func TestSessionDirHardenedWhenOnlySessions(t *testing.T) {
 	if runtime.GOOS == "windows" {
@@ -158,13 +237,19 @@ func TestSessionDirHardenedWhenOnlySessions(t *testing.T) {
 	}
 	id := "20200101-000000-abcdef"
 	file := filepath.Join(dir, id+".jsonl")
-	if err := os.WriteFile(file, []byte("x"), 0o644); err != nil {
-		t.Fatal(err)
+	tmp := filepath.Join(dir, id+".jsonl.tmp")
+	for _, f := range []string{file, tmp} {
+		if err := os.WriteFile(f, []byte("x"), 0o644); err != nil {
+			t.Fatal(err)
+		}
 	}
 	if err := os.Chmod(dir, 0o755); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.Chmod(file, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(tmp, 0o644); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := NewStore(dir); err != nil {
@@ -173,7 +258,7 @@ func TestSessionDirHardenedWhenOnlySessions(t *testing.T) {
 	for _, c := range []struct {
 		path string
 		want os.FileMode
-	}{{dir, 0o700}, {file, 0o600}} {
+	}{{dir, 0o700}, {file, 0o600}, {tmp, 0o600}} {
 		info, err := os.Stat(c.path)
 		if err != nil {
 			t.Fatal(err)
@@ -181,6 +266,35 @@ func TestSessionDirHardenedWhenOnlySessions(t *testing.T) {
 		if got := info.Mode().Perm(); got != c.want {
 			t.Errorf("%s 权限 = %o，want %o", c.path, got, c.want)
 		}
+	}
+}
+
+// Windows 上 os.Chmod 会按 Unix 位清掉只读属性；启动迁移不能碰历史会话。
+func TestSessionHardenKeepsWindowsReadonly(t *testing.T) {
+	if runtime.GOOS != "windows" {
+		t.Skip("仅验证 Windows 的只读属性")
+	}
+	dir := filepath.Join(t.TempDir(), "sessions")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	id := "20200101-000000-abcdef"
+	file := filepath.Join(dir, id+".jsonl")
+	if err := os.WriteFile(file, []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(file, 0o444); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := NewStore(dir); err != nil {
+		t.Fatal(err)
+	}
+	info, err := os.Stat(file)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.Mode().Perm()&0o200 != 0 {
+		t.Error("启动迁移清掉了历史会话的只读属性")
 	}
 }
 

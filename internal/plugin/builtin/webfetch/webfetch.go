@@ -245,6 +245,11 @@ func retryableNetworkErr(err error) bool {
 	if errors.Is(err, context.DeadlineExceeded) {
 		return true
 	}
+	// 服务器或代理在发响应头之前关闭连接时，client.Do 可能只包一个 io.EOF；
+	// 下一次连接通常就好了。
+	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+		return true
+	}
 	var dns *net.DNSError
 	if errors.As(err, &dns) {
 		return !dns.IsNotFound
