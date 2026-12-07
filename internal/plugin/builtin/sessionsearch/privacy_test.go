@@ -17,6 +17,9 @@ func TestInitHardensExistingArchives(t *testing.T) {
 	stateDir := t.TempDir()
 	archiveDir := filepath.Join(stateDir, "archives")
 	tagged := plugin.DomainDir(archiveDir, "inner")
+	if err := os.MkdirAll(archiveDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
 	if err := os.MkdirAll(tagged, 0o755); err != nil {
 		t.Fatal(err)
 	}
@@ -29,8 +32,13 @@ func TestInitHardensExistingArchives(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if err := os.Chmod(archiveDir, 0o755); err != nil {
-		t.Fatal(err)
+	// 显式设权，避免测试进程的 umask 让初始权限不一致。
+	for path, mode := range map[string]os.FileMode{
+		archiveDir: 0o755, tagged: 0o755, files[0]: 0o644, files[1]: 0o644,
+	} {
+		if err := os.Chmod(path, mode); err != nil {
+			t.Fatal(err)
+		}
 	}
 
 	p := New()

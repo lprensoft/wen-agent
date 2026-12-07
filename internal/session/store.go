@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strings"
 	"sync"
@@ -30,9 +31,76 @@ func NewStore(dir string) (*Store, error) {
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return nil, fmt.Errorf("create session dir: %w", err)
 	}
-	// 升级前留下的目录与文件可能还是 0755 / 0644；启动时一并收紧。
-	privatefs.Harden(dir)
+	// 升级前留下的正文与附件可能还是 0644 / 0755。只收紧本插件认识的会话文件与
+	// images/files 附件目录：dir 允许指向用户已有的目录，不能把旁边的脚本也改掉。
+	hardenSessions(dir)
 	return &Store{dir: dir, locks: map[string]*sync.Mutex{}}, nil
+}
+
+// sessionIDPattern 是 CreateAt 生成的会话 ID 形状：20060102-150405 + 3 字节十六进制。
+// 迁移只认这个形状，避免把用户目录里同名的普通文件当成会话。
+var sessionIDPattern = regexp.MustCompile(`^\d{8}-\d{6}-[0-9a-f]{6}$`)
+
+// hardenSessions 收紧一个会话目录里已有的会话正文、附件目录与附件文件。
+// 不递归整棵树：dir 可能是用户指定的项目目录。只有当目录里全部是本插件认识的
+// 会话文件/目录时，才顺带把根目录收紧到 0700；混有普通项目文件就保持原样。
+func hardenSessions(dir string) {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return
+	}
+	allManaged := true
+	managed := false
+	for _, e := range entries {
+		name := e.Name()
+		if e.Type()&os.ModeSymlink != 0 {
+			allManaged = false // 链接指向的可能是别处的文件，不能改它的权限
+			continue
+		}
+		if e.IsDir() {
+			if !sessionIDPattern.MatchString(name) {
+				allManaged = false
+				continue
+			}
+			managed = true
+			base := filepath.Join(dir, name)
+			hardenDir(base)
+			for _, sub := range []string{"images", "files"} {
+				privatefs.Harden(filepath.Join(base, sub))
+			}
+			continue
+		}
+		if strings.HasSuffix(name, ".jsonl") {
+			if !sessionIDPattern.MatchString(strings.TrimSuffix(name, ".jsonl")) {
+				allManaged = false
+				continue
+			}
+			managed = true
+			_ = os.Chmod(filepath.Join(dir, name), 0o600)
+			continue
+		}
+		if strings.HasSuffix(name, ".jsonl.tmp") {
+			// 原子回写留下的临时文件；内容同样是正文，顺手收紧。
+			managed = true
+			_ = os.Chmod(filepath.Join(dir, name), 0o600)
+			continue
+		}
+		allManaged = false
+	}
+	if allManaged && managed {
+		hardenDir(dir)
+	}
+}
+
+// hardenDir 只处理真实目录，跳过链接与普通文件。
+func hardenDir(path string) {
+	info, err := os.Lstat(path)
+	if err != nil || !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
+		return
+	}
+	if info.Mode().Perm() != 0o700 {
+		_ = os.Chmod(path, 0o700)
+	}
 }
 
 func (s *Store) lock(id string) *sync.Mutex {

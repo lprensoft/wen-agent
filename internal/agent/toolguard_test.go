@@ -193,6 +193,21 @@ func TestRunRetriesRetryableToolError(t *testing.T) {
 	if runs != 2 {
 		t.Fatalf("可重试的失败后应再执行一次，实际 %d 次", runs)
 	}
+	// 模型受系统提示约束，不会主动重试；可重试的失败回执必须把这句话带给它。
+	_, msgs, err := store.Get(meta.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	found := false
+	for _, m := range msgs {
+		if m.Message.Role == llm.RoleTool && strings.Contains(m.Message.Content, guardRetryableZH) {
+			found = true
+			break
+		}
+	}
+	if !found {
+		t.Fatal("可重试的失败回执应明确告诉模型可以原参数重试")
+	}
 }
 
 // 送达未知、用户拒绝这类失败按「已经试过」处理：同参重试不执行。

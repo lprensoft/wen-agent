@@ -13,6 +13,7 @@ import (
 	"wen/internal/i18n"
 	"wen/internal/llm"
 	"wen/internal/plugin"
+	"wen/internal/prompt"
 	"wen/internal/session"
 	"wen/internal/usage"
 )
@@ -1206,7 +1207,12 @@ func (a *Agent) execute(ctx context.Context, call llm.ToolCall) (string, bool) {
 		if result != "" {
 			msg = result + "\n" + msg
 		}
-		return msg, !plugin.IsRetryable(err)
+		retryable := plugin.IsRetryable(err)
+		if retryable {
+			// 模型受系统提示约束，不会主动重试同一个调用；可重试的失败必须明说。
+			msg += prompt.T(a.opts.Lang, "prompt.core.tool_guard.retryable", guardRetryableZH)
+		}
+		return msg, !retryable
 	}
 	if result == "" {
 		result = "(empty output)"

@@ -55,28 +55,52 @@ func TestCreateAppendGet(t *testing.T) {
 }
 
 // 会话正文是私密内容，和同目录的附件同一档；升级前留下的 0755 目录与 0644 文件
-// 在启动打开会话目录时一并收紧，之后的新建与追加也保持 0600。
+// 在启动打开会话目录时收紧。只认会话 ID 形状的文件与 images/files 子目录：会话
+// 目录允许指向用户已有的项目目录，旁边的脚本不能跟着变成 0600。
 func TestSessionFileModeIsPrivate(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("Windows 不区分权限位")
 	}
 	dir := filepath.Join(t.TempDir(), "sessions")
-	// 模拟旧版本留下的目录树：目录 0755、正文与附件 0644。
-	old := filepath.Join(dir, "20200101-000000-old")
-	oldImageDir := filepath.Join(old, "images")
-	if err := os.MkdirAll(oldImageDir, 0o755); err != nil {
-		t.Fatal(err)
+	oldID := "20200101-000000-abcdef"
+	oldDir := filepath.Join(dir, oldID)
+	oldImageDir := filepath.Join(oldDir, "images")
+	oldFileDir := filepath.Join(oldDir, "files")
+	for _, d := range []string{oldImageDir, oldFileDir} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
 	}
-	oldSession := filepath.Join(dir, "20200101-000000-old.jsonl")
+	oldSession := filepath.Join(dir, oldID+".jsonl")
 	oldImage := filepath.Join(oldImageDir, "a.png")
-	if err := os.WriteFile(oldSession, []byte("{}\n"), 0o644); err != nil {
+	oldFile := filepath.Join(oldFileDir, "b.txt")
+	for _, f := range []string{oldSession, oldImage, oldFile} {
+		if err := os.WriteFile(f, []byte("x"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// 会话目录里的普通项目文件：不匹配会话 ID，必须原样保留。
+	script := filepath.Join(dir, "script.sh")
+	if err := os.WriteFile(script, []byte("#!/bin/sh\n"), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(oldImage, []byte("x"), 0o644); err != nil {
+	srcDir := filepath.Join(dir, "src")
+	srcFile := filepath.Join(srcDir, "main.go")
+	if err := os.MkdirAll(srcDir, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.Chmod(dir, 0o755); err != nil {
+	if err := os.WriteFile(srcFile, []byte("package main\n"), 0o644); err != nil {
 		t.Fatal(err)
+	}
+	// 显式设权，避免测试进程的 umask 让初始权限不一致。
+	for path, mode := range map[string]os.FileMode{
+		dir: 0o755, oldDir: 0o755, oldImageDir: 0o755, oldFileDir: 0o755,
+		oldSession: 0o644, oldImage: 0o644, oldFile: 0o644,
+		script: 0o755, srcDir: 0o755, srcFile: 0o644,
+	} {
+		if err := os.Chmod(path, mode); err != nil {
+			t.Fatal(err)
+		}
 	}
 
 	s, err := NewStore(dir)
@@ -93,11 +117,17 @@ func TestSessionFileModeIsPrivate(t *testing.T) {
 			t.Fatalf("%s 权限 = %o，want %o", path, got, want)
 		}
 	}
-	checkPath(dir, 0o700)
-	checkPath(old, 0o700)
-	checkPath(oldImageDir, 0o700)
 	checkPath(oldSession, 0o600)
+	checkPath(oldDir, 0o700)
+	checkPath(oldImageDir, 0o700)
+	checkPath(oldFileDir, 0o700)
 	checkPath(oldImage, 0o600)
+	checkPath(oldFile, 0o600)
+	// 用户自己的东西不能被动。
+	checkPath(dir, 0o755)
+	checkPath(script, 0o755)
+	checkPath(srcDir, 0o755)
+	checkPath(srcFile, 0o644)
 
 	meta, err := s.Create()
 	if err != nil {
@@ -115,6 +145,43 @@ func TestSessionFileModeIsPrivate(t *testing.T) {
 		t.Fatal(err)
 	}
 	checkPath(p, 0o600)
+}
+
+// 只含会话文件的目录是应用自管的，根目录也收紧到 0700。
+func TestSessionDirHardenedWhenOnlySessions(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Windows 不区分权限位")
+	}
+	dir := filepath.Join(t.TempDir(), "sessions")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	id := "20200101-000000-abcdef"
+	file := filepath.Join(dir, id+".jsonl")
+	if err := os.WriteFile(file, []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(file, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := NewStore(dir); err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range []struct {
+		path string
+		want os.FileMode
+	}{{dir, 0o700}, {file, 0o600}} {
+		info, err := os.Stat(c.path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := info.Mode().Perm(); got != c.want {
+			t.Errorf("%s 权限 = %o，want %o", c.path, got, c.want)
+		}
+	}
 }
 
 func TestTagRoundTrip(t *testing.T) {

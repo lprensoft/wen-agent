@@ -21,8 +21,12 @@ func Harden(root string) {
 	if root == "" || runtime.GOOS == "windows" {
 		return
 	}
-	info, err := os.Stat(root)
+	info, err := os.Lstat(root)
 	if err != nil {
+		return
+	}
+	if info.Mode()&os.ModeSymlink != 0 {
+		// 根路径本身是链接时不处理：它指向的可能是用户共享的目录，改权会影响别的使用者。
 		return
 	}
 	if !info.IsDir() {

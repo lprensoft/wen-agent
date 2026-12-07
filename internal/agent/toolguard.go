@@ -60,6 +60,10 @@ const guardDuplicateZH = "这次调用与本轮之前的某一次完全相同，
 const guardTooManyZH = "本轮已经调用过 %s %d 次，这次没有执行。请不要再调用它，" +
 	"直接给出回复结束本轮。"
 
+// guardRetryableZH 附在可重试的工具失败后面。护栏只在明确知道这次失败没有完成、
+// 重试可接受时才放行同参重试；模型需要收到这句话才敢按提示再试一次。
+const guardRetryableZH = "\n（这次调用没有成功，但可以原参数重试：确认问题消失后再试一次；仍然失败就不要再重复。）"
+
 // toolGuard 是一轮之内的调用记账。零值可用，非并发（工具循环是同步的）。
 type toolGuard struct {
 	seen   map[string]bool // 同名同参的指纹

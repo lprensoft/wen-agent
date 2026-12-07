@@ -76,10 +76,14 @@ func memoriesDir(ictx plugin.InitContext, library string) (string, error) {
 type Plugin struct {
 	mu sync.RWMutex
 
-	lang            string // 进程语言，注入片段与工具文本据此取用
-	libBase         string // 基准记忆库目录（= 共享域）
-	store           *Store // 基准库，等价于 storeFor("")
-	library         string
+	lang    string // 进程语言，注入片段与工具文本据此取用
+	libBase string // 基准记忆库目录（= 共享域）
+	store   *Store // 基准库，等价于 storeFor("")
+	library string
+	// hardenedLib / hardenedState 是上一次完成权限迁移的路径。热重载时只有换到
+	// 另一个库（或另一个状态目录）才需要重扫；同一路径不必每次保存配置都走一遍。
+	hardenedLib     string
+	hardenedState   string
 	complete        plugin.CompleteFunc
 	dayFacts        plugin.DayFactsFunc
 	notice          plugin.NoticeFunc
@@ -388,10 +392,15 @@ func (p *Plugin) Init(ictx plugin.InitContext, cfg map[string]any) error {
 	p.stores = map[string]*Store{}
 	p.storesMu.Unlock()
 
-	// 升级前建出来的记忆目录与文件可能还是 0755 / 0644。热重载不必重扫，
-	// 新建的目录与文件在写路径上已经是 0700 / 0600。
-	if !ictx.Reload {
+	// 升级前建出来的记忆目录与文件可能还是 0755 / 0644。热重载同一条路径不必重扫；
+	// 但从全局库切到项目库时，目标库可能第一次打开，仍要按实际路径判断。
+	p.mu.RLock()
+	prevLib, prevState := p.libBase, p.hardenedState
+	p.mu.RUnlock()
+	if !ictx.Reload || prevState != ictx.StateDir {
 		privatefs.Harden(ictx.StateDir)
+	}
+	if !ictx.Reload || prevLib != dir {
 		for _, tag := range plugin.ReadDomains(dir, plugin.Scope{}) {
 			privatefs.Harden(plugin.DomainDir(dir, tag))
 		}
@@ -404,6 +413,8 @@ func (p *Plugin) Init(ictx plugin.InitContext, cfg map[string]any) error {
 	p.manual = ictx.ManualTime
 	p.library = library
 	p.libBase = dir
+	p.hardenedLib = dir
+	p.hardenedState = ictx.StateDir
 	p.store = NewStore(ictx.Lang, dir)
 	p.complete = ictx.Complete
 	p.dayFacts = ictx.DayFacts

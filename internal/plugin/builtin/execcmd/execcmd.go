@@ -202,19 +202,19 @@ func (t *tool) Execute(ctx context.Context, args json.RawMessage) (string, error
 			"\n...[输出超过 %d 字节，已截断]", outputMaxBytes)
 	}
 	if ctx.Err() == context.DeadlineExceeded {
-		return result, plugin.Retryable(fmt.Errorf("%s", prompt.Tf(s.lang,
-			"prompt.exec_command.err.timeout", "命令超时（%s），已终止", timeout)))
+		return result, fmt.Errorf("%s", prompt.Tf(s.lang,
+			"prompt.exec_command.err.timeout", "命令超时（%s），已终止", timeout))
 	}
 	if err != nil {
-		// 命令非零退出也把输出带回给模型，同时明确报告这次没有成功；
-		// 标记为可重试：连接失败这类瞬时问题在服务恢复后原参数重跑是合理的。
+		// 命令非零退出也把输出带回给模型，同时明确报告这次没有成功。命令可能已经
+		// 产生副作用，所以不标记为可重试：同参重试可能重复执行一半的事。
 		var exitErr *exec.ExitError
 		if errors.As(err, &exitErr) {
-			return result, plugin.Retryable(fmt.Errorf("%s", prompt.Tf(s.lang,
-				"prompt.exec_command.err.exit_code", "命令以状态码 %d 退出", exitErr.ExitCode())))
+			return result, fmt.Errorf("%s", prompt.Tf(s.lang,
+				"prompt.exec_command.err.exit_code", "命令以状态码 %d 退出", exitErr.ExitCode()))
 		}
-		return result, plugin.Retryable(fmt.Errorf("%s", prompt.Tf(s.lang,
-			"prompt.exec_command.err.run", "命令执行失败: %v", err)))
+		return result, fmt.Errorf("%s", prompt.Tf(s.lang,
+			"prompt.exec_command.err.run", "命令执行失败: %v", err))
 	}
 	return result, nil
 }

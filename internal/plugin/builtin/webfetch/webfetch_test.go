@@ -96,12 +96,43 @@ func TestRejectPrivateAddress(t *testing.T) {
 	} {
 		if _, err := fetch(t, tool, u); err == nil {
 			t.Errorf("%s should have been refused", u)
-		} else if !strings.Contains(err.Error(), "公网") {
-			t.Errorf("%s: expected the public-only message, got %v", u, err)
+		} else {
+			if !strings.Contains(err.Error(), "公网") {
+				t.Errorf("%s: expected the public-only message, got %v", u, err)
+			}
+			if plugin.IsRetryable(err) {
+				t.Errorf("%s: a blocked address must not be retryable", u)
+			}
 		}
 	}
 	if n := hits.Load(); n != 0 {
 		t.Errorf("a refused address must not reach the server, got %d requests", n)
+	}
+}
+
+// 只读请求的瞬时连接失败可以原地址重试。
+func TestTransientNetworkErrorIsRetryable(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
+	url := srv.URL
+	srv.Close()
+
+	_, err := fetch(t, newTool(t, nil), url)
+	if err == nil || !plugin.IsRetryable(err) {
+		t.Fatalf("连接失败应标记为可重试，实际 err=%v", err)
+	}
+}
+
+// 重定向循环不是瞬时故障：重试同一个地址还会循环，不能放行。
+func TestRedirectLoopIsNotRetryable(t *testing.T) {
+	var srv *httptest.Server
+	srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, srv.URL, http.StatusFound)
+	}))
+	defer srv.Close()
+
+	_, err := fetch(t, newTool(t, nil), srv.URL)
+	if err == nil || plugin.IsRetryable(err) || !strings.Contains(err.Error(), "重定向") {
+		t.Fatalf("重定向循环应返回不可重试的错误，实际 err=%v", err)
 	}
 }
 
