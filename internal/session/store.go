@@ -26,7 +26,7 @@ type Store struct {
 }
 
 func NewStore(dir string) (*Store, error) {
-	if err := os.MkdirAll(dir, 0o755); err != nil {
+	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return nil, fmt.Errorf("create session dir: %w", err)
 	}
 	return &Store{dir: dir, locks: map[string]*sync.Mutex{}}, nil
@@ -75,6 +75,7 @@ func (s *Store) CreateAt(now time.Time) (Meta, error) {
 	if err := os.WriteFile(p, append(line, '\n'), 0o600); err != nil {
 		return Meta{}, fmt.Errorf("create session: %w", err)
 	}
+	_ = os.Chmod(p, 0o600)
 	return meta, nil
 }
 
@@ -359,6 +360,7 @@ func (s *Store) updateMeta(id string, mutate func(*Meta)) error {
 	if err := os.WriteFile(tmp, out, 0o600); err != nil {
 		return err
 	}
+	_ = os.Chmod(tmp, 0o600)
 	return atomicfile.Rename(tmp, p)
 }
 
@@ -392,6 +394,7 @@ func (s *Store) Replace(id string, msgs []StoredMessage) error {
 	if err := os.WriteFile(tmp, buf, 0o600); err != nil {
 		return err
 	}
+	_ = os.Chmod(tmp, 0o600)
 	return atomicfile.Rename(tmp, p)
 }
 

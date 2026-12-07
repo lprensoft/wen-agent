@@ -261,8 +261,8 @@ func TestRenderBlockDegrades(t *testing.T) {
 	}
 	full := renderBlock("", st, 1<<20)
 	if !strings.Contains(full, "起）") || !strings.Contains(full, "依据：几次争执之后") ||
-		!strings.Contains(full, "为什么还是我：本来就不喜欢抢话") {
-		t.Fatalf("预算够时带日期与依据：%q", full)
+		!strings.Contains(full, "为什么还是我：本来就不喜欢抢话") || !strings.Contains(full, evidenceHintZH) {
+		t.Fatalf("预算够时带日期、依据与用法提示：%q", full)
 	}
 	small := renderBlock("", st, len(full)/2)
 	if len(small) > len(full)/2 || !strings.Contains(small, "说话直了") || !strings.Contains(small, "另有") {
@@ -285,8 +285,8 @@ func TestRenderBlockDropsEvidenceBeforeEntries(t *testing.T) {
 	if !strings.Contains(out, "说话直了") {
 		t.Fatalf("核心结论不能丢：%q", out)
 	}
-	if strings.Contains(out, "依据：") {
-		t.Errorf("预算只够结论时该放下依据：%q", out)
+	if strings.Contains(out, "依据：") || strings.Contains(out, evidenceHintZH) {
+		t.Errorf("预算只够结论时该放下依据与用法提示：%q", out)
 	}
 }
 

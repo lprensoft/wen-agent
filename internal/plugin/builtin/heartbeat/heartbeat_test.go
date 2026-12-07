@@ -600,6 +600,45 @@ func TestLastBeatSurvivesRestart(t *testing.T) {
 	}
 }
 
+// 重启补跳会把倒计时起点拽进宽限期，但「距上次心跳」要给真实的上次心跳时刻：
+// 否则停机一整天后，模型看到的是「距上次心跳 28 分钟」，把很长一段空白当成刚醒过。
+func TestBeatGapUsesRealLastBeatAfterRestart(t *testing.T) {
+	stateDir := t.TempDir()
+	store := mustStore(t, t.TempDir())
+	m, err := store.Create()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.SetLastActive(m.ID, time.Now().Add(-48*time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	realBeat := time.Now().Add(-9 * time.Hour)
+	persistState(stateDir, state{
+		IntervalSeconds: int(60 * time.Minute / time.Second),
+		LastBeat:        realBeat,
+		LastBeatAt:      realBeat,
+	})
+
+	var sent string
+	turn := func(_ context.Context, _, input string) (string, error) {
+		sent = input
+		return "ok", nil
+	}
+	p := New()
+	if err := p.Init(plugin.InitContext{StateDir: stateDir, Sessions: store, RunTurn: turn},
+		map[string]any{"interval_minutes": 60, "dynamic": false}); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(p.Stop)
+
+	if err := p.beatAt(context.Background(), time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(sent, "距上次心跳") || !strings.Contains(sent, "9 小时") {
+		t.Errorf("距上次心跳应报真实的 9 小时，而不是宽限期里的倒计时起点：%q", sent)
+	}
+}
+
 // 热重载（保存配置）要接着内存里的最新状态：暂停已更新内存、快照还没落盘时，
 // 不能从磁盘读回暂停前的旧值，也不能让随后到达的旧快照把暂停抹掉。
 func TestHotReloadKeepsUnpersistedPause(t *testing.T) {

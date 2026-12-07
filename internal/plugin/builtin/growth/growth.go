@@ -283,10 +283,12 @@ func (p *Plugin) TurnPrompt(ctx context.Context, ev plugin.TurnEvent) (string, e
 // 日期 → 只留最近几条小变化（仍带依据）→ 依据也放不下时退回只留正文 → 再截条数。
 // 核心条数少且分量重，永远保留。
 func renderBlock(lang string, st State, maxBytes int) string {
-	head := prompt.T(lang, "prompt.growth.block", blockZH)
 	build := func(withDate, withEvidence bool, details []Entry, omitted int) string {
 		var b strings.Builder
-		b.WriteString(head)
+		b.WriteString(prompt.T(lang, "prompt.growth.block", blockZH))
+		if withEvidence {
+			b.WriteString("\n" + prompt.T(lang, "prompt.growth.block.evidence_hint", evidenceHintZH))
+		}
 		if len(st.Core) > 0 {
 			b.WriteString("\n" + prompt.T(lang, "prompt.growth.block.core", "已经定下来的："))
 			for _, e := range st.Core {
@@ -355,10 +357,12 @@ func writeEvidence(b *strings.Builder, lang string, e Entry) {
 	}
 }
 
-// blockZH 是注入块的抬头与用法。说清三件事：这是长在设定之上的，冲突以设定为准；
-// 每条后面的依据说明它从哪件事长出来，用得上时自己连起来；以及怎么用——自然地
-// 带出来，而不是宣告「我变了」，后者是这类功能最常见的出戏方式。
+// blockZH 是注入块的抬头与用法。说清两件事：这是长在设定之上的，冲突以设定为准；
+// 以及怎么用——自然地带出来，而不是宣告「我变了」，后者是这类功能最常见的出戏方式。
 const blockZH = `[这些日子的变化]
 下面是你在角色设定之上、在相处中慢慢长出来的东西，和角色设定冲突时以设定为准。
-它们已经是你的一部分：在合适的时候自然地流露，不要宣告自己变了，也不要逐条复述。
-每条后面的依据说明它是从哪件事长出来的，需要时自己用，不要照念。`
+它们已经是你的一部分：在合适的时候自然地流露，不要宣告自己变了，也不要逐条复述。`
+
+// evidenceHintZH 只在带上依据时追加：预算降级到只剩正文时，不能还说「每条后面
+// 都有依据」，否则模型会去找一段根本不存在的话。
+const evidenceHintZH = `每条后面的依据说明它是从哪件事长出来的，需要时自己用，不要照念。`

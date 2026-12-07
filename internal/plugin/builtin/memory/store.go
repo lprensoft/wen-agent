@@ -282,6 +282,7 @@ func (s *Store) SaveAt(e Entry, replace bool, now time.Time) (Entry, error) {
 	if exists {
 		if raw, err := os.ReadFile(p); err == nil {
 			_ = os.WriteFile(p+".bak", raw, 0o600)
+			_ = os.Chmod(p+".bak", 0o600)
 		}
 	}
 	if err := writeFileAtomic(s.lang, p, render(e)); err != nil {
@@ -550,6 +551,7 @@ func (s *Store) Archive(name string, now time.Time) (Entry, error) {
 	if err := atomicfile.Rename(src, dst); err != nil {
 		return Entry{}, fmt.Errorf(prompt.T(s.lang, "prompt.memory.err.archive", "归档记忆失败: %w"), err)
 	}
+	_ = os.Chmod(dst, 0o600)
 	s.dirty = true
 	return e, nil
 }
@@ -706,6 +708,7 @@ func writeFileAtomic(lang, path string, data []byte) error {
 	if err := os.WriteFile(tmp, data, 0o600); err != nil {
 		return fmt.Errorf(prompt.T(lang, "prompt.memory.err.save", "保存记忆失败: %w"), err)
 	}
+	_ = os.Chmod(tmp, 0o600)
 	if err := atomicfile.Rename(tmp, path); err != nil {
 		_ = os.Remove(tmp)
 		return fmt.Errorf(prompt.T(lang, "prompt.memory.err.save", "保存记忆失败: %w"), err)

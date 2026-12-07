@@ -59,7 +59,15 @@ func TestSessionFileModeIsPrivate(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("Windows 不区分权限位")
 	}
-	s := newTestStore(t)
+	s, err := NewStore(filepath.Join(t.TempDir(), "sessions"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info, err := os.Stat(s.dir); err != nil {
+		t.Fatal(err)
+	} else if got := info.Mode().Perm(); got != 0o700 {
+		t.Fatalf("会话目录权限 = %o，want 700", got)
+	}
 	meta, err := s.Create()
 	if err != nil {
 		t.Fatal(err)

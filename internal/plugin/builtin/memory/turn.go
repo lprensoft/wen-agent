@@ -12,12 +12,13 @@ import (
 )
 
 // 本文件是「对话进行中定期提炼」。压缩那条路径信息量足但触发得太少——大部分对话
-// 走不到压缩就结束了，那些结论只能留在原始会话里靠检索兜底。这里每隔若干轮真人
-// 对话提炼一次，代价是每个窗口多一次模型调用。
+// 走不到压缩就结束了，那些结论只能留在原始会话里靠检索兜底。这里每隔若干轮对话
+// 提炼一次，代价是每个窗口多一次模型调用。心跳、定时任务这类机器自发的轮次也计入，
+// 但按角色独白攒（见 windowTurn）。
 //
-// 攒的是「用户输入 + 助手最终文本」，不是去读会话文件：压缩会用 Replace 物理重写
-// 历史，任何基于消息序号的水位在那之后都失效，还要再写一套检测与复位。代价是丢掉
-// 工具调用的细节，这一样由压缩那条路径兜住。
+// 攒的是真人对面的「用户输入 + 助手最终文本」，独白只攒最终文本；不去读会话文件：
+// 压缩会用 Replace 物理重写历史，任何基于消息序号的水位在那之后都失效，还要再写
+// 一套检测与复位。代价是丢掉工具调用的细节，这一样由压缩那条路径兜住。
 //
 // 缓冲本身落盘（见 window_state.go）。它原本只在内存里，代价记作「进程重启丢缓冲」
 // 并同样指望压缩兜住，但那兜不住：上下文窗口是百万级，压缩要到九成才触发，大多数
@@ -39,7 +40,7 @@ type windowTurn struct {
 	solo  bool
 }
 
-// window 是一段尚未提炼的对话。
+// window 是一段尚未提炼的对话或独白。
 type window struct {
 	scope   plugin.Scope // 提炼时据此决定读哪些库、写哪个库
 	turns   []windowTurn
@@ -135,6 +136,13 @@ func (p *Plugin) OnTurnEnd(ctx context.Context, ev plugin.TurnEndEvent) {
 	dayFlush := s.timeline && !p.timelining && !sameDay(p.lastTimeline, ev.EndedAt)
 	if dayFlush {
 		p.timelining, p.lastTimeline = true, ev.EndedAt
+	}
+	// 安静的独处（心跳醒来后决定不说话）没有内容可攒，也没有日切/清扫要做时就直接
+	// 返回：不占 goroutine，也不为一次空拍重写窗口文件。
+	hasContent := ev.Interactive || strings.TrimSpace(ev.FinalText) != ""
+	if ripe == nil && !sweep && !dayFlush && !hasContent {
+		p.turnMu.Unlock()
+		return
 	}
 	if ripe == nil && !sweep && !s.turnExtract && !s.timeline {
 		p.turnMu.Unlock()
