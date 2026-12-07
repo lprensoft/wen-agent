@@ -752,7 +752,11 @@ func (a *Agent) run(ctx context.Context, sessionID, userInput string, images []l
 			// 护栏先看一眼：重复的调用不执行，把「已经做完了」当场告诉模型
 			result := guard.check(a.opts.Lang, call)
 			if result == "" {
-				result = a.execute(ctx, call)
+				var ok bool
+				result, ok = a.execute(ctx, call)
+				if ok {
+					guard.done(call)
+				}
 			} else {
 				i18n.Logf(a.opts.Lang, "log.agent.tool_blocked", "agent: 拦下重复的工具调用 %s（本轮第 %d 次拦截）", call.Name, guard.hits)
 			}
@@ -1187,20 +1191,22 @@ func (a *Agent) toolSpecs() []llm.ToolSpec {
 	return specs
 }
 
-func (a *Agent) execute(ctx context.Context, call llm.ToolCall) string {
+// execute 跑一个工具。第二个返回值报告它是否成功：只有成功才记为「已经做过」，
+// 失败的结果仍照常交回模型，让它决定换参数重试还是收尾。
+func (a *Agent) execute(ctx context.Context, call llm.ToolCall) (string, bool) {
 	tool, ok := a.plugins.FindTool(call.Name)
 	if !ok {
-		return fmt.Sprintf("error: unknown tool %q", call.Name)
+		return fmt.Sprintf("error: unknown tool %q", call.Name), false
 	}
 	result, err := tool.Execute(ctx, call.Arguments)
 	if err != nil {
 		// 错误也作为结果反馈给模型，让其决定下一步
-		return fmt.Sprintf("error: %v", err)
+		return fmt.Sprintf("error: %v", err), false
 	}
 	if result == "" {
 		result = "(empty output)"
 	}
-	return result
+	return result, true
 }
 
 // append 落盘一条消息。tag 是本轮的可见域标签，一轮内的 user / assistant / tool

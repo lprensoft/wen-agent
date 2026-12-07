@@ -31,6 +31,7 @@ func TestGuardBlocksIdenticalCall(t *testing.T) {
 	if msg := g.check("", call); msg != "" {
 		t.Fatalf("第一次调用不该被拦: %s", msg)
 	}
+	g.done(call) // 真的执行成功了，之后才算「已经做过」
 	// 同一次调用换个键序、加些空白，仍是同一次调用
 	same := llm.ToolCall{ID: "2", Name: "echo", Arguments: json.RawMessage(`{ "b": 2, "a": 1 }`)}
 	msg := g.check("", same)
@@ -44,6 +45,24 @@ func TestGuardBlocksIdenticalCall(t *testing.T) {
 	other := llm.ToolCall{ID: "3", Name: "echo", Arguments: json.RawMessage(`{"a":1,"b":3}`)}
 	if msg := g.check("", other); msg != "" {
 		t.Fatalf("参数不同不该被拦: %s", msg)
+	}
+}
+
+// 失败不是「已经做成」。第一次返回 error 后，模型用同样的参数重试必须放行；
+// 只有成功执行过的那一次才进入去重表。
+func TestGuardAllowsRetryAfterFailure(t *testing.T) {
+	var g toolGuard
+	call := llm.ToolCall{ID: "1", Name: "echo", Arguments: json.RawMessage(`{"a":1}`)}
+	if msg := g.check("", call); msg != "" {
+		t.Fatalf("第一次调用不该被拦: %s", msg)
+	}
+	// 执行失败：不调 done
+	if msg := g.check("", call); msg != "" {
+		t.Fatalf("失败后的同参重试不该被当成重复: %s", msg)
+	}
+	g.done(call)
+	if msg := g.check("", call); msg == "" {
+		t.Fatal("成功执行后再用同参调用才该被拦下")
 	}
 }
 

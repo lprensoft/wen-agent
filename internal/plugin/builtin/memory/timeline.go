@@ -95,16 +95,21 @@ func dayOf(t time.Time) string { return t.Format("2006-01-02") }
 
 // ---------- 当日缓冲 ----------
 
-// appendDayBuf 把一轮对话追加进写入域的当日缓冲。在后台 goroutine 中执行，
-// 文件访问由 timelineMu 串行化。
+// appendDayBuf 把一轮对话或角色独白追加进写入域的当日缓冲。独白只记角色说了
+// 什么：机器注入的提示词不是对方说的话，写进去会把时间线读成一场不存在的对话。
+// 在后台 goroutine 中执行，文件访问由 timelineMu 串行化。
 func (p *Plugin) appendDayBuf(s settings, tag string, ev plugin.TurnEndEvent) {
 	dir := plugin.DomainDir(s.libBase, tag)
 	var b strings.Builder
-	if t := strings.TrimSpace(ev.UserInput); t != "" {
-		b.WriteString(prompt.Tf(s.lang, "prompt.memory.dialogue.user", "用户: %s\n", t))
-	}
-	if t := strings.TrimSpace(ev.FinalText); t != "" {
-		b.WriteString(prompt.Tf(s.lang, "prompt.memory.dialogue.assistant", "助手: %s\n", t))
+	if ev.Interactive {
+		if t := strings.TrimSpace(ev.UserInput); t != "" {
+			b.WriteString(prompt.Tf(s.lang, "prompt.memory.dialogue.user", "用户: %s\n", t))
+		}
+		if t := strings.TrimSpace(ev.FinalText); t != "" {
+			b.WriteString(prompt.Tf(s.lang, "prompt.memory.dialogue.assistant", "助手: %s\n", t))
+		}
+	} else if t := strings.TrimSpace(ev.FinalText); t != "" {
+		b.WriteString(prompt.Tf(s.lang, "prompt.memory.dialogue.solo", "角色独白: %s\n", t))
 	}
 	if b.Len() == 0 {
 		return

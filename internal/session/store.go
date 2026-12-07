@@ -72,7 +72,7 @@ func (s *Store) CreateAt(now time.Time) (Meta, error) {
 		return Meta{}, err
 	}
 	line, _ := json.Marshal(meta)
-	if err := os.WriteFile(p, append(line, '\n'), 0o644); err != nil {
+	if err := os.WriteFile(p, append(line, '\n'), 0o600); err != nil {
 		return Meta{}, fmt.Errorf("create session: %w", err)
 	}
 	return meta, nil
@@ -180,11 +180,13 @@ func (s *Store) Append(id string, msg StoredMessage) error {
 	if _, err := os.Stat(p); err != nil {
 		return fmt.Errorf("session %s: %w", id, err)
 	}
-	f, err := os.OpenFile(p, os.O_APPEND|os.O_WRONLY, 0o644)
+	f, err := os.OpenFile(p, os.O_APPEND|os.O_WRONLY, 0o600)
 	if err != nil {
 		return err
 	}
 	defer f.Close()
+	// 正文与附件同级：收紧升级前留下的 0644，别让会话内容比密钥更松。
+	_ = os.Chmod(p, 0o600)
 	line, err := json.Marshal(msg)
 	if err != nil {
 		return err
@@ -354,7 +356,7 @@ func (s *Store) updateMeta(id string, mutate func(*Meta)) error {
 
 	tmp := p + ".tmp"
 	out := append(line, raw[idx:]...)
-	if err := os.WriteFile(tmp, out, 0o644); err != nil {
+	if err := os.WriteFile(tmp, out, 0o600); err != nil {
 		return err
 	}
 	return atomicfile.Rename(tmp, p)
@@ -387,7 +389,7 @@ func (s *Store) Replace(id string, msgs []StoredMessage) error {
 		buf = append(buf, '\n')
 	}
 	tmp := p + ".tmp"
-	if err := os.WriteFile(tmp, buf, 0o644); err != nil {
+	if err := os.WriteFile(tmp, buf, 0o600); err != nil {
 		return err
 	}
 	return atomicfile.Rename(tmp, p)

@@ -35,6 +35,7 @@ const maxPersistedWindows = 20
 type persistedTurn struct {
 	User  string `json:"user"`
 	Reply string `json:"reply"`
+	Solo  bool   `json:"solo,omitempty"`
 }
 
 type persistedWindow struct {
@@ -89,7 +90,7 @@ func loadWindowState(lang, dir string) (map[windowKey]*window, dayMarks) {
 			lastEnd: pw.LastEnd,
 		}
 		for _, t := range pw.Turns {
-			w.turns = append(w.turns, windowTurn{user: t.User, reply: t.Reply})
+			w.turns = append(w.turns, windowTurn{user: t.User, reply: t.Reply, solo: t.Solo})
 			w.bytes += len(t.User) + len(t.Reply)
 		}
 		out[windowKey{session: pw.Session, tag: pw.Tag}] = w
@@ -113,7 +114,7 @@ func saveWindowState(lang, dir string, windows map[windowKey]*window, marks dayM
 			LastEnd: w.lastEnd,
 		}
 		for _, t := range w.turns {
-			pw.Turns = append(pw.Turns, persistedTurn{User: t.user, Reply: t.reply})
+			pw.Turns = append(pw.Turns, persistedTurn{User: t.user, Reply: t.reply, Solo: t.solo})
 		}
 		st.Windows = append(st.Windows, pw)
 	}
@@ -129,7 +130,7 @@ func saveWindowState(lang, dir string, windows map[windowKey]*window, marks dayM
 	if err != nil {
 		return
 	}
-	if err := os.MkdirAll(dir, 0o755); err != nil {
+	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return
 	}
 	// 0600：里面是对话原文

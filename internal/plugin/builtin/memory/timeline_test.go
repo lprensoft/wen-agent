@@ -51,6 +51,32 @@ func TestDayBufAccumulates(t *testing.T) {
 	}
 }
 
+func TestDayBufKeepsMonologueButNotMachinePrompt(t *testing.T) {
+	p := tlPlugin(t, &fakeComplete{})
+	y, m, d := time.Now().Date()
+	noon := time.Date(y, m, d, 12, 0, 0, 0, time.Local)
+	p.OnTurnEnd(context.Background(), plugin.TurnEndEvent{
+		SessionID: "s1", Origin: "heartbeat", Interactive: false,
+		UserInput: "【心跳】机器注入的提示词",
+		FinalText: "在窗边翻了几页书。",
+		StartedAt: noon, EndedAt: noon,
+	})
+	wait(p)
+
+	s := p.snapshot()
+	f := loadDayBuf(plugin.DomainDir(s.libBase, ""))
+	if len(f.Days) != 1 {
+		t.Fatalf("days = %d, want 1", len(f.Days))
+	}
+	got := f.Days[0].Text
+	if !strings.Contains(got, "角色独白: 在窗边翻了几页书。") {
+		t.Errorf("独白应作为角色自己的行记进当日缓冲：%q", got)
+	}
+	if strings.Contains(got, "机器注入") || strings.Contains(got, "用户:") {
+		t.Errorf("机器注入的提示词不该被当成对方的话：%q", got)
+	}
+}
+
 func TestDayBufCapDropsOldest(t *testing.T) {
 	p := tlPlugin(t, &fakeComplete{})
 	now := time.Now()

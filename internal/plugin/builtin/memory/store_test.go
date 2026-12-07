@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -13,6 +14,24 @@ import (
 func newTestStore(t *testing.T) *Store {
 	t.Helper()
 	return NewStore("", filepath.Join(t.TempDir(), "memories"))
+}
+
+// 记忆正文是私密内容：写入的文件与同目录的口令、附件同一档。
+func TestMemoryFileModeIsPrivate(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Windows 不区分权限位")
+	}
+	p := filepath.Join(t.TempDir(), "a.md")
+	if err := writeFileAtomic("", p, []byte("正文")); err != nil {
+		t.Fatal(err)
+	}
+	info, err := os.Stat(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := info.Mode().Perm(); got != 0o600 {
+		t.Fatalf("权限 = %o，want 600", got)
+	}
 }
 
 func TestSaveAndGetRoundTrip(t *testing.T) {

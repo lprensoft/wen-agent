@@ -271,7 +271,7 @@ func (p *Plugin) beatAt(ctx context.Context, now time.Time) error {
 	defer cancel()
 	// 心跳提示词是一次性输入：只发给当轮模型，不留在后续上下文，界面不按用户消息展示
 	tctx = plugin.WithEphemeralInput(tctx)
-	input := gapNote(lang, beatPrompt, lastActive, now, cur)
+	input := gapNote(lang, beatPrompt, lastActive, prevBeat, now, cur)
 	_, err = runTurn(tctx, sid, input)
 	// 理由在 TurnPrompt（可见域裁决之后）才被领取；失败就放回公告板等下一拍。
 	p.settleCues(err == nil)
@@ -382,26 +382,35 @@ const coldWakeNoteZH = "距上次对话已久：先回顾已保存的记忆与�
 // 心跳本来就以天计的人，半天不算「久」。
 const coldWakeAfter = 12 * time.Hour
 
-// gapNote 在心跳提示词末尾附上距上次真人对话的时长。
+// gapNote 在心跳提示词末尾附上距上次真人对话、距上次心跳的时长。
 //
 // 模型能从环境块知道“现在几点”，却无从得知“上一条消息是什么时候”——历史消息
 // 进上下文时只带 role 与 content，时间戳留在了盘上。没有这一行，提示词只能写“很久
 // 没聊了”这类写死的模糊措辞，而刚聊完五分钟与隔了一夜显然该说不同的话。
 //
+// 还要单独说「距上次心跳」：上一次对话可能在几天前，而心跳一直按小时醒着，只给
+// 「距上次对话」时，提示词里「变化的幅度要与实际过去的时间相称」就失去参照——角色
+// 会以为已经很久没动，其实半小时前刚醒过。上一次心跳晚于上一次对话时才附，否则
+// 两个数字说的是同一件事。
+//
 // 时间未知或不足一分钟时不附：“未知”只是噪声，而刚聊完就心跳本就不应发生（真人
 // 轮次会重置心跳时钟）。间隔超过冷唤醒门槛时另附一句重定向提示。
-func gapNote(lang, beatPrompt string, lastActive, now time.Time, cur time.Duration) string {
-	if lastActive.IsZero() {
-		return beatPrompt
+func gapNote(lang, beatPrompt string, lastActive, lastBeat, now time.Time, cur time.Duration) string {
+	out := beatPrompt
+	if !lastActive.IsZero() {
+		if gap := now.Sub(lastActive); gap >= time.Minute {
+			out += prompt.Tf(lang, "prompt.heartbeat.gap_note", "\n\n【距上次对话】%s",
+				humanDur(lang, gap))
+			if gap >= max(coldWakeAfter, 3*cur) {
+				out += "\n" + prompt.T(lang, "prompt.heartbeat.cold_wake", coldWakeNoteZH)
+			}
+		}
 	}
-	gap := now.Sub(lastActive)
-	if gap < time.Minute {
-		return beatPrompt
-	}
-	out := beatPrompt + prompt.Tf(lang, "prompt.heartbeat.gap_note", "\n\n【距上次对话】%s",
-		humanDur(lang, gap))
-	if gap >= max(coldWakeAfter, 3*cur) {
-		out += "\n" + prompt.T(lang, "prompt.heartbeat.cold_wake", coldWakeNoteZH)
+	if !lastBeat.IsZero() && lastBeat.After(lastActive) {
+		if gap := now.Sub(lastBeat); gap >= time.Minute {
+			out += prompt.Tf(lang, "prompt.heartbeat.beat_note", "\n【距上次心跳】%s",
+				humanDur(lang, gap))
+		}
 	}
 	return out
 }

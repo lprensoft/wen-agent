@@ -93,23 +93,33 @@ func TestTurnExtractTriggersAtInterval(t *testing.T) {
 	close(c.release)
 }
 
-func TestTurnExtractIgnoresNonInteractive(t *testing.T) {
+func TestTurnExtractIncludesMonologue(t *testing.T) {
 	c := &fakeComplete{}
 	p := newPluginWithComplete(t, c, turnCfg(nil))
 	t.Cleanup(p.Stop)
 
-	// 心跳与定时任务这类机器自发的轮次不该计入，否则挂着心跳的会话会把
-	// 自己的独白提炼成记忆
+	// 心跳与定时任务这类机器自发的轮次也进提炼窗口：角色独处时过的日子是它自己的
+	// 经历，不该在记忆里断掉。但机器注入的提示词不算对方说的话，也不该出现在对话里。
 	base := time.Now()
-	for i := range 10 {
-		ev := chat(i, base.Add(time.Duration(i)*time.Minute))
-		ev.Interactive = false
-		ev.Origin = "heartbeat"
-		p.OnTurnEnd(context.Background(), ev)
+	for i := range 5 {
+		at := base.Add(time.Duration(i) * time.Minute)
+		p.OnTurnEnd(context.Background(), plugin.TurnEndEvent{
+			SessionID: "s1", Origin: "heartbeat", Interactive: false,
+			UserInput: "【心跳】这是一段机器注入的提示词，" + strings.Repeat("不要记", 20),
+			FinalText: fmt.Sprintf("第 %d 次醒来，%s", i, strings.Repeat("在窗边翻书。", 10)),
+			StartedAt: at, EndedAt: at.Add(time.Second),
+		})
 	}
-	time.Sleep(50 * time.Millisecond)
-	if c.calls != 0 {
-		t.Errorf("非交互轮次不应触发提炼，实际 %d 次", c.calls)
+	wait(p)
+	if c.calls == 0 {
+		t.Fatal("独白攒够一个窗口后应触发提炼")
+	}
+	got := c.prompts[0]
+	if !strings.Contains(got, "角色独白:") {
+		t.Errorf("独白应按角色独白渲染：%q", got)
+	}
+	if strings.Contains(got, "用户:") || strings.Contains(got, "机器注入") {
+		t.Errorf("机器注入的提示词不该被当成对方的话：%q", got)
 	}
 }
 

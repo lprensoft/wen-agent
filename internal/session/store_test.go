@@ -3,6 +3,7 @@ package session
 import (
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 	"time"
 
@@ -51,6 +52,40 @@ func TestCreateAppendGet(t *testing.T) {
 	if gotMsgs[1].Content != "你好！\n有什么可以帮你？" {
 		t.Errorf("content mismatch: %q", gotMsgs[1].Content)
 	}
+}
+
+// 会话正文是私密内容，和同目录的附件同一档；升级前留下的 0644 在下次追加时收紧。
+func TestSessionFileModeIsPrivate(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Windows 不区分权限位")
+	}
+	s := newTestStore(t)
+	meta, err := s.Create()
+	if err != nil {
+		t.Fatal(err)
+	}
+	p, err := s.path(meta.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	check := func(when string) {
+		t.Helper()
+		info, err := os.Stat(p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := info.Mode().Perm(); got != 0o600 {
+			t.Fatalf("%s后权限 = %o，want 600", when, got)
+		}
+	}
+	check("创建")
+	if err := os.Chmod(p, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Append(meta.ID, StoredMessage{Message: llm.Message{Role: "user", Content: "x"}}); err != nil {
+		t.Fatal(err)
+	}
+	check("追加")
 }
 
 func TestTagRoundTrip(t *testing.T) {

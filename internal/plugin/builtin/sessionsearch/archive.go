@@ -31,7 +31,7 @@ func (p *Plugin) OnCompact(_ context.Context, ev plugin.CompactEvent) (string, e
 		return "", nil
 	}
 	dir := plugin.DomainDir(s.archiveDir, ev.Scope)
-	if err := os.MkdirAll(dir, 0o755); err != nil {
+	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return "", fmt.Errorf(prompt.T(s.lang, "prompt.session_search.err.mkdir_archive",
 			"创建归档目录失败: %w"), err)
 	}
@@ -40,7 +40,8 @@ func (p *Plugin) OnCompact(_ context.Context, ev plugin.CompactEvent) (string, e
 	path := filepath.Join(dir, name)
 	raw := []byte(renderArchive(s.lang, ev))
 	tmp := path + ".tmp"
-	if err := os.WriteFile(tmp, raw, 0o644); err != nil {
+	// 0600：归档是完整会话原文，和会话正文同一档
+	if err := os.WriteFile(tmp, raw, 0o600); err != nil {
 		return "", fmt.Errorf(prompt.T(s.lang, "prompt.session_search.err.write_archive",
 			"写入归档失败: %w"), err)
 	}

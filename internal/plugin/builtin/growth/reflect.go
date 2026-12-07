@@ -49,7 +49,6 @@ func (p *Plugin) OnTurnEnd(ctx context.Context, ev plugin.TurnEndEvent) {
 		i18n.Logf(s.lang, "log.growth.read_failed", "growth: 读取成长记录失败: %v", err)
 		return
 	}
-	due := s.reflect && s.runTurn != nil && st.Dirty && st.LastReflect != today && st.LastReflect != ""
 	if st.LastReflect == "" {
 		// 第一次见到这个域：从今天起算，不为启用之前的日子补一次反思
 		_, _ = store.Update(func(st *State) (bool, []LogEntry, error) {
@@ -59,6 +58,7 @@ func (p *Plugin) OnTurnEnd(ctx context.Context, ev plugin.TurnEndEvent) {
 			st.LastReflect = today
 			return true, nil, nil
 		})
+		st.LastReflect = today // 按刚写下的值算，本轮不再当成待反思
 	}
 	if ev.Interactive {
 		// 只在内存里记一个时刻（每轮真人对话都写盘不值得）：反思收尾时凭它判断
@@ -74,8 +74,13 @@ func (p *Plugin) OnTurnEnd(ctx context.Context, ev plugin.TurnEndEvent) {
 				st.Dirty = true
 				return true, nil, nil
 			})
+			st.Dirty = true
 		}
 	}
+	// due 必须在 Dirty 置位之后算。反过来的话，一天只聊一次的人会晚一天：上一次
+	// 反思若由心跳触发，收尾时 Dirty 已被消费为假；当天这唯一一轮真人对话只会把它
+	// 重新置上，却赶不上这次已经算完的判断，只能等第二天再说。
+	due := s.reflect && s.runTurn != nil && st.Dirty && st.LastReflect != today
 	if !due {
 		return
 	}

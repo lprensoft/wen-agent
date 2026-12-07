@@ -279,17 +279,21 @@ func (p *Plugin) TurnPrompt(ctx context.Context, ev plugin.TurnEvent) (string, e
 	return renderBlock(s.lang, st, s.maxInjectBytes), nil
 }
 
-// renderBlock 按预算渲染注入块，三级降级：全列（带起始日期）→ 去掉日期 → 核心照留、
-// 小变化只留最近几条并注明另有几条。核心条数少且分量重，永远保留。
+// renderBlock 按预算渲染注入块。先保「结论 + 依据」，再按预算逐级降级：去掉起始
+// 日期 → 只留最近几条小变化（仍带依据）→ 依据也放不下时退回只留正文 → 再截条数。
+// 核心条数少且分量重，永远保留。
 func renderBlock(lang string, st State, maxBytes int) string {
 	head := prompt.T(lang, "prompt.growth.block", blockZH)
-	build := func(withDate bool, details []Entry, omitted int) string {
+	build := func(withDate, withEvidence bool, details []Entry, omitted int) string {
 		var b strings.Builder
 		b.WriteString(head)
 		if len(st.Core) > 0 {
 			b.WriteString("\n" + prompt.T(lang, "prompt.growth.block.core", "已经定下来的："))
 			for _, e := range st.Core {
 				b.WriteString("\n- " + e.Text)
+				if withEvidence {
+					writeEvidence(&b, lang, e)
+				}
 			}
 		}
 		if len(details) > 0 {
@@ -299,6 +303,9 @@ func renderBlock(lang string, st State, maxBytes int) string {
 				if withDate && !e.Since.IsZero() {
 					b.WriteString(prompt.Tf(lang, "prompt.growth.block.since", "（%s 起）", e.Since.Format(dateLayout)))
 				}
+				if withEvidence {
+					writeEvidence(&b, lang, e)
+				}
 			}
 		}
 		if omitted > 0 {
@@ -306,22 +313,52 @@ func renderBlock(lang string, st State, maxBytes int) string {
 		}
 		return b.String()
 	}
-	if out := build(true, st.Details, 0); len(out) <= maxBytes {
+	if out := build(true, true, st.Details, 0); len(out) <= maxBytes {
 		return out
 	}
-	if out := build(false, st.Details, 0); len(out) <= maxBytes {
+	if out := build(false, true, st.Details, 0); len(out) <= maxBytes {
 		return out
 	}
 	for keep := len(st.Details) - 1; keep >= 0; keep-- {
-		if out := build(false, st.Details[len(st.Details)-keep:], len(st.Details)-keep); len(out) <= maxBytes || keep == 0 {
+		if out := build(false, true, st.Details[len(st.Details)-keep:], len(st.Details)-keep); len(out) <= maxBytes {
 			return out
 		}
 	}
-	return build(false, nil, len(st.Details))
+	// 核心条目带依据仍然超预算：放依据，先保住结论与「还有多少条」。
+	if out := build(false, false, st.Details, 0); len(out) <= maxBytes {
+		return out
+	}
+	for keep := len(st.Details) - 1; keep >= 0; keep-- {
+		if out := build(false, false, st.Details[len(st.Details)-keep:], len(st.Details)-keep); len(out) <= maxBytes {
+			return out
+		}
+	}
+	return build(false, false, nil, len(st.Details))
 }
 
-// blockZH 是注入块的抬头与用法。说清两件事：这是长在设定之上的，冲突以设定为准；
-// 以及怎么用——自然地带出来，而不是宣告「我变了」，后者是这类功能最常见的出戏方式。
+// writeEvidence 把一条变化的依据与「为什么还是我」接在结论下面。
+// 两段都可能为空（老数据、被人清过）：空了就不写，不留一个光秃秃的标签。
+func writeEvidence(b *strings.Builder, lang string, e Entry) {
+	basis, why := strings.TrimSpace(e.Basis), strings.TrimSpace(e.Why)
+	if basis == "" && why == "" {
+		return
+	}
+	b.WriteString("\n  ")
+	if basis != "" {
+		b.WriteString(prompt.Tf(lang, "prompt.growth.block.basis", "依据：%s", basis))
+		if why != "" {
+			b.WriteString(prompt.T(lang, "prompt.growth.block.evidence_sep", "；"))
+		}
+	}
+	if why != "" {
+		b.WriteString(prompt.Tf(lang, "prompt.growth.block.why", "为什么还是我：%s", why))
+	}
+}
+
+// blockZH 是注入块的抬头与用法。说清三件事：这是长在设定之上的，冲突以设定为准；
+// 每条后面的依据说明它从哪件事长出来，用得上时自己连起来；以及怎么用——自然地
+// 带出来，而不是宣告「我变了」，后者是这类功能最常见的出戏方式。
 const blockZH = `[这些日子的变化]
 下面是你在角色设定之上、在相处中慢慢长出来的东西，和角色设定冲突时以设定为准。
-它们已经是你的一部分：在合适的时候自然地流露，不要宣告自己变了，也不要逐条复述。`
+它们已经是你的一部分：在合适的时候自然地流露，不要宣告自己变了，也不要逐条复述。
+每条后面的依据说明它是从哪件事长出来的，需要时自己用，不要照念。`

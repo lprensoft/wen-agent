@@ -250,13 +250,19 @@ func TestScopesGrowSeparately(t *testing.T) {
 }
 
 func TestRenderBlockDegrades(t *testing.T) {
-	st := State{Core: []Entry{{Text: "说话直了"}}}
+	st := State{Core: []Entry{{Text: "说话直了", Basis: "几次争执之后", Why: "本来就不喜欢抢话"}}}
 	for i := range 10 {
-		st.Details = append(st.Details, Entry{Text: strings.Repeat("细", 20) + string(rune('a'+i)), Since: time.Now()})
+		st.Details = append(st.Details, Entry{
+			Text:  strings.Repeat("细", 20) + string(rune('a'+i)),
+			Basis: "第" + string(rune('a'+i)) + "天的事",
+			Why:   "本来就好奇",
+			Since: time.Now(),
+		})
 	}
 	full := renderBlock("", st, 1<<20)
-	if !strings.Contains(full, "起）") {
-		t.Fatalf("预算够时带日期：%q", full)
+	if !strings.Contains(full, "起）") || !strings.Contains(full, "依据：几次争执之后") ||
+		!strings.Contains(full, "为什么还是我：本来就不喜欢抢话") {
+		t.Fatalf("预算够时带日期与依据：%q", full)
 	}
 	small := renderBlock("", st, len(full)/2)
 	if len(small) > len(full)/2 || !strings.Contains(small, "说话直了") || !strings.Contains(small, "另有") {
@@ -264,6 +270,23 @@ func TestRenderBlockDegrades(t *testing.T) {
 	}
 	if !strings.Contains(small, "细细细细细细细细细细细细细细细细细细细细j") {
 		t.Errorf("应保留最近的那条：%q", small)
+	}
+}
+
+// 依据放不下时先退到只留结论：注入块有硬上限，不能因为带了依据就整条丢掉。
+func TestRenderBlockDropsEvidenceBeforeEntries(t *testing.T) {
+	st := State{Core: []Entry{{Text: "说话直了", Basis: strings.Repeat("据", 80), Why: strings.Repeat("由", 80)}}}
+	for i := range 5 {
+		st.Details = append(st.Details, Entry{
+			Text: "细节" + string(rune('a'+i)), Basis: strings.Repeat("据", 80), Why: strings.Repeat("由", 80),
+		})
+	}
+	out := renderBlock("", st, 320)
+	if !strings.Contains(out, "说话直了") {
+		t.Fatalf("核心结论不能丢：%q", out)
+	}
+	if strings.Contains(out, "依据：") {
+		t.Errorf("预算只够结论时该放下依据：%q", out)
 	}
 }
 
@@ -348,6 +371,32 @@ func TestReflectOncePerDayAfterConversation(t *testing.T) {
 	rec.none(t)
 }
 
+// 上一次反思由心跳触发时会把 Dirty 消费掉。第二天只聊一轮的用户，这一轮就该
+// 触发反思，而不是等到第三天——due 若在 Dirty 置位之前算，就会慢一天。
+func TestReflectSameDayAfterBackgroundReflection(t *testing.T) {
+	rec := &turnRec{ch: make(chan struct{}, 4)}
+	p, c := newTestPlugin(t, nil, rec.run, nil)
+	rec.onTurn = func(rctx context.Context, sid string) {
+		_, _ = p.TurnPrompt(asTurn(rctx, ""), plugin.TurnEvent{SessionID: sid})
+	}
+
+	// 昨天由心跳反思过：Dirty 已被消费，LastReflect 记在昨天。
+	yesterday := logicalDay(c.now().Add(-24 * time.Hour))
+	if _, err := p.storeFor("").Update(func(st *State) (bool, []LogEntry, error) {
+		st.LastReflect, st.Dirty = yesterday, false
+		return true, nil, nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	endTurn(p, true) // 今天唯一的一轮真人对话
+	rec.wait(t)
+	waitIdle(t, p)
+	if st := load(t, p, ""); st.LastReflect != logicalDay(c.now()) {
+		t.Errorf("当天这一轮就该反思，实际 LastReflect=%q", st.LastReflect)
+	}
+}
+
 func TestNoReflectWithoutConversation(t *testing.T) {
 	rec := &turnRec{ch: make(chan struct{}, 4)}
 	p, c := newTestPlugin(t, nil, rec.run, nil)
@@ -356,7 +405,6 @@ func TestNoReflectWithoutConversation(t *testing.T) {
 	endTurn(p, false) // 昨天没人来过：跳过
 	rec.none(t)
 }
-
 func TestReflectRetriesWhenBusy(t *testing.T) {
 	rec := &turnRec{ch: make(chan struct{}, 8), err: plugin.ErrSessionBusy}
 	p, c := newTestPlugin(t, nil, rec.run, nil)

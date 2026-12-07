@@ -276,12 +276,12 @@ func (s *Store) SaveAt(e Entry, replace bool, now time.Time) (Entry, error) {
 	if err != nil {
 		return Entry{}, err
 	}
-	if err := os.MkdirAll(s.dir, 0o755); err != nil {
+	if err := os.MkdirAll(s.dir, 0o700); err != nil {
 		return Entry{}, fmt.Errorf(prompt.T(s.lang, "prompt.memory.err.mkdir", "创建记忆目录失败: %w"), err)
 	}
 	if exists {
 		if raw, err := os.ReadFile(p); err == nil {
-			_ = os.WriteFile(p+".bak", raw, 0o644)
+			_ = os.WriteFile(p+".bak", raw, 0o600)
 		}
 	}
 	if err := writeFileAtomic(s.lang, p, render(e)); err != nil {
@@ -535,7 +535,7 @@ func (s *Store) Archive(name string, now time.Time) (Entry, error) {
 		return Entry{}, err
 	}
 	dir := filepath.Join(s.dir, forgottenDir)
-	if err := os.MkdirAll(dir, 0o755); err != nil {
+	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return Entry{}, fmt.Errorf(prompt.T(s.lang, "prompt.memory.err.mkdir_forgotten", "创建遗忘目录失败: %w"), err)
 	}
 	// 文件名带归档日期：同一条记忆被遗忘后又重新记起、再被遗忘是正常路径，
@@ -703,7 +703,7 @@ func render(e Entry) []byte {
 // writeFileAtomic 先写临时文件再改名，避免进程中断留下半截内容。
 func writeFileAtomic(lang, path string, data []byte) error {
 	tmp := path + ".tmp"
-	if err := os.WriteFile(tmp, data, 0o644); err != nil {
+	if err := os.WriteFile(tmp, data, 0o600); err != nil {
 		return fmt.Errorf(prompt.T(lang, "prompt.memory.err.save", "保存记忆失败: %w"), err)
 	}
 	if err := atomicfile.Rename(tmp, path); err != nil {
