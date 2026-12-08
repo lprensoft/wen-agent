@@ -113,6 +113,10 @@ type Plugin struct {
 
 	st state // 落盘的状态
 
+	// delivering 登记正在进行的投递：会话 → 这一轮要带给它的事。
+	// 正文要等这一轮的真实可见域裁决出来才给，所以先登记、后注入。
+	delivering map[string]*delivery
+
 	// saveMu 串行化落盘：取快照、写临时文件、替换文件是一件事，不能被两次保存插空。
 	saveMu sync.Mutex
 
@@ -231,12 +235,28 @@ func (p *Plugin) Tools() []plugin.Tool { return nil }
 // SystemPrompt 注入判据，全是静态内容。
 func (p *Plugin) SystemPrompt() string { return guideFor(p.langOf()) }
 
-// TurnPrompt 注入最近发生过的事，并顺手记住这个会话的可见域：
-// 事件属于哪个人格，要由那个会话的写入域说了算。
+// TurnPrompt 注入最近发生过的事，并顺手记住这个会话的可见域。
+//
+// 正在投递的那件事在这里才给正文：这一轮的真实可见域此刻才裁决出来，早一轮给的正文
+// 会落进别人格那一侧——插件停用期间用户换过人格就是这种情形。人格对不上就不给，
+// 事件留在待办里等切回来。
 func (p *Plugin) TurnPrompt(ctx context.Context, ev plugin.TurnEvent) (string, error) {
 	p.rememberScope(ev.SessionID, ev.Scope)
 	s := p.snapshot()
 	now := clock.NowOr(ctx, p.nowTime)
+
+	if plugin.TurnOriginFrom(ctx) == p.Name() {
+		if evd, ok := p.takeDelivering(ev.SessionID); ok {
+			if ev.Scope.Write == evd.Domain {
+				p.markInjected(ev.SessionID)
+				return eventBlock(s.lang, evd), nil
+			}
+			i18n.Logf(s.lang, "log.life_event.scope_mismatch",
+				"life_event: 这一轮的人格与事件所属的人格对不上，正文没有注入")
+			return "", nil
+		}
+	}
+
 	lines := recentLines(s.lang, s.st.Events, now, ev.Scope)
 	if len(lines) == 0 {
 		return "", nil
@@ -321,25 +341,10 @@ func (p *Plugin) work(ctx context.Context, now time.Time) error {
 		return nil
 	}
 
-	// 夜里不发生。
-	if !inWindow(now) {
+	// 现在方不方便把一件事送到她面前：夜里不发生，忙着不谈，正在说话也别把她叫走。
+	if !p.canDeliverNow(now, s) {
 		p.scheduleNext(now, schedDefer)
 		return nil
-	}
-
-	// 忙：重忙、不回、睡着。这会儿她顾不上外界的事。
-	if st, ok := availability.Current(now); ok && st.Level >= availability.Heavy {
-		p.scheduleNext(now, schedDefer)
-		return nil
-	}
-
-	// 正在跟人说话：别把她叫走。
-	if s.sessions != nil {
-		if last, err := s.sessions.LastInteraction(); err == nil && !last.IsZero() &&
-			now.Sub(last) < chatQuiet {
-			p.scheduleNext(now, schedDefer)
-			return nil
-		}
 	}
 
 	// 已经生成好的事优先送出去：它已经发生在过去，迟一步就少一分「刚发生」的实感。
@@ -444,52 +449,63 @@ func (p *Plugin) deliver(ctx context.Context, now time.Time, s settings, ev Even
 	// 先落盘为待送达：重试时不重新生成——辅助调用要花钱。
 	p.setPending(ev)
 
-	// 临跑之前再看一眼：刚才那几秒里可能有人开始跟她说话了。
-	if last, err := s.sessions.LastInteraction(); err == nil && !last.IsZero() &&
-		now.Sub(last) < chatQuiet {
-		p.scheduleNext(now, schedDefer)
+	// 生成事件花了一次模型调用，这中间她可能忙起来、也可能开始跟人说话了：
+	// 用当前时钟把投递条件重新核一遍，不合适就留着待办。
+	cur := p.nowTime()
+	if !p.canDeliverNow(cur, s) {
+		p.scheduleNext(cur, schedDefer)
 		return nil
 	}
 
-	// 人格换了就不送：这件事是另一个域的事，送到现在这个域里就是串了人格。
+	// 人格换了就不费这一轮：这一轮是按会话最近裁决出的域来的。
 	//
 	// Agent 每轮都会重新裁决可见域，塞进 ctx 的 Scope 未必算数；这里核对的是这个
 	// 会话最近一轮真正裁决出来的域——它就是下一轮会用的那个人格。
 	sc, known := p.scopeOf(sid)
 	if !known {
-		p.scheduleNext(now, schedDefer)
+		p.scheduleNext(cur, schedDefer)
 		return nil
 	}
 	if sc.Write != ev.Domain {
-		p.scheduleNext(now, schedDefer)
+		p.scheduleNext(cur, schedDefer)
 		return nil
 	}
 
+	// 正文**不进**这一轮的用户输入：等这一轮的真实可见域裁决出来（TurnPrompt 里）
+	// 再给。早一轮给的正文会落进别人格那一侧——插件停用期间用户换过人格就是这种
+	// 情形，那时插件记下的还是旧人格。
+	p.setDelivering(sid, ev)
 	tctx := plugin.WithScope(ctx, sc)
 	tctx = plugin.WithEphemeralInput(tctx)
-	reply, runErr := s.runTurn(tctx, sid, p.turnPrompt(s.lang, now, ev))
+	reply, runErr := s.runTurn(tctx, sid, deliveryInput(s.lang))
+	injected := p.clearDelivering(sid)
 
 	switch {
 	case runErr == nil:
-		p.finishEvent(now, ev, reply)
+		if !injected {
+			// 这一轮的人格不是这件事所属的那个人格：正文没有进去，事件留着等切回来。
+			p.scheduleNext(cur, schedDefer)
+			return nil
+		}
+		p.finishEvent(cur, ev, reply)
 		return nil
 	case errors.Is(runErr, plugin.ErrTurnNotStarted):
 		// 轮次压根没开始：保持待处理，等下一拍。
-		p.scheduleNext(now, schedDefer)
+		p.scheduleNext(cur, schedDefer)
 		return runErr
 	case errors.Is(runErr, plugin.ErrBudgetExceeded):
 		// 这一拍算过去了：不重试。
 		p.dropPending()
-		p.scheduleNext(now, schedNormal)
+		p.scheduleNext(cur, schedNormal)
 		return runErr
 	case errors.Is(runErr, plugin.ErrSessionBusy):
 		// 会话正被占着：事件留着，稍后再送。
-		p.scheduleNext(now, schedDefer)
+		p.scheduleNext(cur, schedDefer)
 		return nil
 	default:
 		i18n.Logf(s.lang, "log.life_event.turn_failed", "life_event: 事件轮次失败: %v", runErr)
 		// 轮次挂了不等于什么都没发生：事情确实发生了，只是她还没顾上说。
-		p.finishEvent(now, ev, "")
+		p.finishEvent(cur, ev, "")
 		return nil
 	}
 }
@@ -637,6 +653,72 @@ func (p *Plugin) nowTime() time.Time {
 	return time.Now()
 }
 
+// delivery 是一次正在进行的投递：正文等这一轮的真实可见域裁决出来才给。
+type delivery struct {
+	ev       Event
+	injected bool
+}
+
+// setDelivering 登记一次投递。
+func (p *Plugin) setDelivering(sessionID string, ev Event) {
+	p.mu.Lock()
+	if p.delivering == nil {
+		p.delivering = map[string]*delivery{}
+	}
+	p.delivering[sessionID] = &delivery{ev: ev}
+	p.mu.Unlock()
+}
+
+// takeDelivering 看一眼这一轮登记的投递。
+func (p *Plugin) takeDelivering(sessionID string) (Event, bool) {
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	d, ok := p.delivering[sessionID]
+	if !ok {
+		return Event{}, false
+	}
+	return d.ev, true
+}
+
+// markInjected 记下这一轮把正文给出去了。
+func (p *Plugin) markInjected(sessionID string) {
+	p.mu.Lock()
+	if d, ok := p.delivering[sessionID]; ok {
+		d.injected = true
+	}
+	p.mu.Unlock()
+}
+
+// clearDelivering 结束一次投递，返回正文有没有给出去。
+func (p *Plugin) clearDelivering(sessionID string) bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	d, ok := p.delivering[sessionID]
+	if !ok {
+		return false
+	}
+	delete(p.delivering, sessionID)
+	return d.injected
+}
+
+// canDeliverNow 看此刻方不方便把一件事送到她面前：夜里不发生，忙着不谈，
+// 正在跟人说话也别把她叫走。
+func (p *Plugin) canDeliverNow(now time.Time, s settings) bool {
+	if !inWindow(now) {
+		return false
+	}
+	if st, ok := availability.Current(now); ok && st.Level >= availability.Heavy {
+		return false
+	}
+	if s.sessions != nil {
+		if last, err := s.sessions.LastInteraction(); err == nil && !last.IsZero() &&
+			now.Sub(last) < chatQuiet {
+			return false
+		}
+	}
+	return true
+}
+
 // rememberScope 记住一个会话最近一轮裁决出的可见域。变了才落盘——每轮都写文件没有必要。
 //
 // 记的是**整份**可见域，不只是写入域：可读标签一并留着，人物清单与事件注入都按它
@@ -649,7 +731,7 @@ func (p *Plugin) rememberScope(sessionID string, sc plugin.Scope) {
 	if p.st.Scopes == nil {
 		p.st.Scopes = map[string]ScopeRecord{}
 	}
-	if cur, ok := p.st.Scopes[sessionID]; ok && cur.Write == sc.Write && slices.Equal(cur.Read, sc.Read) {
+	if cur, ok := p.st.Scopes[sessionID]; ok && cur.Write == sc.Write && sameRead(cur.Read, sc.Read) {
 		p.mu.Unlock()
 		return
 	}
@@ -666,15 +748,22 @@ func (p *Plugin) rememberScope(sessionID string, sc plugin.Scope) {
 func (p *Plugin) scopeOf(sessionID string) (plugin.Scope, bool) {
 	p.mu.RLock()
 	defer p.mu.RUnlock()
-	if rec, ok := p.st.Scopes[sessionID]; ok {
-		return plugin.Scope{Write: rec.Write, Read: rec.Read}, true
+	rec, ok := p.st.Scopes[sessionID]
+	if !ok {
+		// 没观测过这个会话：域未知。宁可等它先跑过一轮，也不要拿「不限制」当共享域
+		// 用——那会让这一轮读到全部人格目录，把只登记在里人格的东西带出来。
+		return plugin.Scope{}, false
 	}
-	for _, rec := range p.st.Scopes {
-		if rec.Write != "" || len(rec.Read) > 0 {
-			return plugin.Scope{}, false
-		}
+	return plugin.Scope{Write: rec.Write, Read: rec.Read}, true
+}
+
+// sameRead 比较两个可读标签列表，区分「不限制」（nil）与「空白名单」（空列表）：
+// slices.Equal 认为两者相等，而它们的含义相反。
+func sameRead(a, b []string) bool {
+	if (a == nil) != (b == nil) {
+		return false
 	}
-	return plugin.Scope{}, true
+	return slices.Equal(a, b)
 }
 
 // setPending 把一件事标为待送达。
