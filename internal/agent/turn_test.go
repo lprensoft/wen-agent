@@ -9,8 +9,10 @@ import (
 	"testing"
 	"time"
 
+	"wen/internal/clock"
 	"wen/internal/llm"
 	"wen/internal/plugin"
+	"wen/internal/plugin/builtin/lifeevent"
 	"wen/internal/session"
 )
 
@@ -44,6 +46,75 @@ func newTestSession(t *testing.T) (*session.Store, string) {
 		t.Fatal(err)
 	}
 	return store, meta.ID
+}
+
+func TestLifeEventVetoBeforeModelAndTurnObservers(t *testing.T) {
+	store, sid := newTestSession(t)
+	clk := clock.NewManual(time.Date(2026, 12, 8, 10, 0, 0, 0, time.UTC))
+	ctx := clock.With(context.Background(), clk)
+	var ag *Agent
+	generated := 0
+	const body = "朋友来约午饭"
+	mgr := plugin.NewManager(plugin.InitContext{
+		ManualTime: true, Clock: clk, Sessions: store,
+		Complete: func(context.Context, string) (string, error) {
+			generated++
+			return body, nil
+		},
+		RunTurn: func(ctx context.Context, id, input string) (string, error) {
+			return ag.RunTurn(ctx, id, input)
+		},
+	}, "", plugin.WithStateDir(t.TempDir()))
+	events := lifeevent.New(nil)
+	scopes := &scopePlugin{name: "scope_owner", scope: plugin.Scope{Write: "outer", Read: []string{"outer"}}}
+	observer := &observerPlugin{}
+	for _, p := range []plugin.Plugin{scopes, observer, events} {
+		if err := mgr.Register(p, plugin.PluginConfig{Enabled: true, Config: map[string]any{"chance": 100}}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Cleanup(mgr.StopAll)
+	model := &mockProvider{turns: []mockTurn{{content: "收到"}}}
+	ag = New(model, mgr, store, Options{Model: "test"})
+	oldScope := plugin.Scope{Write: "inner", Read: []string{"outer", "inner"}}
+	observe := func(sc plugin.Scope) {
+		t.Helper()
+		if _, err := events.TurnPrompt(ctx, plugin.TurnEvent{SessionID: sid, Scope: sc}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	tick := func() {
+		t.Helper()
+		next, ok := events.NextBackgroundAt(clk.Now())
+		if !ok {
+			t.Fatal("缺少下一次投递检查")
+		}
+		clk.Set(next)
+		if err := events.RunBackground(ctx, next); err != nil {
+			t.Fatal(err)
+		}
+	}
+	observe(oldScope)
+	tick() // 缓存允许投递，真实裁决否决
+	tick() // 最近裁决已记住，留待切回
+	_, history, err := store.Get(sid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if generated != 1 || model.calls != 0 || len(history) != 0 || len(observer.evs) != 0 || len(observer.idle) != 1 {
+		t.Fatalf("错配后：生成 %d，请求 %d，历史 %d，轮次结束 %d，解锁 %d",
+			generated, model.calls, len(history), len(observer.evs), len(observer.idle))
+	}
+	scopes.scope = oldScope
+	observe(oldScope)
+	tick()
+	if generated != 1 || model.calls != 1 || len(observer.evs) != 1 {
+		t.Fatalf("切回后：生成 %d，请求 %d，轮次结束 %d", generated, model.calls, len(observer.evs))
+	}
+	msgs := model.reqs[0].Messages
+	if !strings.Contains(msgs[len(msgs)-1].Content, body) {
+		t.Fatal("切回后应投递原待办正文")
+	}
 }
 
 // 会话被前台轮次占用时，插件轮次立即得到 ErrSessionBusy 而不是排队。

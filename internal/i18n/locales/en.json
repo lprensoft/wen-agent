@@ -2624,6 +2624,7 @@
   "log.festival.state_dir": "festival: persistence directory unavailable (%v); posting dedupe is in memory only",
   "log.life_event.aux_failed": "life_event: could not work out what happened: %v",
   "log.life_event.scope_mismatch": "life_event: this turn's persona does not match the persona the event belongs to; the text was not injected",
+  "log.life_event.scope_tightened": "life_event: the readable scope has narrowed, so the text is void; the next round will generate it again under the current scope",
   "log.life_event.turn_failed": "life_event: the event turn failed: %v",
   "plugin.life_event.desc": "Life events: things reach her from outside \u2014 a message from a friend, a call from home, an invitation that turns up at the last minute; the code picks the moment by interval and chance, the model decides what actually happened",
   "plugin.life_event.field.chance.desc": "Each time a check comes due, this is the chance that the thing really happens; if it does not, the next one is a while off.",
