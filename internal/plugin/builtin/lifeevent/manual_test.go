@@ -2,10 +2,12 @@ package lifeevent
 
 import (
 	"context"
+	"slices"
 	"strings"
 	"testing"
 	"time"
 
+	"wen/internal/availability"
 	"wen/internal/clock"
 	"wen/internal/cue"
 	"wen/internal/plugin"
@@ -15,6 +17,7 @@ import (
 type fakeSessions struct {
 	id     string
 	active time.Time // 最近一次真人交互的时刻
+	exists map[string]bool
 }
 
 func (f *fakeSessions) LastActive() (string, time.Time, error) {
@@ -22,16 +25,24 @@ func (f *fakeSessions) LastActive() (string, time.Time, error) {
 }
 
 func (f *fakeSessions) LastInteraction() (time.Time, error) { return f.active, nil }
-func (f *fakeSessions) Exists(id string) bool               { return id == f.id }
+
+func (f *fakeSessions) Exists(id string) bool {
+	if f.exists == nil {
+		return id == f.id
+	}
+	return f.exists[id]
+}
 
 // harness 是一次测试用的装配。
 type harness struct {
-	p       *Plugin
-	clk     *clock.Manual
-	sess    *fakeSessions
-	turns   []string
-	aux     int
-	auxText string
+	p        *Plugin
+	clk      *clock.Manual
+	sess     *fakeSessions
+	turns    []string
+	turnSIDs []string
+	aux      int
+	auxText  string
+	auxScope plugin.Scope // 辅助调用那一轮看到的可见域
 }
 
 func newHarness(t *testing.T, start time.Time, cfg map[string]any) *harness {
@@ -47,15 +58,14 @@ func newHarness(t *testing.T, start time.Time, cfg map[string]any) *harness {
 		Clock:      h.clk,
 		ManualTime: true,
 		Sessions:   h.sess,
-		Complete: func(context.Context, string) (string, error) {
+		Complete: func(ctx context.Context, _ string) (string, error) {
 			h.aux++
+			h.auxScope = plugin.ScopeFrom(ctx)
 			return h.auxText, nil
 		},
 		RunTurn: func(_ context.Context, sid, input string) (string, error) {
-			if sid != h.sess.id {
-				t.Errorf("轮次落在了会话 %q 上", sid)
-			}
 			h.turns = append(h.turns, input)
+			h.turnSIDs = append(h.turnSIDs, sid)
 			return "", nil
 		},
 	}, cfg)
@@ -225,12 +235,142 @@ func TestNextCheckAlwaysMovesForward(t *testing.T) {
 	}
 }
 
+func TestDailyCountResetsAcrossDays(t *testing.T) {
+	start := time.Date(2026, 12, 8, 10, 0, 0, 0, time.Local)
+	h := newHarness(t, start, map[string]any{"chance": 100, "interval_minutes": 30, "daily_cap": 3})
+
+	for i := 0; i < 3; i++ {
+		h.advance(t)
+	}
+	if got := h.p.snapshot().st.dayCount(h.clk.Now()); got != 3 {
+		t.Fatalf("第一天应当有三件，实际 %d", got)
+	}
+	// 第四拍：上限已满，不该再发生。
+	h.advance(t)
+	if got := len(h.p.snapshot().st.Events); got != 3 {
+		t.Fatalf("第四拍不该再发生，实际 %d 件", got)
+	}
+	// 跨到第二天：第一件事就重新数，不能接着昨天的三件算。
+	h.advance(t)
+	if got := h.p.snapshot().st.dayCount(h.clk.Now()); got != 1 {
+		t.Fatalf("第二天第一件之后计数应当是 1，实际 %d", got)
+	}
+}
+
+func TestNextCheckRespectsMinimumInterval(t *testing.T) {
+	start := time.Date(2026, 12, 8, 10, 0, 0, 0, time.Local)
+	h := newHarness(t, start, map[string]any{"chance": 100, "interval_minutes": 120})
+
+	at := h.advance(t)
+	next, _ := h.p.NextBackgroundAt(at)
+	if gap := next.Sub(at); gap < 120*time.Minute {
+		t.Fatalf("下一次检查至少隔 120 分钟，实际 %v", gap)
+	}
+}
+
+func TestPendingEventWaitsWhileBusy(t *testing.T) {
+	start := time.Date(2026, 12, 8, 10, 0, 0, 0, time.Local)
+	h := newHarness(t, start, map[string]any{"chance": 100, "interval_minutes": 60})
+	h.p.runTurn = func(context.Context, string, string) (string, error) {
+		return "", plugin.ErrSessionBusy
+	}
+
+	h.advance(t)
+	if h.p.snapshot().st.Pending == nil {
+		t.Fatal("会话忙时事件应当留在待办里")
+	}
+
+	// 她开始忙了：待办也不该被送到面前。
+	at := h.clk.Now()
+	availability.Set(availability.State{Source: "agenda", Level: availability.Heavy, Since: at, Until: at.Add(time.Hour)})
+	t.Cleanup(func() { availability.Clear("agenda") })
+
+	h.advance(t)
+	if h.p.snapshot().st.Pending == nil {
+		t.Fatal("她正忙时待办应当留着")
+	}
+	if got := len(h.p.snapshot().st.Events); got != 0 {
+		t.Fatalf("她正忙时不该送出事件，实际 %d 件", got)
+	}
+}
+
+func TestPendingEventStaysWithItsSession(t *testing.T) {
+	start := time.Date(2026, 12, 8, 10, 0, 0, 0, time.Local)
+	h := newHarness(t, start, map[string]any{"chance": 100, "interval_minutes": 60})
+	h.p.runTurn = func(context.Context, string, string) (string, error) {
+		return "", plugin.ErrSessionBusy
+	}
+
+	h.advance(t)
+	pending := h.p.snapshot().st.Pending
+	if pending == nil {
+		t.Fatal("会话忙时事件应当留在待办里")
+	}
+	if pending.Session != "s1" {
+		t.Fatalf("待办应当记住原会话，实际 %q", pending.Session)
+	}
+
+	// 另一个会话成了最近活跃的：这件事仍该送回 s1。
+	h.sess.exists = map[string]bool{"s1": true, "s2": true}
+	h.sess.id = "s2"
+	h.p.runTurn = func(_ context.Context, sid, input string) (string, error) {
+		h.turnSIDs = append(h.turnSIDs, sid)
+		h.turns = append(h.turns, input)
+		return "", nil
+	}
+
+	h.advance(t)
+	if len(h.turnSIDs) != 1 || h.turnSIDs[0] != "s1" {
+		t.Fatalf("待办应当送回原会话 s1，实际 %v", h.turnSIDs)
+	}
+}
+
+func TestAuxCallKeepsFullReadableScope(t *testing.T) {
+	start := time.Date(2026, 12, 8, 10, 0, 0, 0, time.Local)
+	h := newHarness(t, start, map[string]any{"chance": 100, "interval_minutes": 60})
+
+	// 这个会话的可读域：写入 a，读 a 与 outer。
+	sc := plugin.Scope{Write: "a", Read: []string{"a", "outer"}}
+	h.p.rememberScope("s1", sc)
+
+	h.advance(t)
+	if h.auxScope.Read == nil {
+		t.Fatal("辅助调用必须带着可读标签：漏了就等于读了全部人格")
+	}
+	if !slices.Equal(h.auxScope.Read, sc.Read) {
+		t.Fatalf("辅助调用的可读域 = %v，期望 %v", h.auxScope.Read, sc.Read)
+	}
+	if h.auxScope.Write != sc.Write {
+		t.Fatalf("辅助调用的写入域 = %q，期望 %q", h.auxScope.Write, sc.Write)
+	}
+}
+
+func TestRecentEventsFollowReadableScope(t *testing.T) {
+	now := time.Date(2026, 12, 8, 15, 0, 0, 0, time.Local)
+	events := []Event{
+		{At: now.Add(-10 * time.Minute), Kind: "朋友的消息", Text: "表人格的事", Domain: "outer"},
+		{At: now.Add(-20 * time.Minute), Kind: "朋友的消息", Text: "里人格的事", Domain: "inner"},
+		{At: now.Add(-30 * time.Minute), Kind: "朋友的消息", Text: "共享的事", Domain: ""},
+	}
+
+	// 表人格只读 outer 与共享。
+	lines := recentLines("zh", events, now, plugin.Scope{Write: "outer", Read: []string{"outer"}})
+	if len(lines) != 2 {
+		t.Fatalf("表人格应当只看到两件，实际 %d", len(lines))
+	}
+	// 里人格读两侧。
+	lines = recentLines("zh", events, now, plugin.Scope{Write: "inner", Read: []string{"outer", "inner"}})
+	if len(lines) != 3 {
+		t.Fatalf("里人格应当看到三件，实际 %d", len(lines))
+	}
+}
+
 func TestUnknownScopeWithTaggedDomainsIsDeferred(t *testing.T) {
 	start := time.Date(2026, 12, 8, 10, 0, 0, 0, time.Local)
 	h := newHarness(t, start, map[string]any{"chance": 100, "interval_minutes": 60})
 
 	// 另一个会话用过带标签的可见域：说明这套设定里有多个人格。
-	h.p.rememberScope("other", "a")
+	h.p.rememberScope("other", plugin.Scope{Write: "a", Read: []string{"a"}})
 	// 目标会话没见过它的域，这时不敢把事情写进共享域。
 	h.sess.id = "s2"
 	h.advance(t)

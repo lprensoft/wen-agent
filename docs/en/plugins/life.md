@@ -131,7 +131,7 @@ Her days used to be entirely self-directed: a friend had one line of "recent new
 - **It does not interrupt a conversation in progress**: nothing happens when someone talked to her in the last fifteen minutes, and nothing happens while the agenda says she is busy (too busy, not answering, asleep). A missed moment is not lost \u2014 it moves to the next free slot.
 - **A cap per day**: three by default, and past it the next one waits for the next day \u2014 the brake that stops life from turning into a to-do list.
 - **Whether she says anything is up to her**: if the character opens her mouth in that turn, the thing is said on the spot; if she would rather not, a reason to speak is posted instead (valid for two hours) for the heartbeat to carry into her next opening.
-- **Injection**: `[最近发生的事]` lists the two or three things that happened in the last six hours, so that her other turns know it just happened.
+- **Kept inside the visibility scope**: the event belongs to the persona it was generated for, and the names it may use come only from that side's readable scope; if the persona switches while the event waits, it is not delivered until it switches back. The injection `[最近发生的事]` lists the two or three things that happened in the last six hours, so that her other turns know it just happened.
 
 | Setting | Default | Description |
 |---|---|---|
