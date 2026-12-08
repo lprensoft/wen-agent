@@ -40,9 +40,28 @@ type harness struct {
 	sess     *fakeSessions
 	turns    []string
 	turnSIDs []string
+	blocks   []string // 投递轮次里注入的正文
 	aux      int
 	auxText  string
 	auxScope plugin.Scope // 辅助调用那一轮看到的可见域
+
+	// decided 是这一轮 Agent 裁决出的可见域；没设就用插件记下的那个。
+	decided    plugin.Scope
+	decidedSet bool
+
+	// onAux 在辅助调用之后跑：模拟「生成事件这段时间里日程忙起来了」。
+	onAux func()
+}
+
+// decidedScope 给出这一轮 Agent 裁决出的可见域。
+func (h *harness) decidedScope(sid string) plugin.Scope {
+	if h.decidedSet {
+		return h.decided
+	}
+	if sc, ok := h.p.scopeOf(sid); ok {
+		return sc
+	}
+	return plugin.Scope{}
 }
 
 func newHarness(t *testing.T, start time.Time, cfg map[string]any) *harness {
@@ -61,11 +80,25 @@ func newHarness(t *testing.T, start time.Time, cfg map[string]any) *harness {
 		Complete: func(ctx context.Context, _ string) (string, error) {
 			h.aux++
 			h.auxScope = plugin.ScopeFrom(ctx)
+			if h.onAux != nil {
+				h.onAux()
+			}
 			return h.auxText, nil
 		},
-		RunTurn: func(_ context.Context, sid, input string) (string, error) {
+		RunTurn: func(ctx context.Context, sid, input string) (string, error) {
 			h.turns = append(h.turns, input)
 			h.turnSIDs = append(h.turnSIDs, sid)
+			// 模拟这一轮：Agent 裁决可见域，再让各插件取本轮片段。
+			ctx = plugin.WithTurnOrigin(ctx, pluginName)
+			text, err := p.TurnPrompt(ctx, plugin.TurnEvent{
+				SessionID: sid, Scope: h.decidedScope(sid),
+			})
+			if err != nil {
+				return "", err
+			}
+			if text != "" {
+				h.blocks = append(h.blocks, text)
+			}
 			return "", nil
 		},
 	}, cfg)
@@ -76,6 +109,9 @@ func newHarness(t *testing.T, start time.Time, cfg map[string]any) *harness {
 	cue.Reset()
 	t.Cleanup(cue.Reset)
 	h.p = p
+	// 这个会话已经跑过一轮：共享域（单人格）。没观测过的会话按域未知处理，
+	// 插件不会替它猜。
+	p.rememberScope("s1", plugin.Scope{})
 	return h
 }
 
@@ -104,8 +140,11 @@ func TestEventHappensAndIsDelivered(t *testing.T) {
 	if h.aux != 1 {
 		t.Errorf("辅助调用应当发生一次，实际 %d 次", h.aux)
 	}
-	if !strings.Contains(h.turns[0], h.auxText) {
-		t.Errorf("轮次输入里应当带上模型写下的那件事：\n%s", h.turns[0])
+	if len(h.blocks) != 1 {
+		t.Fatalf("正文应当在这一轮注入一次，实际 %d 次", len(h.blocks))
+	}
+	if !strings.Contains(h.blocks[0], h.auxText) {
+		t.Errorf("注入的正文里应当带上模型写下的那件事：\n%s", h.blocks[0])
 	}
 	st := h.p.snapshot().st
 	if len(st.Events) != 1 {
@@ -235,6 +274,83 @@ func TestNextCheckAlwaysMovesForward(t *testing.T) {
 	}
 }
 
+func TestUnobservedSessionIsDeferred(t *testing.T) {
+	start := time.Date(2026, 12, 8, 10, 0, 0, 0, time.Local)
+	h := newHarness(t, start, map[string]any{"chance": 100, "interval_minutes": 60})
+
+	// 刚启用时还没观测过任何一轮：域未知，不能拿「不限制」当共享域用。
+	h.sess.id = "s2"
+	h.sess.exists = map[string]bool{"s1": true, "s2": true}
+	h.advance(t)
+	if len(h.turns) != 0 {
+		t.Fatalf("域未知时不该有事件发生，实际 %d 轮", len(h.turns))
+	}
+	if h.aux != 0 {
+		t.Fatalf("域未知时不该生成事件，实际调了 %d 次辅助调用", h.aux)
+	}
+}
+
+func TestEventBodyNotInjectedWhenPersonaChanged(t *testing.T) {
+	start := time.Date(2026, 12, 8, 10, 0, 0, 0, time.Local)
+	h := newHarness(t, start, map[string]any{"chance": 100, "interval_minutes": 60})
+
+	// 插件记着的是里人格。
+	h.p.rememberScope("s1", plugin.Scope{Write: "inner", Read: []string{"outer", "inner"}})
+	// 但这一轮 Agent 裁决出来的是表人格：插件停用期间用户切回去了。
+	h.decided = plugin.Scope{Write: "outer", Read: []string{"outer"}}
+	h.decidedSet = true
+
+	h.advance(t)
+	if len(h.blocks) != 0 {
+		t.Fatalf("人格对不上时不该注入正文，实际注入了 %d 块", len(h.blocks))
+	}
+	if h.p.snapshot().st.Pending == nil {
+		t.Fatal("人格对不上时事件应当留在待办里")
+	}
+	if got := len(h.p.snapshot().st.Events); got != 0 {
+		t.Fatalf("人格对不上时不该记成发生过，实际 %d 件", got)
+	}
+}
+
+func TestReadableScopeDistinguishesNilFromEmpty(t *testing.T) {
+	p := New(nil)
+	if err := p.Init(plugin.InitContext{StateDir: t.TempDir(), ManualTime: true}, nil); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(p.Stop)
+
+	// 可读标签从「不限制」收紧成空白名单，必须记下来：漏了就会一直读全部人格目录。
+	p.rememberScope("s1", plugin.Scope{Write: "a", Read: nil})
+	p.rememberScope("s1", plugin.Scope{Write: "a", Read: []string{}})
+	sc, ok := p.scopeOf("s1")
+	if !ok {
+		t.Fatal("应当有记录")
+	}
+	if sc.Read == nil {
+		t.Fatal("可读标签收紧后必须记下来")
+	}
+}
+
+func TestBusyDuringGenerationBlocksTheTurn(t *testing.T) {
+	start := time.Date(2026, 12, 8, 10, 0, 0, 0, time.Local)
+	h := newHarness(t, start, map[string]any{"chance": 100, "interval_minutes": 60})
+
+	// 生成事件花了一次模型调用，这中间日程变成了重忙。
+	h.onAux = func() {
+		availability.Set(availability.State{
+			Source: "agenda", Level: availability.Heavy, Since: start, Until: start.Add(time.Hour)})
+	}
+	t.Cleanup(func() { availability.Clear("agenda") })
+
+	h.advance(t)
+	if len(h.turns) != 0 {
+		t.Fatalf("她正忙时不该启动轮次，实际 %d 轮", len(h.turns))
+	}
+	if h.p.snapshot().st.Pending == nil {
+		t.Fatal("她正忙时待办应当留着")
+	}
+}
+
 func TestDailyCountResetsAcrossDays(t *testing.T) {
 	start := time.Date(2026, 12, 8, 10, 0, 0, 0, time.Local)
 	h := newHarness(t, start, map[string]any{"chance": 100, "interval_minutes": 30, "daily_cap": 3})
@@ -271,7 +387,9 @@ func TestNextCheckRespectsMinimumInterval(t *testing.T) {
 func TestPendingEventWaitsWhileBusy(t *testing.T) {
 	start := time.Date(2026, 12, 8, 10, 0, 0, 0, time.Local)
 	h := newHarness(t, start, map[string]any{"chance": 100, "interval_minutes": 60})
-	h.p.runTurn = func(context.Context, string, string) (string, error) {
+	h.p.runTurn = func(_ context.Context, sid, input string) (string, error) {
+		h.turns = append(h.turns, input)
+		h.turnSIDs = append(h.turnSIDs, sid)
 		return "", plugin.ErrSessionBusy
 	}
 
@@ -292,12 +410,17 @@ func TestPendingEventWaitsWhileBusy(t *testing.T) {
 	if got := len(h.p.snapshot().st.Events); got != 0 {
 		t.Fatalf("她正忙时不该送出事件，实际 %d 件", got)
 	}
+	if got := len(h.turns); got != 1 {
+		t.Fatalf("她正忙时不该再启动轮次，实际启动 %d 次", got)
+	}
 }
 
 func TestPendingEventStaysWithItsSession(t *testing.T) {
 	start := time.Date(2026, 12, 8, 10, 0, 0, 0, time.Local)
 	h := newHarness(t, start, map[string]any{"chance": 100, "interval_minutes": 60})
-	h.p.runTurn = func(context.Context, string, string) (string, error) {
+	h.p.runTurn = func(_ context.Context, sid, input string) (string, error) {
+		h.turns = append(h.turns, input)
+		h.turnSIDs = append(h.turnSIDs, sid)
 		return "", plugin.ErrSessionBusy
 	}
 
@@ -320,8 +443,13 @@ func TestPendingEventStaysWithItsSession(t *testing.T) {
 	}
 
 	h.advance(t)
-	if len(h.turnSIDs) != 1 || h.turnSIDs[0] != "s1" {
-		t.Fatalf("待办应当送回原会话 s1，实际 %v", h.turnSIDs)
+	if len(h.turnSIDs) < 2 {
+		t.Fatalf("第二拍应当把待办送出去，实际 %v", h.turnSIDs)
+	}
+	for _, sid := range h.turnSIDs {
+		if sid != "s1" {
+			t.Fatalf("待办应当送回原会话 s1，实际 %v", h.turnSIDs)
+		}
 	}
 }
 

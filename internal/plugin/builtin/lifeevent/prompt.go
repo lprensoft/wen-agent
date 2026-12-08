@@ -18,6 +18,14 @@ func stateHeaderFor(lang string) string {
 // stateHeaderZH 领起「最近发生的事」这一块注入。
 const stateHeaderZH = "[最近发生的事]"
 
+// justHeaderFor 领起「刚刚发生的事」这一块：正是在投递的那一轮才给。
+func justHeaderFor(lang string) string {
+	return prompt.T(lang, "prompt.life_event.just_header", justHeaderZH)
+}
+
+// justHeaderZH 是「刚刚发生的事」的块名。
+const justHeaderZH = "[刚刚发生的事]"
+
 // guidePromptZH 是静态判据：这类事是什么、怎么对待。
 //
 // 它只说「这类事会找上门」，不列具体情形——具体情形由事件本身带来，列在这里
@@ -43,13 +51,17 @@ const auxPromptZH = `你在替一个人安排她一天里的一件小事。现�
 要寻常、克制，像真会碰上的一件小事；别写戏剧性的场面，也别牵扯她没提过的人。
 只输出这两句话，不要解释。`
 
-// turnPromptZH 是事件轮次的输入：这件事落在她身上了，由她应对。
-const turnPromptZH = `【生活里的一件事】现在 %s。
-刚才落到你身上的是：%s
+// deliveryInputZH 是事件轮次的输入：一句话，指去本轮状态里那块正文。
+//
+// 人格对不上时本轮状态里没有 [刚刚发生的事]，模型据此什么都不做——空回复、不调工具。
+const deliveryInputZH = `（若本轮状态里有 [刚刚发生的事]，按那里写的应对；若没有，就输出空回复，不要调用任何工具，也不用对对方说话。）`
+
+// eventBlockZH 是「刚刚发生的事」这一块的正文与应对判据。
+const eventBlockZH = `刚才落到你身上的是：%s
 %s
 按你此刻的处境与性格决定怎么办：要不要回应、要不要把手头的事挪开。
-- 值得记的就记下来：牵涉到谁就用 upsert_person 记一笔近况（她认识的人见 [人物清单]），要安排什么就用日程工具记下，人在哪、在做什么就用现场工具改。
-- 要不要告诉对方由你定；不打算说就输出空回复，别为了说话而说话。
+- 值得记的就记下来：牵涉到谁就用 upsert_person 记一笔近况（她认识的人见 [人物清单]），要安排什么就用日程工具记下，人在哪、在做什么就用现场工具改。各更新一次就够，更新完不要再调用别的工具。
+- 要不要告诉对方由你定；不打算说就输出空回复。
 - 这就是一件普通的小事，别把它演成大戏。`
 
 // weekdaysZH 是七个星期名，一行一个，从周日排起。整表一个键：七个键要靠拼串
@@ -84,14 +96,22 @@ func (p *Plugin) auxPrompt(ctx context.Context, lang string, now time.Time, kind
 		now.Format("15:04"), weekdayName(lang, now), kinds.For(lang, kind), names)
 }
 
-// turnPrompt 填好事件轮次的输入。
-func (p *Plugin) turnPrompt(lang string, now time.Time, ev Event) string {
+// deliveryInput 是事件轮次的输入：一句话，指去本轮状态里那块正文。
+//
+// 正文本身不在这里：这一轮的人格是开跑之后才裁决出来的，输入里带上正文就等于在
+// 裁决之前把别人的事递了出去。人格对不上时本轮状态里没有那块正文，模型据此不动作。
+func deliveryInput(lang string) string {
+	return prompt.T(lang, "prompt.life_event.delivery_input", deliveryInputZH)
+}
+
+// eventBlock 渲染「刚刚发生的事」这一块：正文与应对判据都在这里。
+func eventBlock(lang string, ev Event) string {
 	body := ev.Text
 	if body == "" {
 		body = prompt.T(lang, "prompt.life_event.turn.no_detail", "（细节没写出来。）")
 	}
-	return prompt.Tf(lang, "prompt.life_event.turn_prompt", turnPromptZH,
-		now.Format("15:04"), kinds.For(lang, ev.Kind), body)
+	return justHeaderFor(lang) + "\n" + prompt.Tf(lang, "prompt.life_event.event_block", eventBlockZH,
+		kinds.For(lang, ev.Kind), body)
 }
 
 // recentLines 渲染「最近发生的事」：往回看 recentWindow，只报本轮**可读**域里的，
