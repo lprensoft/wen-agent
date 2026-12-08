@@ -196,6 +196,14 @@ func (p *Plugin) Init(ictx plugin.InitContext, cfg map[string]any) error {
 	}
 	p.loadState()
 
+	// 运行期缓存必须重新确认：停用期间用户可能换过人格，那份「这个会话上次落在哪个人格」
+	// 的记录已经不准了。重新启用时按「域未知」处理，等这个会话再跑过一轮。
+	if !ictx.Reload {
+		p.mu.Lock()
+		p.st.Scopes = nil
+		p.mu.Unlock()
+	}
+
 	// 启动缓冲：刚起来的那十分钟多半有人正要说话，那时不该有事件找上门。
 	now := p.nowTime()
 	p.mu.Lock()
@@ -247,13 +255,11 @@ func (p *Plugin) TurnPrompt(ctx context.Context, ev plugin.TurnEvent) (string, e
 
 	if plugin.TurnOriginFrom(ctx) == p.Name() {
 		if evd, ok := p.takeDelivering(ev.SessionID); ok {
-			if ev.Scope.Write == evd.Domain {
-				p.markInjected(ev.SessionID)
-				return eventBlock(s.lang, evd), nil
+			if p.vetoDelivery(ev.SessionID, ev.Scope, evd, s.lang) {
+				return "", nil
 			}
-			i18n.Logf(s.lang, "log.life_event.scope_mismatch",
-				"life_event: 这一轮的人格与事件所属的人格对不上，正文没有注入")
-			return "", nil
+			p.markDelivery(ev.SessionID, deliveryInjected)
+			return eventBlock(s.lang, evd), nil
 		}
 	}
 
@@ -404,6 +410,7 @@ func (p *Plugin) compose(ctx context.Context, now time.Time, s settings, sid str
 		Kind:    pickKind(rollSeed(now, s.st.LastCheck, "kind")),
 		Domain:  sc.Write,
 		Session: sid,
+		Read:    slices.Clone(sc.Read),
 	}
 	if s.complete == nil {
 		return ev
@@ -457,10 +464,7 @@ func (p *Plugin) deliver(ctx context.Context, now time.Time, s settings, ev Even
 		return nil
 	}
 
-	// 人格换了就不费这一轮：这一轮是按会话最近裁决出的域来的。
-	//
-	// Agent 每轮都会重新裁决可见域，塞进 ctx 的 Scope 未必算数；这里核对的是这个
-	// 会话最近一轮真正裁决出来的域——它就是下一轮会用的那个人格。
+	// 先按最近观测到的人格跳过无效重试；最终判断使用 Agent 在轮次锁内裁决出的域。
 	sc, known := p.scopeOf(sid)
 	if !known {
 		p.scheduleNext(cur, schedDefer)
@@ -477,17 +481,29 @@ func (p *Plugin) deliver(ctx context.Context, now time.Time, s settings, ev Even
 	p.setDelivering(sid, ev)
 	tctx := plugin.WithScope(ctx, sc)
 	tctx = plugin.WithEphemeralInput(tctx)
+	tctx = plugin.WithTurnVeto(tctx, func(actual plugin.Scope) bool {
+		if p.vetoDelivery(sid, actual, ev, s.lang) {
+			p.rememberScope(sid, actual) // 否决后不会进入 TurnPrompt
+			return true
+		}
+		return false
+	})
 	reply, runErr := s.runTurn(tctx, sid, deliveryInput(s.lang))
-	injected := p.clearDelivering(sid)
+	state := p.clearDelivering(sid)
 
 	switch {
-	case runErr == nil:
-		if !injected {
-			// 这一轮的人格不是这件事所属的那个人格：正文没有进去，事件留着等切回来。
+	case runErr == nil || errors.Is(runErr, plugin.ErrTurnVetoed):
+		switch state {
+		case deliveryInjected:
+			p.finishEvent(cur, ev, reply)
+		case deliveryScopeTightened:
+			// 这份正文已经不能用了（范围收紧了）：丢掉，下一拍按现在的范围重新生成。
+			p.dropPending()
+			p.scheduleNext(cur, schedNormal)
+		default:
+			// 人格对不上：事件留着等人格切回来。
 			p.scheduleNext(cur, schedDefer)
-			return nil
 		}
-		p.finishEvent(cur, ev, reply)
 		return nil
 	case errors.Is(runErr, plugin.ErrTurnNotStarted):
 		// 轮次压根没开始：保持待处理，等下一拍。
@@ -504,7 +520,12 @@ func (p *Plugin) deliver(ctx context.Context, now time.Time, s settings, ev Even
 		return nil
 	default:
 		i18n.Logf(s.lang, "log.life_event.turn_failed", "life_event: 事件轮次失败: %v", runErr)
-		// 轮次挂了不等于什么都没发生：事情确实发生了，只是她还没顾上说。
+		if state != deliveryInjected {
+			// 正文根本没进去：事件不能算发生过，留在待办里等下一拍。
+			p.scheduleNext(cur, schedDefer)
+			return nil
+		}
+		// 正文进去了，轮次后来才挂：事情确实发生了，只是她还没顾上说。
 		p.finishEvent(cur, ev, "")
 		return nil
 	}
@@ -655,8 +676,35 @@ func (p *Plugin) nowTime() time.Time {
 
 // delivery 是一次正在进行的投递：正文等这一轮的真实可见域裁决出来才给。
 type delivery struct {
-	ev       Event
-	injected bool
+	ev    Event
+	state deliveryState
+}
+
+// deliveryState 是这次投递的结果。
+type deliveryState int
+
+const (
+	deliveryNone            deliveryState = iota // 这一轮没走到注入
+	deliveryInjected                             // 正文给出去了
+	deliveryPersonaMismatch                      // 人格对不上，正文扣下了
+	deliveryScopeTightened                       // 可读范围收紧了，正文作废
+)
+
+// vetoDelivery 在正文不可投递时记下原因，收尾时据此保留待办或作废正文。
+func (p *Plugin) vetoDelivery(sid string, scope plugin.Scope, ev Event, lang string) bool {
+	switch {
+	case scope.Write != ev.Domain:
+		i18n.Logf(lang, "log.life_event.scope_mismatch",
+			"life_event: 这一轮的人格与事件所属的人格对不上，正文没有注入")
+		p.markDelivery(sid, deliveryPersonaMismatch)
+	case !readCovers(scope, ev.Read):
+		i18n.Logf(lang, "log.life_event.scope_tightened",
+			"life_event: 可读范围收紧了，正文作废，下一拍按现在的范围重新生成")
+		p.markDelivery(sid, deliveryScopeTightened)
+	default:
+		return false
+	}
+	return true
 }
 
 // setDelivering 登记一次投递。
@@ -680,25 +728,41 @@ func (p *Plugin) takeDelivering(sessionID string) (Event, bool) {
 	return d.ev, true
 }
 
-// markInjected 记下这一轮把正文给出去了。
-func (p *Plugin) markInjected(sessionID string) {
+// markDelivery 记下这一轮的投递结果。
+func (p *Plugin) markDelivery(sessionID string, st deliveryState) {
 	p.mu.Lock()
 	if d, ok := p.delivering[sessionID]; ok {
-		d.injected = true
+		d.state = st
 	}
 	p.mu.Unlock()
 }
 
-// clearDelivering 结束一次投递，返回正文有没有给出去。
-func (p *Plugin) clearDelivering(sessionID string) bool {
+// clearDelivering 结束一次投递，返回这一轮的结果。
+func (p *Plugin) clearDelivering(sessionID string) deliveryState {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	d, ok := p.delivering[sessionID]
 	if !ok {
-		return false
+		return deliveryNone
 	}
 	delete(p.delivering, sessionID)
-	return d.injected
+	return d.state
+}
+
+// readCovers 报告「现在的可读范围」是否还盖得住「当初生成正文时的可读范围」。
+//
+// 正文里可能出现当初那份范围里的任何名字；范围一旦收紧，那些名字就不再该出现。
+// nil 表示「不限制」——只有现在也不限制时才算盖得住。
+func readCovers(now plugin.Scope, gen []string) bool {
+	if gen == nil {
+		return now.Read == nil
+	}
+	for _, tag := range gen {
+		if !now.CanRead(tag) {
+			return false
+		}
+	}
+	return true
 }
 
 // canDeliverNow 看此刻方不方便把一件事送到她面前：夜里不发生，忙着不谈，
@@ -735,7 +799,7 @@ func (p *Plugin) rememberScope(sessionID string, sc plugin.Scope) {
 		p.mu.Unlock()
 		return
 	}
-	p.st.Scopes[sessionID] = ScopeRecord{Write: sc.Write, Read: sc.Read}
+	p.st.Scopes[sessionID] = ScopeRecord{Write: sc.Write, Read: slices.Clone(sc.Read)}
 	p.mu.Unlock()
 	p.saveState()
 }

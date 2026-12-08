@@ -18,6 +18,9 @@ const dateLayout = "2006-01-02"
 //
 // Session 是这件事的归属会话：生成时定下，重试时仍送回同一个会话——最近活跃的
 // 会话可能已经换了人，把旧事送到新会话里就是串了人格。
+//
+// Read 是生成正文时那份可读范围：正文里可能出现那一份里的任何名字，投递时要核对
+// 现在的范围还盖得住它。nil 表示「不限制」，与空列表不同，不能省。
 type Event struct {
 	ID      string    `json:"id"`
 	At      time.Time `json:"at"`
@@ -25,6 +28,7 @@ type Event struct {
 	Text    string    `json:"text"`
 	Domain  string    `json:"domain"`
 	Session string    `json:"session,omitempty"`
+	Read    []string  `json:"read"`
 }
 
 // ScopeRecord 是一个会话最近一轮裁决出的可见域。

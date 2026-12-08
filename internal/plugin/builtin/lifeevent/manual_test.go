@@ -2,6 +2,7 @@ package lifeevent
 
 import (
 	"context"
+	"errors"
 	"slices"
 	"strings"
 	"testing"
@@ -271,6 +272,62 @@ func TestNextCheckAlwaysMovesForward(t *testing.T) {
 		if !next.After(at) {
 			t.Fatalf("下一次检查必须往后走：%v 不晚于 %v", next, at)
 		}
+	}
+}
+
+func TestOrdinaryTurnErrorKeepsThePending(t *testing.T) {
+	start := time.Date(2026, 12, 8, 10, 0, 0, 0, time.Local)
+	h := newHarness(t, start, map[string]any{"chance": 100, "interval_minutes": 60})
+	h.p.runTurn = func(context.Context, string, string) (string, error) {
+		return "", errors.New("模型请求失败")
+	}
+
+	h.advance(t)
+	if h.p.snapshot().st.Pending == nil {
+		t.Fatal("正文没进去时事件应当留在待办里")
+	}
+	if got := len(h.p.snapshot().st.Events); got != 0 {
+		t.Fatalf("正文没进去时不该记成发生过，实际 %d 件", got)
+	}
+}
+
+func TestTightenedScopeDropsTheEvent(t *testing.T) {
+	start := time.Date(2026, 12, 8, 10, 0, 0, 0, time.Local)
+	h := newHarness(t, start, map[string]any{"chance": 100, "interval_minutes": 60})
+
+	// 生成时这份范围是不限制；这一轮的范围收紧了，正文里可能有现在不该出现的人名。
+	h.decided = plugin.Scope{Write: "", Read: []string{"a"}}
+	h.decidedSet = true
+
+	h.advance(t)
+	if len(h.blocks) != 0 {
+		t.Fatalf("范围收紧时不该注入正文，实际注入了 %d 块", len(h.blocks))
+	}
+	if h.p.snapshot().st.Pending != nil {
+		t.Fatal("范围收紧后这份正文应当作废，下一拍按现在的范围重新生成")
+	}
+	if got := len(h.p.snapshot().st.Events); got != 0 {
+		t.Fatalf("范围收紧时不该记成发生过，实际 %d 件", got)
+	}
+}
+
+func TestFreshEnableForgetsStaleScopes(t *testing.T) {
+	dir := t.TempDir()
+	p := New(nil)
+	if err := p.Init(plugin.InitContext{StateDir: dir, ManualTime: true}, nil); err != nil {
+		t.Fatal(err)
+	}
+	p.rememberScope("s1", plugin.Scope{Write: "inner", Read: []string{"outer", "inner"}})
+	p.Stop()
+
+	// 停用期间用户可能换过人格，那份记录已经不准了：重新启用时应当清掉。
+	p2 := New(nil)
+	if err := p2.Init(plugin.InitContext{StateDir: dir, ManualTime: true}, nil); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(p2.Stop)
+	if _, ok := p2.scopeOf("s1"); ok {
+		t.Fatal("重新启用时应当把过期的域记录清掉")
 	}
 }
 

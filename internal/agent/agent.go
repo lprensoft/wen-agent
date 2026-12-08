@@ -135,6 +135,9 @@ func modelOptionsOf(o Options) ModelOptions {
 // 在锁内执行，依赖「会话已空」立刻重试的后台工作要等这里。
 func (a *Agent) unlockTurn(ctx context.Context, l *sync.Mutex, sessionID string) {
 	l.Unlock()
+	if plugin.TurnVetoFrom(ctx) != nil {
+		ctx = plugin.WithTurnVeto(ctx, nil) // 空闲通知可能另起一轮
+	}
 	a.plugins.NotifySessionIdle(ctx, sessionID)
 }
 
@@ -496,7 +499,16 @@ func (a *Agent) run(ctx context.Context, sessionID, userInput string, images []l
 	// 裁决本轮可见域。一轮只裁一次并全程从 ctx 取：若在工具执行阶段再裁一次，
 	// 同一轮的 assistant 与 tool 结果可能落到不同标签，tool_use / tool_result 会被永久拆散。
 	ev := plugin.TurnEvent{SessionID: sessionID, UserInput: userInput}
+	veto := plugin.TurnVetoFrom(ctx)
+	if veto != nil {
+		ctx = plugin.WithTurnVeto(ctx, nil) // 后续回调发起的新轮次有自己的投递条件
+	}
 	scope := a.plugins.DecideScope(ctx, ev)
+	if veto != nil {
+		if err := veto.Check(opts.Lang, plugin.TurnOriginFrom(ctx), scope); err != nil {
+			return "", err
+		}
+	}
 	ctx = plugin.WithScope(ctx, scope)
 	ev.Scope = scope
 
