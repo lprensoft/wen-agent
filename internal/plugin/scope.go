@@ -26,6 +26,20 @@ func (s Scope) CanRead(tag string) bool {
 	return slices.Contains(s.Read, tag)
 }
 
+// CoversRead 报告当前可读范围能否覆盖生成一段正文时可读的全部标签。
+// nil 表示当时不限制范围，空列表只要求共享域。
+func (s Scope) CoversRead(required []string) bool {
+	if required == nil {
+		return s.Read == nil
+	}
+	for _, tag := range required {
+		if !s.CanRead(tag) {
+			return false
+		}
+	}
+	return true
+}
+
 // IsZero 表示该 Scope 未参与裁决。
 func (s Scope) IsZero() bool { return s.Write == "" && s.Read == nil }
 
