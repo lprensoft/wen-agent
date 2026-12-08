@@ -52,6 +52,9 @@ type state struct {
 	Events    []Event                `json:"events"`
 	Pending   *Event                 `json:"pending,omitempty"`
 	Scopes    map[string]ScopeRecord `json:"scopes,omitempty"`
+
+	// WaitForDailyCap 表示 NextAt 因当天额度用完而推到了次日。
+	WaitForDailyCap bool `json:"wait_for_daily_cap,omitempty"`
 }
 
 // dayCount 报今天已经发生了几件。跨过日界就重新数。

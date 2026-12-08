@@ -285,19 +285,56 @@ func TestPendingRespectsReloadedDailyCap(t *testing.T) {
 	if h.p.snapshot().st.Pending == nil {
 		t.Fatal("应已有第二件待办")
 	}
-	cfg["daily_cap"] = 1
-	if err := h.p.Init(plugin.InitContext{StateDir: h.p.base, Clock: h.clk, ManualTime: true,
-		Reload: true, Sessions: h.sess, Complete: h.p.complete, RunTurn: run}, cfg); err != nil {
-		t.Fatal(err)
+	reloadCap := func(cap int) {
+		t.Helper()
+		cfg["daily_cap"] = cap
+		if err := h.p.Init(plugin.InitContext{StateDir: h.p.base, Clock: h.clk, ManualTime: true,
+			Reload: true, Sessions: h.sess, Complete: h.p.complete, RunTurn: run}, cfg); err != nil {
+			t.Fatal(err)
+		}
 	}
+	reloadCap(1)
 	at := h.advance(t)
 	st := h.p.snapshot().st
 	if len(h.turns) != 1 || st.dayCount(at) != 1 || st.Pending != nil {
 		t.Fatalf("调低上限后：轮次=%d，当日计数=%d，待办=%v", len(h.turns), st.dayCount(at), st.Pending != nil)
 	}
+	tomorrow := windowStartOf(at.AddDate(0, 0, 1))
+	reloadCap(1)
+	if next, _ := h.p.NextBackgroundAt(at); !next.Equal(tomorrow) {
+		t.Fatalf("额度仍满时应等到 %v，实际 %v", tomorrow, next)
+	}
+	reloadCap(3)
+	next, _ := h.p.NextBackgroundAt(at)
+	if gap := next.Sub(at); gap < 30*time.Minute || gap > 45*time.Minute {
+		t.Fatalf("调高上限后应按常规间隔在当天恢复，实际 %v", next)
+	}
+	reloadCap(3)
+	if got, _ := h.p.NextBackgroundAt(at); !got.Equal(next) {
+		t.Fatalf("再次保存配置改动了已恢复的排期：%v → %v", next, got)
+	}
 	h.advance(t)
-	if len(h.turns) != 2 || h.aux != 3 {
-		t.Fatal("次日应重新生成并投递一件事")
+	if len(h.turns) != 2 || h.aux != 3 || h.p.snapshot().st.dayCount(next) != 2 {
+		t.Fatal("当天应新生成一件事并占用第二个名额")
+	}
+}
+
+func TestRaiseDailyCapKeepsOrdinaryOvernightSchedule(t *testing.T) {
+	cfg := map[string]any{"chance": 100, "interval_minutes": 120, "daily_cap": 1}
+	h := newHarness(t, time.Date(2026, 12, 8, 21, 0, 0, 0, time.Local), cfg)
+	at := h.advance(t)
+	next, _ := h.p.NextBackgroundAt(at)
+	if !next.Equal(windowStartOf(at.AddDate(0, 0, 1))) {
+		t.Fatalf("常规间隔应排到次日，实际 %v", next)
+	}
+	// 同时缩短间隔，使错误地重排能在当晚观察到。
+	cfg["interval_minutes"], cfg["daily_cap"] = 30, 3
+	if err := h.p.Init(plugin.InitContext{StateDir: h.p.base, Clock: h.clk, ManualTime: true,
+		Reload: true, Sessions: h.sess, Complete: h.p.complete, RunTurn: h.p.runTurn}, cfg); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := h.p.NextBackgroundAt(at); !got.Equal(next) {
+		t.Fatalf("常规排期被调高上限提前了：%v → %v", next, got)
 	}
 }
 
