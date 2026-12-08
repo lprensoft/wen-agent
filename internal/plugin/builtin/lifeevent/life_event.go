@@ -1,0 +1,695 @@
+// Package lifeevent 是「生活事件发生器」：让角色的一天里有来自外部的输入——
+// 朋友主动找她、家里来电话、同事临时叫她吃饭——而不是完全自导自演。
+//
+// 形状沿用 health 的「代码管时间、模型管判断」：代码按间隔与概率挑时刻、判忙、
+// 顺延与去重；到点先问模型「到底发生了什么」，再让角色在一次真实轮次里应对它。
+//
+// 事件**不**直接写进别人的库。落点（人物近况、日程、现场）由角色自己在那一轮里
+// 用既有工具记，插件之间不产生写依赖——这是本项目对插件间依赖的硬约定：只读、
+// 接口窄到只答一个问题、双方用 Requires 绑定（见 people.Lookup）。
+//
+// 这个插件默认关闭：每件事都要醒模型一次，是「无人值守花钱」那一类。
+package lifeevent
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"hash/fnv"
+	"os"
+	"strings"
+	"sync"
+	"time"
+
+	"wen/internal/availability"
+	"wen/internal/clock"
+	"wen/internal/cue"
+	"wen/internal/i18n"
+	"wen/internal/plugin"
+	"wen/internal/plugin/builtin/people"
+	"wen/internal/prompt"
+)
+
+const (
+	pluginName = "life_event"
+
+	defaultIntervalMinutes = 120
+	defaultChance          = 50
+	defaultDailyCap        = 3
+
+	// windowStartHour / windowEndHour 是可能发生外部输入的时段（本地时间）。
+	// 夜里不打扰：那时候该发生的事由日程与睡眠状态管，不由这里管。
+	windowStartHour = 8
+	windowEndHour   = 23
+
+	// retryDelay 是「现在不方便」时隔多久再试一次：她正忙着、正在跟人说话，
+	// 或者压根没有会话可落。事件不丢，只是往后挪。
+	retryDelay = 15 * time.Minute
+
+	// startupDelay 是刚启动后的缓冲：多半有人正要说话，那时不该有事件找上门。
+	startupDelay = 10 * time.Minute
+
+	// cueTTL 是「刚才那件事」这条开口理由的有效期。过了就该算了——两小时后
+	// 再提「刚才」已经不成立。
+	cueTTL = 2 * time.Hour
+
+	// pendingTTL 是一件事件从生成到送达的时限。过时就不送：那时候提起它太迟了。
+	pendingTTL = 2 * time.Hour
+
+	// recentWindow 是注入「最近发生的事」时往回看多久。
+	recentWindow = 6 * time.Hour
+
+	// maxInjected 一次最多注入几条。
+	maxInjected = 3
+
+	// maxKept 落盘时保留多少条旧事件。
+	maxKept = 20
+
+	// maxTextRunes 事件正文最多留多少字。
+	maxTextRunes = 120
+
+	// maxNames 交给模型的人名最多几个。
+	maxNames = 12
+
+	// tickInterval 是后台循环检查的节奏。事件本身以小时计，分钟级的检查足够。
+	tickInterval = time.Minute
+
+	// chatQuiet 是「对方最近来过」的静音时长：这么久内有人跟她说话，
+	// 就不要把她叫走——那正是「你正在跟她聊，她却被朋友叫走」的那一幕。
+	chatQuiet = 15 * time.Minute
+
+	// cueSource 是本插件在开口理由公告板上的来源名。
+	cueSource = pluginName
+)
+
+// kinds 是外部输入的几种性质。落盘用中文规范形式，模型看到的是按语言给的候选。
+var kinds = prompt.NewEnum(
+	prompt.Text("prompt.life_event.kind.friend", "朋友的消息"),
+	prompt.Text("prompt.life_event.kind.call", "一通电话"),
+	prompt.Text("prompt.life_event.kind.invite", "临时找上门的邀约"),
+	prompt.Text("prompt.life_event.kind.past", "旧关系冒头"),
+	prompt.Text("prompt.life_event.kind.outside", "外面来的一件事"),
+)
+
+// Plugin 是生活事件发生器。
+type Plugin struct {
+	mu sync.RWMutex
+
+	lang    string      // 进程语言，注入片段与状态行据此取用
+	base    string      // 插件专属持久化目录
+	clock   clock.Clock // 进程时钟；评测时是手动时间线
+	manual  bool        // 手动时间线：不起循环，到点由评测显式驱动
+	running bool        // 有一轮检查正在跑，避免叠上
+
+	lookup   people.Lookup       // 人物清单的只读查询（main.go 经构造函数注入）
+	complete plugin.CompleteFunc // 辅助调用：模型决定「发生了什么」
+	runTurn  plugin.RunTurnFunc  // 完整轮次：角色应对这件事
+	sessions plugin.SessionQuery // 会话的只读窄查询
+
+	interval time.Duration // 两次事之间的最短间隔
+	chance   int           // 到点后真正发生的概率（百分比）
+	dailyCap int           // 一天最多发生几件
+
+	st state // 落盘的状态
+
+	cancel context.CancelFunc
+	wg     sync.WaitGroup
+}
+
+// New 建一个插件。lookup 是人物清单的只读查询：由 main.go 经构造函数注入，
+// 与 people.Lookup 的约定一样——只读、窄接口、双方用 Requires 绑定。
+func New(lookup people.Lookup) *Plugin {
+	return &Plugin{lookup: lookup}
+}
+
+func (p *Plugin) Name() string     { return pluginName }
+func (p *Plugin) Category() string { return plugin.CategoryPersona }
+
+func (p *Plugin) Description() string {
+	return "生活事件：她的一天里会有来自外部的事——朋友的消息、家里来的电话、临时找上门的邀约；" +
+		"代码按间隔与概率挑时刻，模型决定到底发生了什么"
+}
+
+// Requires 硬依赖 roleplay 与 people：没有人格就没有「她的一天」，没有人物清单
+// 就无从让「朋友主动找她」。
+func (p *Plugin) Requires() []string { return []string{"roleplay", "people"} }
+
+func (p *Plugin) ConfigFields() []plugin.ConfigField {
+	return []plugin.ConfigField{
+		{
+			Key: "interval_minutes", Label: "两次事之间的最短间隔（分钟）", Type: plugin.FieldInt,
+			Description: "外部输入之间至少隔这么久。间隔太短会显得她的生活被随时打断，" +
+				"太长则一天里什么都没发生。",
+			Default: defaultIntervalMinutes,
+			Min:     plugin.IntPtr(30),
+			Max:     plugin.IntPtr(720),
+		},
+		{
+			Key: "chance", Label: "到点后真正发生的概率（%）", Type: plugin.FieldInt,
+			Description: "每次检查到点时按这个概率决定这件事是不是真的发生；没发生就再等下一轮。",
+			Default:     defaultChance,
+			Min:         plugin.IntPtr(5),
+			Max:         plugin.IntPtr(100),
+		},
+		{
+			Key: "daily_cap", Label: "一天最多发生几件", Type: plugin.FieldInt,
+			Description: "一天里外部输入的件数上限。过了上限就等到第二天——这是防止生活变成任务的硬约束。",
+			Default:     defaultDailyCap,
+			Min:         plugin.IntPtr(1),
+			Max:         plugin.IntPtr(12),
+		},
+	}
+}
+
+// Init 需要一个可写目录；没有则拒绝启用。可重入：先停上一轮循环再起新的。
+func (p *Plugin) Init(ictx plugin.InitContext, cfg map[string]any) error {
+	if ictx.StateDir == "" {
+		return fmt.Errorf("%s", i18n.T(ictx.Lang, "plugin.life_event.no_state_dir",
+			"没有可用的持久化目录，无法保存生活事件"))
+	}
+
+	p.Stop()
+
+	p.mu.Lock()
+	p.lang = ictx.Lang
+	p.base = ictx.StateDir
+	p.clock = ictx.Clock
+	p.manual = ictx.ManualTime
+	p.complete = ictx.Complete
+	p.runTurn = ictx.RunTurn
+	p.sessions = ictx.Sessions
+	p.interval = time.Duration(plugin.CfgInt(cfg, "interval_minutes", defaultIntervalMinutes)) * time.Minute
+	p.chance = plugin.CfgInt(cfg, "chance", defaultChance)
+	p.dailyCap = plugin.CfgInt(cfg, "daily_cap", defaultDailyCap)
+	p.mu.Unlock()
+
+	if err := os.MkdirAll(p.base, 0o700); err != nil {
+		return err
+	}
+	p.loadState()
+
+	// 启动缓冲：刚起来的那十分钟多半有人正要说话，那时不该有事件找上门。
+	now := p.nowTime()
+	p.mu.Lock()
+	if p.st.NextAt.IsZero() || p.st.NextAt.Before(now) {
+		p.st.NextAt = now.Add(startupDelay)
+	}
+	p.mu.Unlock()
+	p.saveState()
+
+	// 循环起在锁内，与 cancel 的记录是同一步：分成两步的话，中间来一次 Stop
+	// 会看到 cancel 还是 nil，于是这个刚起来的循环就没人停得掉了。
+	var ctx context.Context
+	ctx, p.cancel = context.WithCancel(context.Background())
+	if p.manual {
+		return nil // 手动时间线：不启循环，RunBackground 显式驱动
+	}
+	p.wg.Add(1)
+	go p.loop(ctx)
+	return nil
+}
+
+// Stop 停止后台循环。只做取消与有界等待，符合 Stoppable 契约。
+func (p *Plugin) Stop() {
+	p.mu.Lock()
+	cancel := p.cancel
+	p.cancel = nil
+	p.mu.Unlock()
+	if cancel != nil {
+		cancel()
+		p.wg.Wait() // 循环里唯一的阻塞点挂在 ctx 上，取消后即刻返回
+	}
+}
+
+// Tools 本插件不提供工具：事件落在哪里，由角色在那一轮里用别人已有的工具记。
+func (p *Plugin) Tools() []plugin.Tool { return nil }
+
+// SystemPrompt 注入判据，全是静态内容。
+func (p *Plugin) SystemPrompt() string { return guideFor(p.langOf()) }
+
+// TurnPrompt 注入最近发生过的事，并顺手记住这个会话的可见域：
+// 事件属于哪个人格，要由那个会话的写入域说了算。
+func (p *Plugin) TurnPrompt(ctx context.Context, ev plugin.TurnEvent) (string, error) {
+	p.rememberScope(ev.SessionID, ev.Scope.Write)
+	s := p.snapshot()
+	now := clock.NowOr(ctx, p.nowTime)
+	lines := recentLines(s.lang, s.st.Events, now, ev.Scope.Write)
+	if len(lines) == 0 {
+		return "", nil
+	}
+	return stateHeaderFor(s.lang) + "\n" + strings.Join(lines, "\n"), nil
+}
+
+// StatusLines 报一行今天有几件事。没有事件就不报——「一切如常」不值得占一行。
+func (p *Plugin) StatusLines(lang string) []string {
+	s := p.snapshot()
+	now := p.nowTime()
+	n := s.st.dayCount(now)
+	if n == 0 {
+		return nil
+	}
+	latest := ""
+	if len(s.st.Events) > 0 {
+		latest = kinds.For(lang, s.st.Events[len(s.st.Events)-1].Kind)
+	}
+	return []string{i18n.Tf(lang, "plugin.life_event.status.line", "🕊 生活：今天 %d 件事（最近：%s）", n, latest)}
+}
+
+// ---------- 后台工作 ----------
+
+// loop 是后台检查循环：每分钟看一眼有没有到点的检查。
+func (p *Plugin) loop(ctx context.Context) {
+	defer p.wg.Done()
+	t := time.NewTicker(tickInterval)
+	defer t.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+			now := p.nowTime()
+			p.wg.Add(1)
+			go func() {
+				defer p.wg.Done()
+				_ = p.RunBackground(ctx, now)
+			}()
+		}
+	}
+}
+
+// NextBackgroundAt 返回下一次检查的时刻。查询不改状态：待办与排期都在落盘的状态里。
+func (p *Plugin) NextBackgroundAt(now time.Time) (time.Time, bool) {
+	s := p.snapshot()
+	if s.st.NextAt.IsZero() {
+		return now.Add(startupDelay), true
+	}
+	return s.st.NextAt, true
+}
+
+// RunBackground 执行 now 时刻到期的检查；手动时间线下由评测调用。
+//
+// ErrTurnNotStarted 与 ErrBudgetExceeded 原样上抛：前者要求保持待办、稍后再试，
+// 后者要求把这一拍当作已经过去。
+func (p *Plugin) RunBackground(ctx context.Context, now time.Time) error {
+	p.mu.Lock()
+	if p.running {
+		p.mu.Unlock()
+		return nil
+	}
+	p.running = true
+	p.mu.Unlock()
+	defer func() {
+		p.mu.Lock()
+		p.running = false
+		p.mu.Unlock()
+	}()
+	return p.work(ctx, now)
+}
+
+// work 是到点后的全部判断。顺序即优先级：先送已经生成好的事，再考虑要不要生成新的。
+func (p *Plugin) work(ctx context.Context, now time.Time) error {
+	s := p.snapshot()
+	if now.Before(s.st.NextAt) {
+		return nil
+	}
+
+	// 已经生成好的事优先送出去：它已经发生在过去，迟一步就少一分「刚发生」的实感。
+	if s.st.Pending != nil {
+		if now.Sub(s.st.Pending.At) > pendingTTL {
+			// 过时作罢：那时候再提它已经不成立。
+			p.dropPending()
+			p.scheduleNext(now, schedNormal)
+			return nil
+		}
+		return p.deliver(ctx, now, s, *s.st.Pending)
+	}
+
+	// 夜里不发生。
+	if !inWindow(now) {
+		p.scheduleNext(now, schedDefer)
+		return nil
+	}
+
+	// 一天几件有个上限：生活不是任务清单。
+	if s.st.dayCount(now) >= s.dailyCap {
+		p.scheduleNext(now, schedTomorrow)
+		return nil
+	}
+
+	// 没有会话就没有「她的一天」可言——事件无处可落。
+	if s.sessions == nil {
+		p.scheduleNext(now, schedDefer)
+		return nil
+	}
+	sid, _, err := s.sessions.LastActive()
+	if err != nil || sid == "" {
+		p.scheduleNext(now, schedDefer)
+		return nil
+	}
+
+	// 忙：重忙、不回、睡着。这会儿她顾不上外界的事。
+	if st, ok := availability.Current(now); ok && st.Level >= availability.Heavy {
+		p.scheduleNext(now, schedDefer)
+		return nil
+	}
+
+	// 正在跟人说话：别把她叫走。
+	if last, err := s.sessions.LastInteraction(); err == nil && !last.IsZero() &&
+		now.Sub(last) < chatQuiet {
+		p.scheduleNext(now, schedDefer)
+		return nil
+	}
+
+	// 到点了也不一定有事：概率在这里。
+	if roll01(rollSeed(now, s.st.LastCheck, "chance")) >= float64(s.chance)/100 {
+		p.scheduleNext(now, schedNormal)
+		return nil
+	}
+
+	domain, known := p.scopeOf(sid)
+	if !known {
+		// 还不知道她此刻是哪个人格：这件事就不该先落到共享域里。
+		// 等这个会话有过一轮对话，我们就知道了。
+		p.scheduleNext(now, schedDefer)
+		return nil
+	}
+
+	ev := p.compose(ctx, now, s, domain)
+	return p.deliver(ctx, now, s, ev)
+}
+
+// compose 生成一件事：代码定性质（朋友的消息、一通电话……），模型定具体发生了什么。
+func (p *Plugin) compose(ctx context.Context, now time.Time, s settings, domain string) Event {
+	ev := Event{
+		ID:     eventID(now),
+		At:     now,
+		Kind:   pickKind(rollSeed(now, s.st.LastCheck, "kind")),
+		Domain: domain,
+	}
+	if s.complete == nil {
+		return ev
+	}
+	actx := plugin.WithScope(ctx, plugin.Scope{Write: domain})
+	text, err := s.complete(actx, p.auxPrompt(actx, s.lang, now, ev.Kind))
+	if err != nil {
+		i18n.Logf(s.lang, "log.life_event.aux_failed", "life_event: 生成事件内容失败: %v", err)
+		return ev
+	}
+	ev.Text = condense(text)
+	return ev
+}
+
+// deliver 把一件事送到角色面前：跑一次真实轮次，让她应对它。
+//
+// 落点（人物近况、日程、现场）由她在那一轮里用既有工具记，本插件不代劳。
+func (p *Plugin) deliver(ctx context.Context, now time.Time, s settings, ev Event) error {
+	if s.runTurn == nil || s.sessions == nil {
+		p.scheduleNext(now, schedDefer)
+		return nil
+	}
+	sid, _, err := s.sessions.LastActive()
+	if err != nil || sid == "" {
+		p.scheduleNext(now, schedDefer)
+		return nil
+	}
+
+	// 先落盘为待送达：重试时不重新生成——辅助调用要花钱。
+	p.setPending(ev)
+
+	// 临跑之前再看一眼：刚才那几秒里可能有人开始跟她说话了。
+	if last, err := s.sessions.LastInteraction(); err == nil && !last.IsZero() &&
+		now.Sub(last) < chatQuiet {
+		p.scheduleNext(now, schedDefer)
+		return nil
+	}
+
+	tctx := plugin.WithScope(ctx, plugin.Scope{Write: ev.Domain})
+	tctx = plugin.WithEphemeralInput(tctx)
+	reply, runErr := s.runTurn(tctx, sid, p.turnPrompt(s.lang, now, ev))
+
+	switch {
+	case runErr == nil:
+		p.finishEvent(now, ev, reply)
+		return nil
+	case errors.Is(runErr, plugin.ErrTurnNotStarted):
+		// 轮次压根没开始：保持待处理，等下一拍。
+		p.scheduleNext(now, schedDefer)
+		return runErr
+	case errors.Is(runErr, plugin.ErrBudgetExceeded):
+		// 这一拍算过去了：不重试。
+		p.dropPending()
+		p.scheduleNext(now, schedNormal)
+		return runErr
+	case errors.Is(runErr, plugin.ErrSessionBusy):
+		// 会话正被占着：事件留着，稍后再送。
+		p.scheduleNext(now, schedDefer)
+		return nil
+	default:
+		i18n.Logf(s.lang, "log.life_event.turn_failed", "life_event: 事件轮次失败: %v", runErr)
+		// 轮次挂了不等于什么都没发生：事情确实发生了，只是她还没顾上说。
+		p.finishEvent(now, ev, "")
+		return nil
+	}
+}
+
+// finishEvent 把一件事记进事件表：它发生了，占掉一天的名额，并排下一轮检查。
+// reply 为空说明角色这会儿不想说话——投一条开口理由，让她之后想提时有个由头。
+func (p *Plugin) finishEvent(now time.Time, ev Event, reply string) {
+	p.mu.Lock()
+	p.st.Pending = nil
+	p.st.LastEvent = ev.At
+	p.st.Events = append(p.st.Events, ev)
+	if len(p.st.Events) > maxKept {
+		p.st.Events = p.st.Events[len(p.st.Events)-maxKept:]
+	}
+	p.st.Day = now.Format(dateLayout)
+	p.st.DayCount++
+	p.mu.Unlock()
+
+	// 排下一次检查：这一拍过去了，下一拍按间隔往后走。
+	p.scheduleNext(now, schedNormal)
+
+	if strings.TrimSpace(reply) == "" {
+		p.postCue(now, ev)
+	}
+}
+
+// postCue 投一条开口理由：这件事已经发生，但角色没有主动说出口。
+// 理由带过期时刻——过了有效期就该算了。
+func (p *Plugin) postCue(now time.Time, ev Event) {
+	lang := p.langOf()
+	text := ""
+	if ev.Text != "" {
+		text = prompt.Tf(lang, "prompt.life_event.cue", "刚才%s：%s", kinds.For(lang, ev.Kind), ev.Text)
+	} else {
+		text = prompt.Tf(lang, "prompt.life_event.cue.bare", "刚才有件事：%s", kinds.For(lang, ev.Kind))
+	}
+	cue.Post(cue.Cue{
+		Source: cueSource,
+		Key:    ev.ID,
+		Domain: ev.Domain,
+		Text:   text,
+		Expire: now.Add(cueTTL),
+	})
+}
+
+// ---------- 排期 ----------
+
+// scheduleKind 是下一次检查的排法。
+type scheduleKind int
+
+const (
+	schedNormal   scheduleKind = iota // 常规：按间隔往后排
+	schedDefer                        // 现在不方便：很快再试一次
+	schedTomorrow                     // 今天到上限了：等明天
+)
+
+// scheduleNext 排下一次检查。抖动由上一次检查的时刻派生，同一条时间线上可复现。
+func (p *Plugin) scheduleNext(now time.Time, kind scheduleKind) {
+	p.mu.Lock()
+	var next time.Time
+	switch kind {
+	case schedDefer:
+		next = now.Add(retryDelay)
+	case schedTomorrow:
+		next = windowStartOf(now.AddDate(0, 0, 1))
+	default:
+		jitter := 0.75 + 0.5*roll01(rollSeed(now, p.st.LastCheck, "jitter"))
+		next = now.Add(time.Duration(float64(p.interval) * jitter))
+	}
+	next = clampToWindow(next)
+	p.st.NextAt = next
+	p.st.LastCheck = now
+	p.mu.Unlock()
+	p.saveState()
+}
+
+// inWindow 判断此刻是否可能发生外部输入。
+func inWindow(now time.Time) bool {
+	h := now.Hour()
+	return h >= windowStartHour && h < windowEndHour
+}
+
+// windowStartOf 给出某一天窗口开始的那一刻。
+func windowStartOf(day time.Time) time.Time {
+	return time.Date(day.Year(), day.Month(), day.Day(), windowStartHour, 0, 0, 0, day.Location())
+}
+
+// clampToWindow 把时刻挪进允许发生的时段：太早推到当天窗口开始，太晚推到第二天。
+func clampToWindow(t time.Time) time.Time {
+	start := windowStartOf(t)
+	end := time.Date(t.Year(), t.Month(), t.Day(), windowEndHour, 0, 0, 0, t.Location())
+	switch {
+	case t.Before(start):
+		return start
+	case !t.Before(end):
+		return windowStartOf(t.AddDate(0, 0, 1))
+	}
+	return t
+}
+
+// ---------- 小工具 ----------
+
+// settings 是一次调用期间使用的配置快照。
+type settings struct {
+	lang     string
+	interval time.Duration
+	chance   int
+	dailyCap int
+	complete plugin.CompleteFunc
+	runTurn  plugin.RunTurnFunc
+	sessions plugin.SessionQuery
+	st       state
+}
+
+// snapshot 取一份配置快照：SetConfig 会在运行时重新 Init，而检查可能正在跑。
+func (p *Plugin) snapshot() settings {
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	return settings{
+		lang: p.lang, interval: p.interval, chance: p.chance, dailyCap: p.dailyCap,
+		complete: p.complete, runTurn: p.runTurn, sessions: p.sessions, st: p.st,
+	}
+}
+
+// langOf 取进程语言。
+func (p *Plugin) langOf() string {
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	return p.lang
+}
+
+// nowTime 返回本插件视角的「现在」：注入钟优先，否则系统时间。
+func (p *Plugin) nowTime() time.Time {
+	p.mu.RLock()
+	c := p.clock
+	p.mu.RUnlock()
+	if c != nil {
+		return c.Now()
+	}
+	return time.Now()
+}
+
+// rememberScope 记住一个会话的写入域。变了才落盘——每轮都写文件没有必要。
+func (p *Plugin) rememberScope(sessionID, tag string) {
+	if sessionID == "" {
+		return
+	}
+	p.mu.Lock()
+	if p.st.Scopes == nil {
+		p.st.Scopes = map[string]string{}
+	}
+	if p.st.Scopes[sessionID] == tag {
+		p.mu.Unlock()
+		return
+	}
+	p.st.Scopes[sessionID] = tag
+	p.mu.Unlock()
+	p.saveState()
+}
+
+// scopeOf 取出会话的可见域。
+//
+// 第二个返回值表示这个域是否可信：见过这个会话的某一轮就是可信的；没见过时，
+// 只有在至今为止见过的全是共享域的情况下才敢按共享域处理——一旦见过带标签的域，
+// 就说明有多人格，这时不知道是哪一个就不能往共享域里写。
+func (p *Plugin) scopeOf(sessionID string) (string, bool) {
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	if tag, ok := p.st.Scopes[sessionID]; ok {
+		return tag, true
+	}
+	for _, tag := range p.st.Scopes {
+		if tag != "" {
+			return "", false
+		}
+	}
+	return "", true
+}
+
+// setPending 把一件事标为待送达。
+func (p *Plugin) setPending(ev Event) {
+	p.mu.Lock()
+	e := ev
+	p.st.Pending = &e
+	p.mu.Unlock()
+	p.saveState()
+}
+
+// dropPending 丢掉待送达的事。
+func (p *Plugin) dropPending() {
+	p.mu.Lock()
+	p.st.Pending = nil
+	p.mu.Unlock()
+	p.saveState()
+}
+
+// pickKind 按种子挑一种性质。
+func pickKind(seed string) string {
+	zh := kinds.ZHValues()
+	if len(zh) == 0 {
+		return ""
+	}
+	i := int(roll01(seed) * float64(len(zh)))
+	if i >= len(zh) {
+		i = len(zh) - 1
+	}
+	return zh[i]
+}
+
+// rollSeed 派生一个稳定的种子：同一条时间线上同样的时刻，同样的结果。
+func rollSeed(now time.Time, last time.Time, tag string) string {
+	return fmt.Sprintf("%s|%d|%d", tag, now.UnixNano(), last.UnixNano())
+}
+
+// roll01 给一个 [0,1) 的确定性随机数。
+func roll01(seed string) float64 {
+	h := fnv.New64a()
+	_, _ = h.Write([]byte(seed))
+	return float64(h.Sum64()%100000) / 100000.0
+}
+
+// eventID 给一件事一个跨域唯一的键。
+func eventID(now time.Time) string {
+	return fmt.Sprintf("%d", now.UnixNano())
+}
+
+// condense 把模型写的东西收成一句话：压掉多余空白，截断过长的一段。
+func condense(s string) string {
+	s = strings.Join(strings.Fields(strings.ReplaceAll(s, "\r\n", " ")), " ")
+	if s == "" {
+		return ""
+	}
+	r := []rune(s)
+	if len(r) > maxTextRunes {
+		return string(r[:maxTextRunes]) + "…"
+	}
+	return s
+}
+
+var (
+	_ plugin.BackgroundWorker = (*Plugin)(nil)
+	_ plugin.TurnPrompter     = (*Plugin)(nil)
+	_ plugin.StatusReporter   = (*Plugin)(nil)
+	_ plugin.Stoppable        = (*Plugin)(nil)
+)

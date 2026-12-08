@@ -1309,5 +1309,22 @@
   "prompt.festival.cue.today": "Today is %s (%s).",
   "prompt.festival.cue.today_plain": "Today is %s.",
   "prompt.festival.cue.tomorrow": "Tomorrow is %s (%s).",
-  "prompt.festival.cue.tomorrow_plain": "Tomorrow is %s."
+  "prompt.festival.cue.tomorrow_plain": "Tomorrow is %s.",
+  "prompt.life_event.aux.names_sep": ", ",
+  "prompt.life_event.aux.no_people": "(she has nobody on record yet)",
+  "prompt.life_event.aux_prompt": "You are arranging one small thing that happens to somebody during her day. It is %s, %s now.\nThe kind of thing it is: %s. The people she knows: %s.\nWrite two sentences: who came to her, what they said, what they want. Only write what happened; do not write how she reacts to it.\nKeep it ordinary and restrained, like the sort of small thing that really does happen; no dramatic scenes, and nobody she has not mentioned.\nOnly the two sentences, no explanation.",
+  "prompt.life_event.cue": "Just now there was %s: %s",
+  "prompt.life_event.cue.bare": "Something just happened: %s",
+  "prompt.life_event.guide": "[Life Events]\nYour day is not only the things you planned for it yourself. Sometimes a friend reaches out first; sometimes there is a call from home; sometimes a colleague asks you out to eat at the last minute; sometimes someone you have not heard from in ages turns up out of nowhere. Nobody tells you about these \u2014 they come to you on their own.\n- When such a thing happens, decide by your own character and by where you are at the time whether to deal with it and whether to answer. It is not a task, and it does not have to be finished.\n- Write down whatever is worth writing down: if it concerns someone, note their situation with upsert_person; if it needs arranging, put it on the agenda with the planning tools; if where you are or what you are doing has changed, update it with the scene tools.\n- Do not turn it into drama: most of the time it is one ordinary small thing.",
+  "prompt.life_event.kind.call": "a phone call",
+  "prompt.life_event.kind.friend": "a message from a friend",
+  "prompt.life_event.kind.invite": "an invitation that turns up",
+  "prompt.life_event.kind.outside": "something from outside",
+  "prompt.life_event.kind.past": "someone from the past resurfacing",
+  "prompt.life_event.recent.bare": "- %s %s",
+  "prompt.life_event.recent.line": "- %s %s: %s",
+  "prompt.life_event.state_header": "[Recent Events]",
+  "prompt.life_event.turn.no_detail": "(the details did not come through.)",
+  "prompt.life_event.turn_prompt": "Something happened. It is %s now.\nWhat just landed on you is: %s\n%s\nDecide by where you are and by your own character what to do about it: whether to answer, whether to move what you were doing out of the way.\n- Write down whatever is worth writing down: if it concerns someone, note their situation with upsert_person (the people she knows are in [People]); if it needs arranging, put it on the agenda with the planning tools; if where you are or what you are doing has changed, update it with the scene tools.\n- Whether to tell them is your call; if you would rather say nothing, reply with nothing rather than talking for the sake of it.\n- This is one ordinary small thing; do not play it up as drama.",
+  "prompt.life_event.weekdays": "Sunday\nMonday\nTuesday\nWednesday\nThursday\nFriday\nSaturday"
 }

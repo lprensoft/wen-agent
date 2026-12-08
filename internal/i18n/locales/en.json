@@ -2621,5 +2621,16 @@
   "plugin.festival.status.none_plain": "🎋 Solar terms and festivals: no festival or solar term today",
   "plugin.festival.status.join": ", ",
   "log.festival.no_state_dir": "festival: no persistence directory available; posting dedupe is in memory only and a restart may repeat a reminder once",
-  "log.festival.state_dir": "festival: persistence directory unavailable (%v); posting dedupe is in memory only"
+  "log.festival.state_dir": "festival: persistence directory unavailable (%v); posting dedupe is in memory only",
+  "log.life_event.aux_failed": "life_event: could not work out what happened: %v",
+  "log.life_event.turn_failed": "life_event: the event turn failed: %v",
+  "plugin.life_event.desc": "Life events: things reach her from outside \u2014 a message from a friend, a call from home, an invitation that turns up at the last minute; the code picks the moment by interval and chance, the model decides what actually happened",
+  "plugin.life_event.field.chance.desc": "Each time a check comes due, this is the chance that the thing really happens; if it does not, the next one is a while off.",
+  "plugin.life_event.field.chance.label": "Chance it really happens (%)",
+  "plugin.life_event.field.daily_cap.desc": "How many things may come in one day. Past the limit it waits for the next day \u2014 the hard brake that stops life from turning into a to-do list.",
+  "plugin.life_event.field.daily_cap.label": "Most things in a day",
+  "plugin.life_event.field.interval_minutes.desc": "At least this much time between one thing and the next. Too short and her life looks interruptible at any moment; too long and nothing happens all day.",
+  "plugin.life_event.field.interval_minutes.label": "Shortest gap between things (minutes)",
+  "plugin.life_event.no_state_dir": "no writable directory is available, so life events cannot be saved",
+  "plugin.life_event.status.line": "\ud83d\udcca Life: %d thing(s) today (latest: %s)"
 }
