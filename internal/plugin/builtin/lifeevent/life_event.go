@@ -207,6 +207,14 @@ func (p *Plugin) Init(ictx plugin.InitContext, cfg map[string]any) error {
 	// 启动缓冲：刚起来的那十分钟多半有人正要说话，那时不该有事件找上门。
 	now := p.nowTime()
 	p.mu.Lock()
+	if p.st.WaitForDailyCap && p.st.Day == now.Format(dateLayout) && p.st.DayCount < p.dailyCap {
+		// 当天重新有了名额，恢复常规间隔。原本就跨夜的普通排期不受影响。
+		next := clampToWindow(normalNextAt(now, p.st.LastCheck, p.interval))
+		if next.Before(p.st.NextAt) {
+			p.st.NextAt = next
+		}
+		p.st.WaitForDailyCap = false
+	}
 	if p.st.NextAt.IsZero() || p.st.NextAt.Before(now) {
 		p.st.NextAt = now.Add(startupDelay)
 	}
@@ -591,15 +599,19 @@ func (p *Plugin) scheduleNext(now time.Time, kind scheduleKind) {
 	case schedTomorrow:
 		next = windowStartOf(now.AddDate(0, 0, 1))
 	default:
-		// 抖动只往后推，不往前挪：间隔是配置承诺的最短间隔，不能被抖动吃掉。
-		jitter := 0.5 * roll01(rollSeed(now, p.st.LastCheck, "jitter"))
-		next = now.Add(p.interval + time.Duration(float64(p.interval)*jitter))
+		next = normalNextAt(now, p.st.LastCheck, p.interval)
 	}
-	next = clampToWindow(next)
-	p.st.NextAt = next
+	p.st.NextAt = clampToWindow(next)
+	p.st.WaitForDailyCap = kind == schedTomorrow
 	p.st.LastCheck = now
 	p.mu.Unlock()
 	p.saveState()
+}
+
+// normalNextAt 的抖动只往后推，保留配置承诺的最短间隔。
+func normalNextAt(now, lastCheck time.Time, interval time.Duration) time.Time {
+	jitter := 0.5 * roll01(rollSeed(now, lastCheck, "jitter"))
+	return now.Add(interval + time.Duration(float64(interval)*jitter))
 }
 
 // inWindow 判断此刻是否可能发生外部输入。
