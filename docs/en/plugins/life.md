@@ -122,6 +122,23 @@ A character should have a day of its own outside your conversations, but the mod
 
 - **Character state page**: today's plan with each item's time and status, plus upcoming commitments; cancelled items are omitted. Unfinished items can have their title, time and place edited, or be cancelled there.
 
+## Life events (life_event plugin)
+
+Her days used to be entirely self-directed: a friend had one line of "recent news", and even that was written down in passing when the agenda had her meeting someone; her mother never called, and no colleague ever pulled her out for a meal at the last minute \u2014 the day was played out by the character alone. This plugin puts outside input into that day: the code picks the moments by interval and chance (not at night, not while she is busy, not while she is talking to you), and when one comes due the model is asked what actually happened, after which the character deals with it in a real turn \u2014 whether to answer, whether to move what she was doing, whether to write it down is decided by her character and by where she is at the time. Off by default: every single thing wakes the model up, which is unattended spend; hard-depends on `roleplay` and `people`.
+
+- **The code picks the time, the model makes the judgement**: the code decides when something may happen, how many things a day gets, and which kind of thing it is (a message from a friend, a phone call, an invitation that turns up, someone from the past resurfacing, something from outside); the model decides who it is, what they said and what they want. The thing is written out first by an auxiliary call (one question, one answer, no tools) and then handed to the character's turn to deal with. That auxiliary call sees no character sheet, so all it does is write one ordinary small thing (the people it may name come from the address book); how she deals with it is decided in her own turn, where the sheet is.
+- **It lands on the tools that already exist; no new write interface**: the note about a person, the agenda and the scene are all written by the character herself in that turn, with `upsert_person`, the agenda tools and the scene tools. Between plugins there is only a read-only query, narrow enough to answer one question; every write goes through the tools in the character's hands \u2014 that is the project's hard rule on plugin-to-plugin dependencies.
+- **It does not interrupt a conversation in progress**: nothing happens when someone talked to her in the last fifteen minutes, and nothing happens while the agenda says she is busy (too busy, not answering, asleep). A missed moment is not lost \u2014 it moves to the next free slot.
+- **A cap per day**: three by default, and past it the next one waits for the next day \u2014 the brake that stops life from turning into a to-do list.
+- **Whether she says anything is up to her**: if the character opens her mouth in that turn, the thing is said on the spot; if she would rather not, a reason to speak is posted instead (valid for two hours) for the heartbeat to carry into her next opening.
+- **Injection**: `[最近发生的事]` lists the two or three things that happened in the last six hours, so that her other turns know it just happened.
+
+| Setting | Default | Description |
+|---|---|---|
+| `interval_minutes` | 120 | Shortest gap between things (minutes) |
+| `chance` | 50 | Chance it really happens (%) |
+| `daily_cap` | 3 | Most things in a day |
+
 ## Relationship (relationship plugin)
 
 Half of a stable personality is a stable attitude toward one particular person. Until now the character re-derived its attitude toward you from contact records and the memory index on every turn, which is why it ran hot and cold — clingy one turn, politely distant the next. This plugin records "the two of you" as a small snapshot: what stage you are at ("just met", "somewhere in between", "together", "not speaking" — a free-form phrase, not an enumeration), what you call each other, the most recent change in the relationship (making up, a fight, a confession, being neglected, injected with "N days ago"), the understandings and off-limits subjects you have arrived at ("she hates being rushed", "always say goodnight", at most five), and one line on how you are doing lately. It is injected as a `[关系]` block every turn, and the attitude and the sense of proportion follow it. No settings. On by default, hard-depends on `roleplay`.
