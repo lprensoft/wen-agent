@@ -353,6 +353,15 @@ func (p *Plugin) work(ctx context.Context, now time.Time) error {
 		return nil
 	}
 
+	// 配置热重载可能调低上限，已经生成的待办也占用实际送达当天的名额。
+	if s.st.dayCount(now) >= s.dailyCap {
+		if s.st.Pending != nil {
+			p.dropPending()
+		}
+		p.scheduleNext(now, schedTomorrow)
+		return nil
+	}
+
 	// 已经生成好的事优先送出去：它已经发生在过去，迟一步就少一分「刚发生」的实感。
 	if s.st.Pending != nil {
 		if now.Sub(s.st.Pending.At) > pendingTTL {
@@ -362,12 +371,6 @@ func (p *Plugin) work(ctx context.Context, now time.Time) error {
 			return nil
 		}
 		return p.deliver(ctx, now, s, *s.st.Pending)
-	}
-
-	// 一天几件有个上限：生活不是任务清单。
-	if s.st.dayCount(now) >= s.dailyCap {
-		p.scheduleNext(now, schedTomorrow)
-		return nil
 	}
 
 	// 没有会话就没有「她的一天」可言——事件无处可落。
@@ -437,17 +440,8 @@ func (p *Plugin) deliver(ctx context.Context, now time.Time, s settings, ev Even
 		return nil
 	}
 	sid := ev.Session
-	if sid == "" {
-		// 旧记录没有归属会话：退回到最近活跃的会话。
-		var err error
-		sid, _, err = s.sessions.LastActive()
-		if err != nil || sid == "" {
-			p.scheduleNext(now, schedDefer)
-			return nil
-		}
-	}
-	if !s.sessions.Exists(sid) {
-		// 会话没了，这件事再也送不出去。
+	if sid == "" || !s.sessions.Exists(sid) {
+		// 没有可确认的原会话，待办无法送达。
 		p.dropPending()
 		p.scheduleNext(now, schedNormal)
 		return nil
@@ -465,12 +459,7 @@ func (p *Plugin) deliver(ctx context.Context, now time.Time, s settings, ev Even
 	}
 
 	// 先按最近观测到的人格跳过无效重试；最终判断使用 Agent 在轮次锁内裁决出的域。
-	sc, known := p.scopeOf(sid)
-	if !known {
-		p.scheduleNext(cur, schedDefer)
-		return nil
-	}
-	if sc.Write != ev.Domain {
+	if sc, known := p.scopeOf(sid); known && sc.Write != ev.Domain {
 		p.scheduleNext(cur, schedDefer)
 		return nil
 	}
@@ -479,8 +468,7 @@ func (p *Plugin) deliver(ctx context.Context, now time.Time, s settings, ev Even
 	// 再给。早一轮给的正文会落进别人格那一侧——插件停用期间用户换过人格就是这种
 	// 情形，那时插件记下的还是旧人格。
 	p.setDelivering(sid, ev)
-	tctx := plugin.WithScope(ctx, sc)
-	tctx = plugin.WithEphemeralInput(tctx)
+	tctx := plugin.WithEphemeralInput(ctx)
 	tctx = plugin.WithTurnVeto(tctx, func(actual plugin.Scope) bool {
 		if p.vetoDelivery(sid, actual, ev, s.lang) {
 			p.rememberScope(sid, actual) // 否决后不会进入 TurnPrompt
@@ -495,7 +483,10 @@ func (p *Plugin) deliver(ctx context.Context, now time.Time, s settings, ev Even
 	case runErr == nil || errors.Is(runErr, plugin.ErrTurnVetoed):
 		switch state {
 		case deliveryInjected:
-			p.finishEvent(cur, ev, reply)
+			p.recordEvent(cur, ev)
+			if strings.TrimSpace(reply) == "" {
+				p.postCue(cur, ev)
+			}
 		case deliveryScopeTightened:
 			// 这份正文已经不能用了（范围收紧了）：丢掉，下一拍按现在的范围重新生成。
 			p.dropPending()
@@ -510,7 +501,11 @@ func (p *Plugin) deliver(ctx context.Context, now time.Time, s settings, ev Even
 		p.scheduleNext(cur, schedDefer)
 		return runErr
 	case errors.Is(runErr, plugin.ErrBudgetExceeded):
-		// 这一拍算过去了：不重试。
+		if state == deliveryInjected && plugin.BudgetStoppedMidTurn(runErr) {
+			// 这一轮可能已经执行过工具，计入当天；没有最终回复可据以发布开口理由。
+			p.recordEvent(cur, ev)
+			return runErr
+		}
 		p.dropPending()
 		p.scheduleNext(cur, schedNormal)
 		return runErr
@@ -526,14 +521,14 @@ func (p *Plugin) deliver(ctx context.Context, now time.Time, s settings, ev Even
 			return nil
 		}
 		// 正文进去了，轮次后来才挂：事情确实发生了，只是她还没顾上说。
-		p.finishEvent(cur, ev, "")
+		p.recordEvent(cur, ev)
+		p.postCue(cur, ev)
 		return nil
 	}
 }
 
-// finishEvent 把一件事记进事件表：它发生了，占掉一天的名额，并排下一轮检查。
-// reply 为空说明角色这会儿不想说话——投一条开口理由，让她之后想提时有个由头。
-func (p *Plugin) finishEvent(now time.Time, ev Event, reply string) {
+// recordEvent 把一件事记进事件表，占掉一天的名额，并排下一轮检查。
+func (p *Plugin) recordEvent(now time.Time, ev Event) {
 	p.mu.Lock()
 	p.st.Pending = nil
 	p.st.LastEvent = ev.At
@@ -551,10 +546,6 @@ func (p *Plugin) finishEvent(now time.Time, ev Event, reply string) {
 
 	// 排下一次检查：这一拍过去了，下一拍按间隔往后走。
 	p.scheduleNext(now, schedNormal)
-
-	if strings.TrimSpace(reply) == "" {
-		p.postCue(now, ev)
-	}
 }
 
 // postCue 投一条开口理由：这件事已经发生，但角色没有主动说出口。
@@ -562,17 +553,20 @@ func (p *Plugin) finishEvent(now time.Time, ev Event, reply string) {
 func (p *Plugin) postCue(now time.Time, ev Event) {
 	lang := p.langOf()
 	text := ""
+	var sourceScope *plugin.Scope
 	if ev.Text != "" {
+		sourceScope = &plugin.Scope{Write: ev.Domain, Read: ev.Read}
 		text = prompt.Tf(lang, "prompt.life_event.cue", "刚才%s：%s", kinds.For(lang, ev.Kind), ev.Text)
 	} else {
 		text = prompt.Tf(lang, "prompt.life_event.cue.bare", "刚才有件事：%s", kinds.For(lang, ev.Kind))
 	}
 	cue.Post(cue.Cue{
-		Source: cueSource,
-		Key:    ev.ID,
-		Domain: ev.Domain,
-		Text:   text,
-		Expire: now.Add(cueTTL),
+		Source:      cueSource,
+		Key:         ev.ID,
+		Domain:      ev.Domain,
+		Text:        text,
+		Expire:      now.Add(cueTTL),
+		SourceScope: sourceScope,
 	})
 }
 
@@ -697,7 +691,7 @@ func (p *Plugin) vetoDelivery(sid string, scope plugin.Scope, ev Event, lang str
 		i18n.Logf(lang, "log.life_event.scope_mismatch",
 			"life_event: 这一轮的人格与事件所属的人格对不上，正文没有注入")
 		p.markDelivery(sid, deliveryPersonaMismatch)
-	case !readCovers(scope, ev.Read):
+	case !scope.CoversRead(ev.Read):
 		i18n.Logf(lang, "log.life_event.scope_tightened",
 			"life_event: 可读范围收紧了，正文作废，下一拍按现在的范围重新生成")
 		p.markDelivery(sid, deliveryScopeTightened)
@@ -747,22 +741,6 @@ func (p *Plugin) clearDelivering(sessionID string) deliveryState {
 	}
 	delete(p.delivering, sessionID)
 	return d.state
-}
-
-// readCovers 报告「现在的可读范围」是否还盖得住「当初生成正文时的可读范围」。
-//
-// 正文里可能出现当初那份范围里的任何名字；范围一旦收紧，那些名字就不再该出现。
-// nil 表示「不限制」——只有现在也不限制时才算盖得住。
-func readCovers(now plugin.Scope, gen []string) bool {
-	if gen == nil {
-		return now.Read == nil
-	}
-	for _, tag := range gen {
-		if !now.CanRead(tag) {
-			return false
-		}
-	}
-	return true
 }
 
 // canDeliverNow 看此刻方不方便把一件事送到她面前：夜里不发生，忙着不谈，

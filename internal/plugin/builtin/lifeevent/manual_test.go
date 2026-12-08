@@ -237,6 +237,86 @@ func TestNoCueWhenCharacterSpokeUp(t *testing.T) {
 	}
 }
 
+// budgetMidTurn 保留 Agent 真实预算错误的两项契约。
+type budgetMidTurn struct{ error }
+
+func (e budgetMidTurn) TurnStarted() bool { return true }
+func (e budgetMidTurn) Unwrap() error     { return e.error }
+
+func TestBudgetCountsOnlyStartedEvents(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		err     error
+		started bool
+		want    int
+	}{
+		{"入口", plugin.ErrBudgetExceeded, false, 0},
+		{"中途", budgetMidTurn{plugin.ErrBudgetExceeded}, true, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newHarness(t, time.Date(2026, 12, 8, 10, 0, 0, 0, time.Local), map[string]any{"chance": 100})
+			run := h.p.runTurn
+			h.p.runTurn = func(ctx context.Context, sid, input string) (string, error) {
+				if tc.started {
+					if _, err := run(ctx, sid, input); err != nil {
+						return "", err
+					}
+				}
+				return "", tc.err
+			}
+			at, _ := h.p.NextBackgroundAt(h.clk.Now())
+			h.clk.Set(at)
+			err := h.p.RunBackground(clock.With(context.Background(), h.clk), at)
+			st := h.p.snapshot().st
+			if !errors.Is(err, plugin.ErrBudgetExceeded) || len(st.Events) != tc.want || st.dayCount(at) != tc.want || st.Pending != nil || cue.Pending(at) {
+				t.Fatalf("预算中止后 err=%v，事件=%d，当日计数=%d，待办=%v，开口理由=%v", err, len(st.Events), st.dayCount(at), st.Pending != nil, cue.Pending(at))
+			}
+		})
+	}
+}
+
+func TestPendingRespectsReloadedDailyCap(t *testing.T) {
+	cfg := map[string]any{"chance": 100, "interval_minutes": 30, "daily_cap": 3}
+	h := newHarness(t, time.Date(2026, 12, 8, 10, 0, 0, 0, time.Local), cfg)
+	h.advance(t)
+	run := h.p.runTurn
+	h.p.runTurn = func(context.Context, string, string) (string, error) { return "", plugin.ErrSessionBusy }
+	h.advance(t)
+	if h.p.snapshot().st.Pending == nil {
+		t.Fatal("应已有第二件待办")
+	}
+	cfg["daily_cap"] = 1
+	if err := h.p.Init(plugin.InitContext{StateDir: h.p.base, Clock: h.clk, ManualTime: true,
+		Reload: true, Sessions: h.sess, Complete: h.p.complete, RunTurn: run}, cfg); err != nil {
+		t.Fatal(err)
+	}
+	at := h.advance(t)
+	st := h.p.snapshot().st
+	if len(h.turns) != 1 || st.dayCount(at) != 1 || st.Pending != nil {
+		t.Fatalf("调低上限后：轮次=%d，当日计数=%d，待办=%v", len(h.turns), st.dayCount(at), st.Pending != nil)
+	}
+	h.advance(t)
+	if len(h.turns) != 2 || h.aux != 3 {
+		t.Fatal("次日应重新生成并投递一件事")
+	}
+}
+
+func TestRecentEventAndCueAfterReadableScopeNarrows(t *testing.T) {
+	h := newHarness(t, time.Date(2026, 12, 8, 10, 0, 0, 0, time.Local), map[string]any{"chance": 100})
+	at := h.advance(t) // 事件在共享域生成，人物清单当时不限制范围
+	ctx := clock.With(context.Background(), h.clk)
+	for _, sc := range []plugin.Scope{{Write: "outer", Read: []string{"outer"}}, {}} {
+		text, err := h.p.TurnPrompt(ctx, plugin.TurnEvent{SessionID: "s1", Scope: sc})
+		if err != nil || text == "" || strings.Contains(text, h.auxText) != (sc.Read == nil) {
+			t.Fatalf("范围 %+v 下最近事件错误：%q，%v", sc, text, err)
+		}
+		cues := cue.TakeFor(at, func(c cue.Cue) bool { return c.VisibleTo(sc) })
+		if (len(cues) == 1) != (sc.Read == nil) {
+			t.Fatalf("范围 %+v 下取到 %d 条理由", sc, len(cues))
+		}
+	}
+}
+
 func TestTurnNotStartedKeepsTheEventPending(t *testing.T) {
 	start := time.Date(2026, 12, 8, 10, 0, 0, 0, time.Local)
 	h := newHarness(t, start, map[string]any{"chance": 100, "interval_minutes": 60})

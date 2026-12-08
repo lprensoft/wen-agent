@@ -131,7 +131,7 @@ func (p *Plugin) nextBeatAt(now time.Time) (next time.Time, busySeen bool, busyU
 	// 全部会话文件（状态页刷新、循环每次重算都会走到这里）。
 	if p.dynamic && cue.Pending(now) {
 		id, sc := p.pullTarget()
-		if cue.PendingFor(now, func(c cue.Cue) bool { return sc.CanRead(c.Domain) }) {
+		if cue.PendingFor(now, func(c cue.Cue) bool { return c.VisibleTo(sc) }) {
 			if c := p.lastBeat.Add(p.minIv); c.Before(next) {
 				next = c
 			}

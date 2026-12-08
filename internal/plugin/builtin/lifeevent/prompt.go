@@ -131,7 +131,7 @@ func recentLines(lang string, events []Event, now time.Time, scope plugin.Scope)
 			continue
 		}
 		kind := kinds.For(lang, ev.Kind)
-		if ev.Text == "" {
+		if ev.Text == "" || !scope.CoversRead(ev.Read) {
 			out = append(out, prompt.Tf(lang, "prompt.life_event.recent.bare",
 				"- %s %s", ev.At.Format("15:04"), kind))
 			continue

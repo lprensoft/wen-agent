@@ -239,7 +239,7 @@ func (p *Plugin) TurnPrompt(ctx context.Context, ev plugin.TurnEvent) (string, e
 // 表人格的心跳不该读到里人格的私密约定，里人格的提醒也不该被这一轮消费掉。
 func (p *Plugin) takeCues(ctx context.Context, sessionID string) []cue.Cue {
 	sc := plugin.ScopeFrom(ctx)
-	cues := cue.TakeFor(clock.Now(ctx), func(c cue.Cue) bool { return sc.CanRead(c.Domain) })
+	cues := cue.TakeFor(clock.Now(ctx), func(c cue.Cue) bool { return c.VisibleTo(sc) })
 	p.cueMu.Lock()
 	p.rememberScopeLocked(sessionID, sc)
 	if len(cues) > 0 {
@@ -282,7 +282,7 @@ func (p *Plugin) scopeForSession(sessionID string) plugin.Scope {
 // 回滚心跳起点：只有这个会话真读得到的理由才值得为它重试。
 func (p *Plugin) sessionCuePending(sessionID string, now time.Time) bool {
 	sc := p.scopeForSession(sessionID)
-	return cue.PendingFor(now, func(c cue.Cue) bool { return sc.CanRead(c.Domain) })
+	return cue.PendingFor(now, func(c cue.Cue) bool { return c.VisibleTo(sc) })
 }
 
 // rememberScopeLocked 记下一个会话的可见域，返回是否发生了变化。

@@ -19,6 +19,8 @@ package cue
 import (
 	"sync"
 	"time"
+
+	"wen/internal/plugin"
 )
 
 // maxCues 是公告板的容量上限，超出时丢最早投递的。这是防失控的保险，
@@ -34,6 +36,13 @@ type Cue struct {
 	Domain string
 	Text   string    // 给模型看的一句话，说清发生了什么
 	Expire time.Time // 过期时刻，之后不再送达
+	// SourceScope 记录生成正文时可能读到的范围；只含本域事实的理由留空。
+	SourceScope *plugin.Scope
+}
+
+// VisibleTo 同时检查理由的归属域和正文引用的范围。
+func (c Cue) VisibleTo(scope plugin.Scope) bool {
+	return scope.CanRead(c.Domain) && (c.SourceScope == nil || scope.CoversRead(c.SourceScope.Read))
 }
 
 var (

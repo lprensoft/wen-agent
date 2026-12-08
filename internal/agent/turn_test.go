@@ -55,7 +55,7 @@ func TestLifeEventVetoBeforeModelAndTurnObservers(t *testing.T) {
 	var ag *Agent
 	generated := 0
 	const body = "朋友来约午饭"
-	mgr := plugin.NewManager(plugin.InitContext{
+	ictx := plugin.InitContext{
 		ManualTime: true, Clock: clk, Sessions: store,
 		Complete: func(context.Context, string) (string, error) {
 			generated++
@@ -64,18 +64,25 @@ func TestLifeEventVetoBeforeModelAndTurnObservers(t *testing.T) {
 		RunTurn: func(ctx context.Context, id, input string) (string, error) {
 			return ag.RunTurn(ctx, id, input)
 		},
-	}, "", plugin.WithStateDir(t.TempDir()))
+	}
+	stateDir := t.TempDir()
 	events := lifeevent.New(nil)
 	scopes := &scopePlugin{name: "scope_owner", scope: plugin.Scope{Write: "outer", Read: []string{"outer"}}}
 	observer := &observerPlugin{}
-	for _, p := range []plugin.Plugin{scopes, observer, events} {
-		if err := mgr.Register(p, plugin.PluginConfig{Enabled: true, Config: map[string]any{"chance": 100}}); err != nil {
-			t.Fatal(err)
-		}
-	}
-	t.Cleanup(mgr.StopAll)
 	model := &mockProvider{turns: []mockTurn{{content: "收到"}}}
-	ag = New(model, mgr, store, Options{Model: "test"})
+	startAgent := func() *plugin.Manager {
+		t.Helper()
+		mgr := plugin.NewManager(ictx, "", plugin.WithStateDir(stateDir))
+		for _, p := range []plugin.Plugin{scopes, observer, events} {
+			if err := mgr.Register(p, plugin.PluginConfig{Enabled: true, Config: map[string]any{"chance": 100}}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		ag = New(model, mgr, store, Options{Model: "test"})
+		return mgr
+	}
+	mgr := startAgent()
+	t.Cleanup(func() { mgr.StopAll() })
 	oldScope := plugin.Scope{Write: "inner", Read: []string{"outer", "inner"}}
 	observe := func(sc plugin.Scope) {
 		t.Helper()
@@ -105,8 +112,11 @@ func TestLifeEventVetoBeforeModelAndTurnObservers(t *testing.T) {
 		t.Fatalf("错配后：生成 %d，请求 %d，历史 %d，轮次结束 %d，解锁 %d",
 			generated, model.calls, len(history), len(observer.evs), len(observer.idle))
 	}
+	// 进程重启后只有磁盘上的待办。即使还没有新对话，也能用本轮真实裁决安全投递。
+	mgr.StopAll()
+	events = lifeevent.New(nil)
 	scopes.scope = oldScope
-	observe(oldScope)
+	mgr = startAgent()
 	tick()
 	if generated != 1 || model.calls != 1 || len(observer.evs) != 1 {
 		t.Fatalf("切回后：生成 %d，请求 %d，轮次结束 %d", generated, model.calls, len(observer.evs))

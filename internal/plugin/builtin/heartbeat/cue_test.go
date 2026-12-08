@@ -85,12 +85,23 @@ func TestNextBeatIgnoresOtherDomainCuesForPull(t *testing.T) {
 	p.mu.Unlock()
 
 	cue.Post(cue.Cue{Source: "agenda", Key: "inner", Domain: "inner", Text: "里", Expire: time.Now().Add(time.Hour)})
+	cue.Post(cue.Cue{
+		Source: "life_event", Key: "shared", Text: "含有里人格可读的细节", Expire: time.Now().Add(time.Hour),
+		SourceScope: &plugin.Scope{Read: []string{"outer", "inner"}},
+	})
 	p.mu.Lock()
 	notPulled := p.nextBeatLocked()
 	p.mu.Unlock()
 	if notPulled.Before(base) {
 		t.Errorf("别的域的理由不该把这一轮提前: base=%v got=%v", base, notPulled)
 	}
+	if got := p.takeCues(turnCueCtx("outer", []string{"outer"}), "s"); len(got) != 0 || p.sessionCuePending("s", time.Now()) {
+		t.Fatal("当前人格不能取走带有不可读细节的理由，也不应为它重试")
+	}
+	if got := p.takeCues(turnCueCtx("inner", []string{"outer", "inner"}), "s"); len(got) != 2 {
+		t.Fatalf("扩大可读范围后应能取走两条理由，得到 %d 条", len(got))
+	}
+	p.takeCues(turnCueCtx("outer", []string{"outer"}), "")
 
 	cue.Post(cue.Cue{Source: "agenda", Key: "outer", Domain: "outer", Text: "表", Expire: time.Now().Add(time.Hour)})
 	p.mu.Lock()
