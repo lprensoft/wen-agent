@@ -5,6 +5,7 @@ import (
 	"strings"
 	"time"
 
+	"wen/internal/plugin"
 	"wen/internal/prompt"
 )
 
@@ -93,13 +94,17 @@ func (p *Plugin) turnPrompt(lang string, now time.Time, ev Event) string {
 		now.Format("15:04"), kinds.For(lang, ev.Kind), body)
 }
 
-// recentLines 渲染「最近发生的事」：往回看 recentWindow，只报本轮写入域里的，
+// recentLines 渲染「最近发生的事」：往回看 recentWindow，只报本轮**可读**域里的，
 // 最多 maxInjected 条，新的在前。
-func recentLines(lang string, events []Event, now time.Time, domain string) []string {
+//
+// 按可读域而不是写入域：共享的事人人都读得到，带标签的人格也读得到它有权读的那
+// 几侧（里人格能读两侧）。只认写入域的话，里人格看不见共享的事，表人格也看不见
+// 本来读得到的东西。
+func recentLines(lang string, events []Event, now time.Time, scope plugin.Scope) []string {
 	out := make([]string, 0, maxInjected)
 	for i := len(events) - 1; i >= 0 && len(out) < maxInjected; i-- {
 		ev := events[i]
-		if ev.Domain != domain {
+		if !scope.CanRead(ev.Domain) {
 			continue
 		}
 		if now.Before(ev.At) || now.Sub(ev.At) > recentWindow {

@@ -17,6 +17,7 @@ import (
 	"fmt"
 	"hash/fnv"
 	"os"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -111,6 +112,9 @@ type Plugin struct {
 	dailyCap int           // 一天最多发生几件
 
 	st state // 落盘的状态
+
+	// saveMu 串行化落盘：取快照、写临时文件、替换文件是一件事，不能被两次保存插空。
+	saveMu sync.Mutex
 
 	cancel context.CancelFunc
 	wg     sync.WaitGroup
@@ -230,10 +234,10 @@ func (p *Plugin) SystemPrompt() string { return guideFor(p.langOf()) }
 // TurnPrompt 注入最近发生过的事，并顺手记住这个会话的可见域：
 // 事件属于哪个人格，要由那个会话的写入域说了算。
 func (p *Plugin) TurnPrompt(ctx context.Context, ev plugin.TurnEvent) (string, error) {
-	p.rememberScope(ev.SessionID, ev.Scope.Write)
+	p.rememberScope(ev.SessionID, ev.Scope)
 	s := p.snapshot()
 	now := clock.NowOr(ctx, p.nowTime)
-	lines := recentLines(s.lang, s.st.Events, now, ev.Scope.Write)
+	lines := recentLines(s.lang, s.st.Events, now, ev.Scope)
 	if len(lines) == 0 {
 		return "", nil
 	}
@@ -306,11 +310,36 @@ func (p *Plugin) RunBackground(ctx context.Context, now time.Time) error {
 	return p.work(ctx, now)
 }
 
-// work 是到点后的全部判断。顺序即优先级：先送已经生成好的事，再考虑要不要生成新的。
+// work 是到点后的全部判断。顺序即优先级：先看现在方不方便，再送已经生成好的事，
+// 最后才考虑要不要生成新的。
+//
+// 「方不方便」那几项对生成与投递一视同仁：待投递的事件同样不该在夜里、不该在她正忙
+// 或正跟人说话时送到面前。
 func (p *Plugin) work(ctx context.Context, now time.Time) error {
 	s := p.snapshot()
 	if now.Before(s.st.NextAt) {
 		return nil
+	}
+
+	// 夜里不发生。
+	if !inWindow(now) {
+		p.scheduleNext(now, schedDefer)
+		return nil
+	}
+
+	// 忙：重忙、不回、睡着。这会儿她顾不上外界的事。
+	if st, ok := availability.Current(now); ok && st.Level >= availability.Heavy {
+		p.scheduleNext(now, schedDefer)
+		return nil
+	}
+
+	// 正在跟人说话：别把她叫走。
+	if s.sessions != nil {
+		if last, err := s.sessions.LastInteraction(); err == nil && !last.IsZero() &&
+			now.Sub(last) < chatQuiet {
+			p.scheduleNext(now, schedDefer)
+			return nil
+		}
 	}
 
 	// 已经生成好的事优先送出去：它已经发生在过去，迟一步就少一分「刚发生」的实感。
@@ -322,12 +351,6 @@ func (p *Plugin) work(ctx context.Context, now time.Time) error {
 			return nil
 		}
 		return p.deliver(ctx, now, s, *s.st.Pending)
-	}
-
-	// 夜里不发生。
-	if !inWindow(now) {
-		p.scheduleNext(now, schedDefer)
-		return nil
 	}
 
 	// 一天几件有个上限：生活不是任务清单。
@@ -347,15 +370,10 @@ func (p *Plugin) work(ctx context.Context, now time.Time) error {
 		return nil
 	}
 
-	// 忙：重忙、不回、睡着。这会儿她顾不上外界的事。
-	if st, ok := availability.Current(now); ok && st.Level >= availability.Heavy {
-		p.scheduleNext(now, schedDefer)
-		return nil
-	}
-
-	// 正在跟人说话：别把她叫走。
-	if last, err := s.sessions.LastInteraction(); err == nil && !last.IsZero() &&
-		now.Sub(last) < chatQuiet {
+	// 这个会话的可见域：不知道是哪个人格，就不落这件事。
+	sc, known := p.scopeOf(sid)
+	if !known {
+		// 等这个会话有过一轮对话，我们就知道了。
 		p.scheduleNext(now, schedDefer)
 		return nil
 	}
@@ -366,30 +384,26 @@ func (p *Plugin) work(ctx context.Context, now time.Time) error {
 		return nil
 	}
 
-	domain, known := p.scopeOf(sid)
-	if !known {
-		// 还不知道她此刻是哪个人格：这件事就不该先落到共享域里。
-		// 等这个会话有过一轮对话，我们就知道了。
-		p.scheduleNext(now, schedDefer)
-		return nil
-	}
-
-	ev := p.compose(ctx, now, s, domain)
+	ev := p.compose(ctx, now, s, sid, sc)
 	return p.deliver(ctx, now, s, ev)
 }
 
 // compose 生成一件事：代码定性质（朋友的消息、一通电话……），模型定具体发生了什么。
-func (p *Plugin) compose(ctx context.Context, now time.Time, s settings, domain string) Event {
+//
+// 辅助调用带着**整份**可见域：人物清单按可读域取，漏掉可读标签就会把只登记在里人格
+// 的人名送进表人格的那件事里。
+func (p *Plugin) compose(ctx context.Context, now time.Time, s settings, sid string, sc plugin.Scope) Event {
 	ev := Event{
-		ID:     eventID(now),
-		At:     now,
-		Kind:   pickKind(rollSeed(now, s.st.LastCheck, "kind")),
-		Domain: domain,
+		ID:      eventID(now),
+		At:      now,
+		Kind:    pickKind(rollSeed(now, s.st.LastCheck, "kind")),
+		Domain:  sc.Write,
+		Session: sid,
 	}
 	if s.complete == nil {
 		return ev
 	}
-	actx := plugin.WithScope(ctx, plugin.Scope{Write: domain})
+	actx := plugin.WithScope(ctx, sc)
 	text, err := s.complete(actx, p.auxPrompt(actx, s.lang, now, ev.Kind))
 	if err != nil {
 		i18n.Logf(s.lang, "log.life_event.aux_failed", "life_event: 生成事件内容失败: %v", err)
@@ -401,15 +415,29 @@ func (p *Plugin) compose(ctx context.Context, now time.Time, s settings, domain 
 
 // deliver 把一件事送到角色面前：跑一次真实轮次，让她应对它。
 //
+// 送回**原会话**：事件生成时定了归属，最近活跃的会话换了人也不把旧事送过去——
+// 那是另一个人的一天。
+//
 // 落点（人物近况、日程、现场）由她在那一轮里用既有工具记，本插件不代劳。
 func (p *Plugin) deliver(ctx context.Context, now time.Time, s settings, ev Event) error {
 	if s.runTurn == nil || s.sessions == nil {
 		p.scheduleNext(now, schedDefer)
 		return nil
 	}
-	sid, _, err := s.sessions.LastActive()
-	if err != nil || sid == "" {
-		p.scheduleNext(now, schedDefer)
+	sid := ev.Session
+	if sid == "" {
+		// 旧记录没有归属会话：退回到最近活跃的会话。
+		var err error
+		sid, _, err = s.sessions.LastActive()
+		if err != nil || sid == "" {
+			p.scheduleNext(now, schedDefer)
+			return nil
+		}
+	}
+	if !s.sessions.Exists(sid) {
+		// 会话没了，这件事再也送不出去。
+		p.dropPending()
+		p.scheduleNext(now, schedNormal)
 		return nil
 	}
 
@@ -423,7 +451,21 @@ func (p *Plugin) deliver(ctx context.Context, now time.Time, s settings, ev Even
 		return nil
 	}
 
-	tctx := plugin.WithScope(ctx, plugin.Scope{Write: ev.Domain})
+	// 人格换了就不送：这件事是另一个域的事，送到现在这个域里就是串了人格。
+	//
+	// Agent 每轮都会重新裁决可见域，塞进 ctx 的 Scope 未必算数；这里核对的是这个
+	// 会话最近一轮真正裁决出来的域——它就是下一轮会用的那个人格。
+	sc, known := p.scopeOf(sid)
+	if !known {
+		p.scheduleNext(now, schedDefer)
+		return nil
+	}
+	if sc.Write != ev.Domain {
+		p.scheduleNext(now, schedDefer)
+		return nil
+	}
+
+	tctx := plugin.WithScope(ctx, sc)
 	tctx = plugin.WithEphemeralInput(tctx)
 	reply, runErr := s.runTurn(tctx, sid, p.turnPrompt(s.lang, now, ev))
 
@@ -462,7 +504,11 @@ func (p *Plugin) finishEvent(now time.Time, ev Event, reply string) {
 	if len(p.st.Events) > maxKept {
 		p.st.Events = p.st.Events[len(p.st.Events)-maxKept:]
 	}
-	p.st.Day = now.Format(dateLayout)
+	// 跨日要重新数：先按旧日期算今天已有的件数，再一起更新日期与计数。
+	if p.st.Day != now.Format(dateLayout) {
+		p.st.Day = now.Format(dateLayout)
+		p.st.DayCount = 0
+	}
 	p.st.DayCount++
 	p.mu.Unlock()
 
@@ -514,8 +560,9 @@ func (p *Plugin) scheduleNext(now time.Time, kind scheduleKind) {
 	case schedTomorrow:
 		next = windowStartOf(now.AddDate(0, 0, 1))
 	default:
-		jitter := 0.75 + 0.5*roll01(rollSeed(now, p.st.LastCheck, "jitter"))
-		next = now.Add(time.Duration(float64(p.interval) * jitter))
+		// 抖动只往后推，不往前挪：间隔是配置承诺的最短间隔，不能被抖动吃掉。
+		jitter := 0.5 * roll01(rollSeed(now, p.st.LastCheck, "jitter"))
+		next = now.Add(p.interval + time.Duration(float64(p.interval)*jitter))
 	}
 	next = clampToWindow(next)
 	p.st.NextAt = next
@@ -590,20 +637,23 @@ func (p *Plugin) nowTime() time.Time {
 	return time.Now()
 }
 
-// rememberScope 记住一个会话的写入域。变了才落盘——每轮都写文件没有必要。
-func (p *Plugin) rememberScope(sessionID, tag string) {
+// rememberScope 记住一个会话最近一轮裁决出的可见域。变了才落盘——每轮都写文件没有必要。
+//
+// 记的是**整份**可见域，不只是写入域：可读标签一并留着，人物清单与事件注入都按它
+// 过滤，否则里人格的东西会漏进表人格那一侧。
+func (p *Plugin) rememberScope(sessionID string, sc plugin.Scope) {
 	if sessionID == "" {
 		return
 	}
 	p.mu.Lock()
 	if p.st.Scopes == nil {
-		p.st.Scopes = map[string]string{}
+		p.st.Scopes = map[string]ScopeRecord{}
 	}
-	if p.st.Scopes[sessionID] == tag {
+	if cur, ok := p.st.Scopes[sessionID]; ok && cur.Write == sc.Write && slices.Equal(cur.Read, sc.Read) {
 		p.mu.Unlock()
 		return
 	}
-	p.st.Scopes[sessionID] = tag
+	p.st.Scopes[sessionID] = ScopeRecord{Write: sc.Write, Read: sc.Read}
 	p.mu.Unlock()
 	p.saveState()
 }
@@ -613,18 +663,18 @@ func (p *Plugin) rememberScope(sessionID, tag string) {
 // 第二个返回值表示这个域是否可信：见过这个会话的某一轮就是可信的；没见过时，
 // 只有在至今为止见过的全是共享域的情况下才敢按共享域处理——一旦见过带标签的域，
 // 就说明有多人格，这时不知道是哪一个就不能往共享域里写。
-func (p *Plugin) scopeOf(sessionID string) (string, bool) {
+func (p *Plugin) scopeOf(sessionID string) (plugin.Scope, bool) {
 	p.mu.RLock()
 	defer p.mu.RUnlock()
-	if tag, ok := p.st.Scopes[sessionID]; ok {
-		return tag, true
+	if rec, ok := p.st.Scopes[sessionID]; ok {
+		return plugin.Scope{Write: rec.Write, Read: rec.Read}, true
 	}
-	for _, tag := range p.st.Scopes {
-		if tag != "" {
-			return "", false
+	for _, rec := range p.st.Scopes {
+		if rec.Write != "" || len(rec.Read) > 0 {
+			return plugin.Scope{}, false
 		}
 	}
-	return "", true
+	return plugin.Scope{}, true
 }
 
 // setPending 把一件事标为待送达。
