@@ -17,10 +17,10 @@
 - `NormalizeConfig` 的空串语义按类型区分：数值 / 开关 / 单选的空输入表示「用默认值」；`string` / `text` 的空串是合法取值，否则清空文本框后默认值会长回来。
 - `Categorized`（`Category()`）只影响设置页分节展示。组序与组内顺序仍由注册顺序决定，不为展示而改。
 - **依赖方向同时约束提示词**：插件的提示词只能引用它所依赖的插件的块名。需要划清两个插件的地盘时，把话写在依赖方那一侧，单向即可。
-- 依赖（`Requires`）是硬性的：依赖未满足时拒绝启用（校验在 `Init` **之前**）；被依赖者无法在依赖方仍启用时关闭。依赖校验由 `Manager.Resolve()` 在**全部 `Register` 之后**统一做，并检出依赖环。强制关闭记在 `entry.forcedOff`，不直接改 `enabled`。冲突（`Conflicts`）只告警不阻止。
+- 依赖（`Requires`）是硬性的：依赖未满足时拒绝启用（校验在 `Init` **之前**）；被依赖者无法在依赖方仍启用时关闭。`Register` 只登记，依赖未就绪的插件不会当场 `Init`；`Manager.Resolve()` 在**全部 `Register` 之后**统一校验，先强制关闭依赖未满足者（已初始化过的先 `Stop`），再按依赖顺序补 `Init`，并检出依赖环。强制关闭记在 `entry.forcedOff`，不直接改 `enabled`。冲突（`Conflicts`）只告警不阻止。
 - **插件之间的直接 Go 依赖只在三条同时满足时允许**：只读、接口窄到只答一个问题、双方用 `Requires` 绑定启用状态。先例是 `people.Lookup`。超出这三条的需求回到共享基础设施或核心通用机制。
 - **核心对插件的回调一律在锁外进行**，每次调用过 `safely` 兜住 panic。例外只有 `Init` 与依赖/冲突推算，两者留在锁内：因此 `Init` 内不得反向调用 `Manager`，`Requires` / `Conflicts` 必须是静态声明。
-- **加进核心的必须是通用机制，不是具体功能。** 已有的 29 处扩展点与各自的约束见 [插件核心边界与配置](docs/decisions/plugin-core.md)；新增一处要过同一判据。核心代码里不得出现下列概念：「记忆」「检索」「召回」「人格」「场景」「现场」「持有物」「人物」「日程」「关系」「心里话」「天气」「身体」「健康」「心情」「文风」「危险命令」「心跳」「定时」「技能」「QQ」「微信」「飞书」「Lark」「Telegram」或「更新」。
+- **加进核心的必须是通用机制，不是具体功能。** 已有的 31 处扩展点与各自的约束见 [插件核心边界与配置](docs/decisions/plugin-core.md)；新增一处要过同一判据。核心代码里不得出现下列概念：「记忆」「检索」「召回」「人格」「场景」「现场」「持有物」「人物」「日程」「关系」「心里话」「天气」「身体」「健康」「心情」「文风」「危险命令」「心跳」「定时」「技能」「QQ」「微信」「飞书」「Lark」「Telegram」或「更新」。
 - 核心扩展点的硬约束（序号与 [插件核心边界与配置](docs/decisions/plugin-core.md) 一致；判据与理由在那一篇）：
   1. `StateDir`：为空则 `Init` 拒绝启用，不退化到进程目录。
   2. `Sessions` / `SessionDir`：按最窄的一档取。
@@ -51,6 +51,8 @@
   27. `WithSessionID`：前台与后台一视同仁，核心只透传。
   28. `WithReplyMedia`：图片挂到**下一条** assistant 上；轮次没走完只记日志，不造空消息。
   29. `StateEditor`：域与行身份只认磁盘上真有的；`pinned` 查询裁掉编辑描述；写入一律走插件自己的 store。
+  30. `TurnVeto`：只对本轮生效、按请求注入；在可见域裁决之后、落任何东西之前问一次；返回 true 返回 `ErrTurnVetoed`，回调 panic 转成普通错误，两者都叫停；与 `ErrTurnNotStarted` 分工不同。
+  31. `InitContext.Ready`：装配完成（依赖裁决与插件初始化完成、Agent 已发布）后关闭；`Init` 里就消费外部输入的插件应先等它，等不了的必须把 `ErrTurnNotStarted` 当「这一轮没发生」回滚；nil 视为已就绪。
 - 同一协议的不同租户域做成两个插件（`feishu_bot` / `lark_bot`），判据是「凭证不通用且要能同时连」。域**不做成配置项**。
 - 角色成长（`growth`）与程序自更新（`self_update`）的规矩，见 [角色成长与程序自更新](docs/decisions/growth-and-selfupdate.md)。要点：
   - `growth`：角色设定是用户写的配置，成长只叠在上面一层，批准后的大变化**不写回设定**。两个改动工具只在反思轮次（`plugin.TurnOriginFrom(ctx) == "growth"`）放行。批准只在设置页，不做成模型判断对方答应了。反思落在哪个人格上由那一轮自己认领。
@@ -61,7 +63,7 @@
   - `Config.Allow` 为 nil 表示**一律拒绝**。
   - `Push` 必须如实报告「有没有真的交给平台」。
   - 九个通道都实现 `TurnObserver`：后台轮次（`Origin` 非空，且不是通道发起的，即 `imbot.IsChannel(ev.Origin)` 为假）落在绑定会话上时，把助手最终文本推给绑定用户。前台轮次、自己发起的轮次与另一条通道发起的轮次都不推，否则两条通道绑同一会话时会互相回推。还要经 `imbot.ServedBy(p.Name(), ev.SessionID)` 确认这个会话归本通道投递——装了分通道路由时，后台轮次也跟着路由走，不归本通道的会话不推。
-- 共享基础设施 `internal/cue`（开口理由）、`internal/availability`（忙碌状态）、`internal/clock`（现在几点）的约束，见 [共享公告板与时钟](docs/decisions/coordination-boards.md)。要点：cue 存事件、消费即清、必须带过期时刻；availability 存状态、查询不清；clock 跟着 context 走，**耗时仍用真实时间**。
+- 共享基础设施 `internal/cue`（开口理由）、`internal/availability`（忙碌状态）、`internal/clock`（现在几点）的约束，见 [共享公告板与时钟](docs/decisions/coordination-boards.md)。要点：cue 存事件、消费即清、必须带过期时刻，正文引用了别的域的事实时要带 `SourceScope`；availability 存状态、查询不清；clock 跟着 context 走，**耗时仍用真实时间**。
 
 ## 版本与发布约定
 

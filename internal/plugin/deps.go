@@ -140,21 +140,27 @@ func (m *Manager) cyclesLocked() []string {
 }
 
 // Resolve 在全部插件注册完成后统一校验依赖，必须在 Register 全部调用完之后调用一次：
-// register 是逐个进行的，依赖方完全可能先于被依赖方注册，因此那时无法校验。
+// register 是逐个进行的，依赖方完全可能先于被依赖方注册，因此那时既无法校验依赖，
+// 也无法安全地 Init 依赖方。
 //
 // 依赖未满足却处于启用状态的插件会被强制关闭，但记在 forcedOff 而不是直接改 enabled——
 // 状态文件是全量重写的，直接改会在下一次任何开关/配置变更时把强制关闭固化成用户意图，
 // 之后即使依赖恢复也不会自动回来。
+//
+// 注册时因为依赖未就绪而没有 Init 的插件在这里补上：先按依赖强制关闭，再按依赖顺序
+// 初始化剩下的。被强制关闭且已经初始化过的插件要真的 Stop（长连接与后台循环已经
+// 起来了），Stop 与其它回调一样在锁外调用。
 func (m *Manager) Resolve() {
 	m.mu.Lock()
-	defer m.mu.Unlock()
 
 	if cycles := m.cyclesLocked(); len(cycles) > 0 {
 		i18n.Logf(m.lang(), "log.plugin.dep_cycle", "警告: 插件依赖成环，涉及 %s，这些插件将保持禁用", joinNames(m.lang(), cycles))
 	}
-	// 迭代到稳定：关掉一个插件可能让依赖它的插件也变成依赖未满足
+	var toStop []named[Stoppable]
 	for {
 		changed := false
+
+		// 强制关闭必须在 Init 之前：依赖不满足的插件不该产生任何副作用。
 		for _, name := range m.order {
 			e := m.entries[name]
 			if !e.enabled {
@@ -163,10 +169,35 @@ func (m *Manager) Resolve() {
 			if unmet := m.unmetLocked(name); len(unmet) > 0 {
 				e.enabled = false
 				e.forcedOff = true
+				if e.inited {
+					if s, ok := e.plugin.(Stoppable); ok {
+						toStop = append(toStop, named[Stoppable]{name: name, impl: s})
+						e.inited = false
+					}
+				}
 				i18n.Logf(m.lang(), "log.plugin.dep_unmet", "插件 %q 的依赖未满足（%s），保持禁用", name, joinNames(m.lang(), unmet))
 				changed = true
 			}
 		}
+		// 再初始化依赖已就绪的插件。只处理「依赖都已在跑」的那些，注册顺序因此
+		// 不再重要：依赖方排在前面时这一轮跳过，等依赖 Init 完再补上。
+		// noInit（离线配置、doctor）不初始化，但强制关闭仍要迭代到稳定。
+		if !m.noInit {
+			for _, name := range m.order {
+				e := m.entries[name]
+				if !e.enabled || e.inited || !m.depsReadyLocked(name) {
+					continue
+				}
+				if err := m.initLocked(name, e); err != nil {
+					i18n.Logf(m.lang(), "log.plugin.init_failed", "插件 %q 初始化失败，保持禁用: %v", name, err)
+					changed = true
+					continue
+				}
+				changed = true
+			}
+		}
+
+		// 迭代到稳定：关掉一个插件或一次 Init 失败都可能让依赖它的插件变成未满足。
 		if !changed {
 			break
 		}
@@ -176,12 +207,45 @@ func (m *Manager) Resolve() {
 	if !m.noInit && m.pruneDiagnosticsLocked() {
 		m.saveDiagnosticsLocked()
 	}
+	m.mu.Unlock()
+
+	// 与其它插件回调一样逐个兜住 panic：一个插件的 Stop 出错不能拦住后面的插件
+	// 停下来。名字在这里只用于把那行日志指到出事的插件上。
+	for _, s := range toStop {
+		safely(m.lang(), s.name, "Stop", s.impl.Stop)
+	}
+}
+
+// depsReadyLocked 报告依赖是否都已注册、启用，并在会真正初始化的模式下完成初始化。
+//
+// 「未满足」对界面仍只看 enabled（见 unmetLocked）：注册途中依赖只是还没轮到 Init，
+// 不该被报成未满足。这里多要求 inited，是为了让 Init 的先后顺序真正跟着依赖走。
+func (m *Manager) depsReadyLocked(name string) bool {
+	e, ok := m.entries[name]
+	if !ok {
+		return false
+	}
+	for _, dep := range RequiresOf(e.plugin) {
+		d, ok := m.entries[dep]
+		if !ok || !d.enabled {
+			return false
+		}
+		if !m.noInit && !d.inited {
+			return false
+		}
+	}
+	return true
 }
 
 // checkEnableLocked 校验能否启用该插件。
 func (m *Manager) checkEnableLocked(name string) error {
 	if unmet := m.unmetLocked(name); len(unmet) > 0 {
 		return fmt.Errorf("插件 %q 需要先启用: %s", name, strings.Join(unmet, "、"))
+	}
+	// 依赖只是「开着」还不够：它可能还在等 Init（依赖方先注册或者它自己刚失败）。
+	// 此时启用依赖方会让 Init 抢在依赖前面跑，等 Resolve 补上就好。
+	if !m.noInit && !m.depsReadyLocked(name) {
+		return fmt.Errorf("插件 %q 的依赖尚未就绪，请稍后再试", name)
 	}
 	return nil
 }

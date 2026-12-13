@@ -121,6 +121,26 @@ func TestNewRequiresCapabilities(t *testing.T) {
 	}
 }
 
+// 运行时装配未完成时先不消费：插件状态（如 agenda 的忙碌恢复）与 Agent 都还没就绪。
+func TestHandleWaitsForReady(t *testing.T) {
+	ready := make(chan struct{})
+	rec := newTurnRecorder()
+	c, _ := newCore(t, rec.run, func(cfg *Config) { cfg.Ready = ready })
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		c.Handle(context.Background(), Message{UserID: "u1", Text: "在吗"})
+	}()
+	rec.expectNone(t, 150*time.Millisecond)
+
+	close(ready)
+	if got := rec.expect(t); got != "在吗" {
+		t.Errorf("就绪后应处理消息：%q", got)
+	}
+	<-done
+}
+
 func TestHandlePassesImagesToRunTurnImages(t *testing.T) {
 	var got []llm.ImagePart
 	c, f := newCore(t, func(context.Context, string, string) (string, error) {

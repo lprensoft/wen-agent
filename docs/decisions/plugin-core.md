@@ -18,11 +18,11 @@
 
 
 
-插件可选声明 `Dependent`（`Requires() []string`）与 `Conflicting`（`Conflicts() []string`）。依赖是硬性的：依赖未满足时拒绝启用（校验放在 `Init` **之前**，避免产生副作用），被依赖的插件也无法在依赖方仍启用时关闭——拒绝而非级联关闭，因为界面没有确认或提示通道，级联只会表现为「另一个开关自己变灰了」。冲突只告警不阻止。依赖校验必须在**全部 `Register` 之后**由 `Manager.Resolve()` 统一做（register 是逐个进行的，依赖方可能先注册），且要显式检出依赖环。被强制关闭的插件记在 `entry.forcedOff` 而不是直接改 `enabled`：状态文件是全量重写的，直接改会把强制关闭固化成用户意图，依赖恢复后也回不来。
+插件可选声明 `Dependent`（`Requires() []string`）与 `Conflicting`（`Conflicts() []string`）。依赖是硬性的：依赖未满足时拒绝启用（校验放在 `Init` **之前**，避免产生副作用），被依赖的插件也无法在依赖方仍启用时关闭——拒绝而非级联关闭，因为界面没有确认或提示通道，级联只会表现为「另一个开关自己变灰了」。冲突只告警不阻止。依赖校验必须在**全部 `Register` 之后**由 `Manager.Resolve()` 统一做（register 是逐个进行的，依赖方可能先注册），且要显式检出依赖环。`Register` 阶段因此只登记：依赖未注册、被关掉或自己还在等 `Init` 的插件都不当场 `Init`，否则「校验在 Init 之前」就只是一句空话——生产里的注册顺序恰恰是依赖方在前。`Resolve` 先按依赖强制关闭未满足者（已经初始化过的要真的 `Stop`，长连接与后台循环不能只翻一个布尔值），再按依赖顺序补齐 `Init`；一次 `Init` 失败会继续影响依赖它的插件，所以整个过程迭代到稳定。被强制关闭的插件记在 `entry.forcedOff` 而不是直接改 `enabled`：状态文件是全量重写的，直接改会把强制关闭固化成用户意图，依赖恢复后也回不来。
 
 **依赖方向同时约束提示词：插件的提示词只能引用它所依赖的插件的块名。** roleplay 引用 `[长期记忆]`、`[想起来的事]` 是安全的（它 `Requires` memory），反过来 relationship 依赖 roleplay，roleplay 就不能引用 `[关系]`——那句话会在 relationship 被关掉时指向一段不存在的内容，而模型不会报错，只会照着一个空指代往下演。两个插件要互相划清地盘时，**把话写在依赖方那一侧，单向即可**：`relationship` 的判据里说「一次明确表达过的不愿意归记忆的『边界』类」，memory 那边不必回指。同理，需要「谁归谁管」的分工说明时，先问哪一侧的插件一定在场。
 
-给核心加东西时守住一条界线：加进核心的必须是**通用机制**而非具体功能。已有二十九处按此标准放行：
+给核心加东西时守住一条界线：加进核心的必须是**通用机制**而非具体功能。已有三十一处按此标准放行：
 
 1. `InitContext.StateDir` —— 插件专属持久化目录；
 2. `InitContext.Sessions` —— 会话的只读窄查询（最近活跃的会话、某会话是否还在）；`InitContext.SessionDir` —— 会话目录，只给要读会话**正文**的插件；
@@ -32,7 +32,7 @@
 6. `Requires` / `Conflicts` —— 插件间的依赖与互斥声明；
 7. **操作确认**（`ConfirmFunc` / `WithConfirmer` / `ConfirmerFrom`，见下节）；
 8. **插件发起轮次**（`InitContext.RunTurn` / `NewSession` / `Compact`，见「插件发起轮次约定」）；
-9. `Stoppable` —— 插件停止钩子（禁用、重配、进程退出三处由 Manager 在**锁外**调用）；
+9. `Stoppable` —— 插件停止钩子（禁用、重配、依赖强制关闭、进程退出四处由 Manager 在**锁外**调用）；
 10. `TurnObserver` —— 轮次结束观察（`Manager.NotifyTurnEnd` 逐个 recover 广播）；`SessionIdleObserver` —— 轮次锁**真正释放**后的观察（`Manager.NotifySessionIdle` 在 `Unlock` 之后广播；`OnTurnEnd` 仍在锁内，等会话空出来再重试的后台工作靠它接上）；
 11. **交互标记与会话活跃时间**（`WithInteractive` / `Meta.LastActiveAt`，见「插件发起轮次约定」）；
 12. `InitContext.Status` —— 模型配置与会话用量快照，与 Web UI 的状态命令同源，远端界面（如 QQ 的 /status）据此保持一致输出。快照带着自动压缩的触发点（`CompactAt`），`CompactLoad()` 按与核心自动压缩相同的判据给出「用量占触发点的比例」——`body_sense` 的困意与心跳睡着时的整理都按它判断，别在插件里再抄一份阈值。
@@ -65,6 +65,10 @@
 28. **出站媒体**（`WithReplyMedia` / `ReplyMediaFrom`，`internal/plugin/replymedia.go`）—— 与第 7 条同形：核心在轮次入口安装一个 `func(llm.ImagePart) error`，插件把发给对方的图片交给它，由核心落盘、记进会话（`StoredMessage.Media`，只给界面看、绝不进入模型上下文）、并经 `EventMedia` 推给前台界面。图片是在工具执行中发出的，而带 `tool_use` 的 assistant 消息先一步落盘、store 又只追加，因此它挂到**下一条** assistant 上——顺序正好是先图后话；轮次没走完（护栏终止、模型报错）时没有下一条可挂，图片已在通道送出却进不了会话，只记日志（不为此造一条空 assistant 消息——Anthropic 不接受空 content）。`send_image` 据此在后台轮次也可用：**媒体的出口跟着这一轮的文字走，会话本身永远是记录**——前台 IM 轮次回给对面，后台轮次推给绑定了该会话的用户，前台界面轮次没有外部出口（文字走 SSE，图片留在会话与界面）。压缩时引用搬到摘要消息上，否则压一次照片就从会话里消失。
 
 29. **状态修正**（`StateEditor` / `StateEdit` / `StateEditRequest`，`internal/plugin/stateedit.go`）—— `StateReporter` 的契约是只读的；需要主人直接修正状态页上那条记录时，插件另实现这个可选接口：`State()` 在行或块上挂 `Edits`（`Op`、静态已译的 `Label`、按类型声明的 `Fields`、可选的 `Confirm` 与 `Danger`），行身份放 `StateRow.ID`；`Manager.EditState(name, StateEditRequest)` 把界面提交的 {`Domain`, `Section`, `Row`, `Op`, `Values`} **同步**交回插件，由它核对并落盘。几条必须守住的：**`pinned` 查询里裁掉编辑描述与行身份**——顶部那一行只用来瞄一眼，不摆可写入口，也别让每轮都发的请求变大；**域名、行身份与操作都来自客户端，插件只认磁盘上真有的域、只按自己的数据核对行**，绝不拿它们拼路径；**写一律走插件自己的 store 接口**（校验、原子写、目录指纹缓存、向量索引的哈希重算都在那条路上），不直接改文件；**编辑描述计入状态块的字节上限**（字段值可能与行里已有的文本重复），单块至多四个操作、单操作至多八个字段，HTTP 层限 64KB 请求体、十六个值、单值 8KB；核心在锁外调用，panic 转成一条错误而不是吞掉——界面要知道这次改动成没成。它是**人**的修正入口：不经模型、不进上下文、不落会话；growth 的「只在反思轮次里改自己」是模型侧的门禁，人在设置页的修改不受它约束（与「批准只在设置页」同一条理由）。现已接入 people、memory 的索引与日记、scene、belongings、growth、bookshelf、agenda、body_sense、presence、relationship、mood 与 health；其余块按同一契约逐个加即可，不必再动核心。
+
+30. **本轮否决**（`TurnVeto` / `WithTurnVeto` / `TurnVetoFrom` / `ErrTurnVetoed`，`internal/plugin/turnveto.go`）—— 发起方为本轮装一个否决回调，核心在可见域裁决之后、落任何东西之前问一次；判据由发起方自己定（要送的东西还对不对得上这一轮的可见域、这一轮该不该让开），核心不知道「生活事件」「投递范围」这些概念。按请求注入而不是放进 `InitContext`：否决只对这一轮成立，插件是进程级单实例，放进初始化环境就成了「所有轮次都归它管」。回调返回 true 时轮次返回 `ErrTurnVetoed`；回调自身 panic 时经 `safelyErr` 转成一条普通错误，同样叫停（不能因为发起方代码出错就绕过它声明的条件），但调用方不能用 `errors.Is(err, ErrTurnVetoed)` 把它当成「主动让开」。两种路径都没有模型调用、没有消息落盘、也没有轮次结束通知；发起方据此回滚为执行而做的状态变更、待办保持待处理。它与 `ErrTurnNotStarted` 分工不同：后者是「外部把这一轮拦下了」（预算、限额），处置由发起方决定；前者是「这一轮本来就不该发生」，发起方自己知道原因。核心在问完（或轮次入口）之后立刻把回调从 ctx 摘掉，空闲通知与后续回调另起的轮次不会继承上一轮的投递条件。
+
+31. **运行时就绪**（`InitContext.Ready`，`cmd/wen/runtime.go`）—— 一个在装配完成时关闭的 channel：依赖裁决与插件初始化都已完成、Agent 已发布。插件如果在 `Init` 里就开始消费外部输入（IM 长连接、定时器），应先等它再调用 `RunTurn` / `NewSession`，否则启动窗口里的消息会在插件状态尚未恢复、Agent 尚未就绪时被处理掉；确实无法等待的路径必须把 `ErrTurnNotStarted` 当作「这一轮没有发生」回滚，不能把失败记成完成。为 nil 表示没有这个信号（测试或独立使用），按已就绪处理；可用 `plugin.WaitReady` 等待。它是在「注册顺序不等于依赖顺序」之后暴露出来的：IM 通道没有依赖，在 `Register` 阶段就启动；`agenda` 依赖 `roleplay`，恢复忙碌状态要等 `Resolve`。没有这个信号，重启时扣留的消息会被提前放行并从 `held.json` 删除，而 Agent 还没就绪，那一轮失败后不会重新入队。
 
 任何插件都能用，核心不知道「记忆」「检索」「召回」「人格」「场景」「现场」「持有物」「人物」「日程」「关系」「心里话」「天气」「身体」「健康」「心情」「文风」「危险命令」「心跳」「定时」「技能」「QQ」「微信」「飞书」「Lark」「Telegram」或「更新」这回事。
 

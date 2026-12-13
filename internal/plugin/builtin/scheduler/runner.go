@@ -14,8 +14,13 @@ import (
 
 // loop 是调度循环：算出最近的到期时刻定时等待（30 秒兜底），到点把任务逐个派发出去。
 // 派发本身只改状态与起 goroutine，从不在本循环里执行任务。
-func (p *Plugin) loop(ctx context.Context) {
+func (p *Plugin) loop(ctx context.Context, ready <-chan struct{}) {
 	defer p.wg.Done()
+	// 重启时可能有早已到期的任务：等运行时装配完成再派发，否则会提前调用
+	// NewSession，而 Agent 尚未发布，任务只能拿到 ErrTurnNotStarted。
+	if !plugin.WaitReady(ctx, ready) {
+		return
+	}
 	for {
 		wait := p.untilNext()
 		timer := time.NewTimer(wait)
@@ -26,6 +31,11 @@ func (p *Plugin) loop(ctx context.Context) {
 		case <-p.wake: // 任务表变了，重算
 			timer.Stop()
 		case <-timer.C:
+			// 取消与到点同时就绪时，select 可能选到定时器；不要再派发一轮
+			// 「已经在停」的任务。
+			if ctx.Err() != nil {
+				return
+			}
 			_ = p.dispatchDueAt(ctx, p.nowTime())
 		}
 	}
@@ -118,6 +128,11 @@ func stateOf(t *Task) taskState {
 // Done 再当作失败。手动模式同步执行，遇到「轮次未开始」或预算拦下就回滚当前项并
 // 向上返回；生产模式仍每个任务一个 goroutine。
 func (p *Plugin) dispatchDueAt(ctx context.Context, now time.Time) error {
+	// 已经取消（或超时）就什么都不做：派发会把一次性任务先标成「执行中」并置
+	// Done，随后轮次因取消没跑成，这条任务就再也不会补跑了。
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	p.mu.Lock()
 	due := make([]*Task, 0)
 	for _, t := range p.tasks {
@@ -129,6 +144,9 @@ func (p *Plugin) dispatchDueAt(ctx context.Context, now time.Time) error {
 	p.mu.Unlock()
 
 	for _, t := range due {
+		if err := ctx.Err(); err != nil {
+			return err // 取消发生在派发途中：后面的任务保持待处理
+		}
 		p.mu.Lock()
 		// 同一轮里前一项可能已经改过状态（例如 once 完成后表被重写），重新核对。
 		if !t.dueAt(now) {
@@ -251,6 +269,10 @@ func (p *Plugin) rollbackTask(t *Task, mark taskState, dispatched uint64, blocke
 // 会话忙时 once 任务限次重试，周期任务直接跳过（下个周期自然会来）。
 // 手动模式下不真睡重试：会话锁在上一轮返回时已释放，重试只会拖住时间线。
 //
+// 取消发生在轮次开始之前（查会话、忙等重试）时返回 ErrTurnNotStarted，让派发方
+// 把任务回滚成待处理；轮次已经开始后的取消不在这里回滚，避免停机后重做一次
+// 可能已经动过外部世界的任务。
+//
 // dispatched 是派发时拿到的那一轮序号：备注按轮次记进每轮备注表，显示取最新有结论
 // 的那一轮，重叠的旧轮次因此既不会把新轮次的结论盖掉，也不会因为新轮次没跑成而
 // 连自己的结论都留不下（见 setNoteForRound）。
@@ -265,11 +287,27 @@ func (p *Plugin) runTaskAt(ctx context.Context, t *Task, dispatched uint64, now 
 
 	p.mu.Lock()
 	runTurn, lang, manual := p.runTurn, p.lang, p.manual
+	timeout := p.runTimeout
 	p.mu.Unlock()
+	if timeout <= 0 {
+		timeout = defaultRunTimeout
+	}
 
 	for attempt := 0; ; attempt++ {
-		tctx, cancel := context.WithTimeout(ctx, runTimeout)
-		sid, e := p.pickSession()
+		// 取消已经发生：这一轮确定没有开始，返回 ErrTurnNotStarted 让派发方回滚。
+		// 不能在这里返回 nil，否则一次性任务会停在「执行中」，重启后不再补跑。
+		if ctx.Err() != nil {
+			return plugin.ErrTurnNotStarted
+		}
+		tctx, cancel := context.WithTimeout(ctx, timeout)
+		sid, e := p.pickSession(ctx, tctx)
+		// 两个 ctx 都要看：父上下文取消后，子上下文要等传播才关闭，只查 tctx 会
+		// 在那道窗口里继续往下走。查询失败也可能正是取消引起的，所以这排在查询
+		// 错误之前——按「找不到会话」处理会把一次没发生的任务留在「执行中」。
+		if ctx.Err() != nil || tctx.Err() != nil {
+			cancel()
+			return plugin.ErrTurnNotStarted
+		}
 		if e != nil {
 			cancel()
 			i18n.Logf(p.langOf(), "log.scheduler.no_session", "scheduler: 任务 %s 找不到可用会话: %v", t.ID, e)
@@ -304,7 +342,8 @@ func (p *Plugin) runTaskAt(ctx context.Context, t *Task, dispatched uint64, now 
 			select {
 			case <-time.After(busyRetryEvery):
 			case <-ctx.Done():
-				return nil
+				// 重试还没开始就停了：本轮同样没有发生，交给派发方回滚。
+				return plugin.ErrTurnNotStarted
 			}
 		default:
 			if ctx.Err() != nil {
@@ -388,7 +427,7 @@ func latestRoundNote(t *Task) string {
 
 // pickSession 把任务落在最近活跃的会话上，一个都没有时新建。
 // 判定规则见 SessionQuery.LastActive，与心跳插件共用同一份。
-func (p *Plugin) pickSession() (string, error) {
+func (p *Plugin) pickSession(ctx, tctx context.Context) (string, error) {
 	p.mu.Lock()
 	sessions, newSession := p.sessions, p.newSession
 	p.mu.Unlock()
@@ -402,6 +441,15 @@ func (p *Plugin) pickSession() (string, error) {
 	}
 	if newSession == nil {
 		return "", errors.New("没有会话且当前环境不支持新建")
+	}
+	// 查询期间可能已经取消：新建会话是会有副作用的动作，停止后不该再建一个
+	// 永远没人用的空会话。父上下文先关、子上下文后关，两者都要看——取消由调用方
+	// 按「轮次没有发生」处理。
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
+	if err := tctx.Err(); err != nil {
+		return "", err
 	}
 	return newSession()
 }

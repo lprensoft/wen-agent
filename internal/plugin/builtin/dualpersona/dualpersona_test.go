@@ -324,14 +324,28 @@ func TestDeclaredDependenciesAndConflicts(t *testing.T) {
 	}
 }
 
+// stubPlugin 只提供一个名字，用来满足依赖方在 Resolve 之前的注册。
+type stubPlugin struct{ name string }
+
+func (p stubPlugin) Name() string                                  { return p.name }
+func (p stubPlugin) Description() string                           { return "" }
+func (p stubPlugin) Init(plugin.InitContext, map[string]any) error { return nil }
+func (p stubPlugin) SystemPrompt() string                          { return "" }
+func (p stubPlugin) Tools() []plugin.Tool                          { return nil }
+
 func TestScopeSurvivesManagerValidation(t *testing.T) {
 	// 标签会被拼进持久化目录，核心按插件名的字符集校验，不合规的会被整条作废。
 	// 走一遍真实的 Manager 裁决链路，确认本插件给出的标签能过关。
 	m := plugin.NewManager(plugin.InitContext{StateDir: t.TempDir()}, "")
-	// 配置必须经 PluginConfig 传入：Register 会用它重新 Init，此处直接建的实例会被覆盖
+	// 依赖方在依赖就绪前不会在 Register 里 Init，补上 roleplay 再统一 Resolve。
+	if err := m.Register(stubPlugin{name: "roleplay"}, plugin.PluginConfig{Enabled: true}); err != nil {
+		t.Fatal(err)
+	}
+	// 配置必须经 PluginConfig 传入：Resolve 会用它 Init，此处直接建的实例会被覆盖
 	if err := m.Register(New(), plugin.PluginConfig{Enabled: true, Config: defaultCfg()}); err != nil {
 		t.Fatal(err)
 	}
+	m.Resolve()
 
 	sc := m.DecideScope(context.Background(), plugin.TurnEvent{SessionID: "s1", UserInput: "你好"})
 	if sc.Write != personaOuter {

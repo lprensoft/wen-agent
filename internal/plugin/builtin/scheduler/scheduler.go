@@ -19,14 +19,14 @@ import (
 
 // 常量集中在此，便于对照行为。
 const (
-	taskPrefixZH   = "【定时任务】" // 任务内容作为轮次输入时的前缀，让模型知道这不是用户现场消息
-	runTimeout     = 15 * time.Minute
-	busyRetryEvery = time.Minute // once 任务撞上会话忙时的重试间隔
-	busyRetryMax   = 5
-	doneKeep       = 24 * time.Hour // 已完成任务保留时长，供 list_tasks 查看
-	missedOnceMax  = 24 * time.Hour // 宕机期间错过的 once 任务：不超过该时长则补跑，否则标记过期
-	pollFallback   = 30 * time.Second
-	maxTasks       = 200 // 防失控上限：超过后拒绝新建
+	taskPrefixZH      = "【定时任务】" // 任务内容作为轮次输入时的前缀，让模型知道这不是用户现场消息
+	defaultRunTimeout = 15 * time.Minute
+	busyRetryEvery    = time.Minute // once 任务撞上会话忙时的重试间隔
+	busyRetryMax      = 5
+	doneKeep          = 24 * time.Hour // 已完成任务保留时长，供 list_tasks 查看
+	missedOnceMax     = 24 * time.Hour // 宕机期间错过的 once 任务：不超过该时长则补跑，否则标记过期
+	pollFallback      = 30 * time.Second
+	maxTasks          = 200 // 防失控上限：超过后拒绝新建
 )
 
 // Plugin 是定时任务插件。有状态：Init 可被反复调用，字段由 mu 保护。
@@ -44,6 +44,9 @@ type Plugin struct {
 	runTurn    plugin.RunTurnFunc
 	newSession plugin.NewSessionFunc
 	sessions   plugin.SessionQuery // 只读：挑选最近活跃会话
+	// runTimeout 是单个任务（含查询会话）的执行上限。做成字段是为了测试能缩短，
+	// 生产固定为 defaultRunTimeout。
+	runTimeout time.Duration
 
 	tasks []*Task
 	// dispatchSeq 是进程内的派发序号：每次派发自增一次并写进那个任务的 runSeq。
@@ -61,7 +64,7 @@ type Plugin struct {
 	wake   chan struct{}
 }
 
-func New() *Plugin { return &Plugin{} }
+func New() *Plugin { return &Plugin{runTimeout: defaultRunTimeout} }
 
 // nowTime 返回调度器视角的「现在」：注入钟优先，否则系统时间。
 func (p *Plugin) nowTime() time.Time {
@@ -149,7 +152,7 @@ func (p *Plugin) Init(ictx plugin.InitContext, _ map[string]any) error {
 		return nil // 手动时间线：不启循环，RunBackground 显式驱动
 	}
 	p.wg.Add(1)
-	go p.loop(ctx)
+	go p.loop(ctx, ictx.Ready)
 	return nil
 }
 

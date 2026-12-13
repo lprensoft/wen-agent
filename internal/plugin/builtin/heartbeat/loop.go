@@ -18,8 +18,13 @@ import (
 // loop 是心跳插件唯一的常驻 goroutine：按当前间隔发心跳、按固定周期做空闲衰减。
 // 下一次心跳时刻始终按「上次心跳 + 当前间隔」推算，衰减 tick 与间隔调整都不会
 // 重置倒计时——否则每 15 分钟一次的衰减检查会让更长的心跳间隔永远走不完。
-func (p *Plugin) loop(ctx context.Context) {
+func (p *Plugin) loop(ctx context.Context, ready <-chan struct{}) {
 	defer p.wg.Done()
+	// 等运行时装配完成再开始调度：重启时可能一醒来就对着「早就到期」的状态跑
+	// 睡着整理或心跳，而 Agent 尚未发布，轮次只会拿到 ErrTurnNotStarted。
+	if !plugin.WaitReady(ctx, ready) {
+		return
+	}
 	decay := time.NewTicker(decayEvery)
 	defer decay.Stop()
 

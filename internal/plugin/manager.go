@@ -331,21 +331,34 @@ func (m *Manager) register(p Plugin, cfg PluginConfig, source string) error {
 	if e.enabled && m.suppressed != nil && m.suppressed(p) {
 		e.enabled, e.forcedOff = false, true
 	}
-	if e.enabled && !m.noInit {
-		if err := p.Init(m.initCtxFor(name), e.cfg); err != nil {
-			e.enabled = false
-			e.initError = err.Error()
-			i18n.Logf(m.lang(), "log.plugin.init_failed", "插件 %q 初始化失败，保持禁用: %v", name, err)
+	// 依赖未就绪（还没注册、被关掉，或依赖自己还在等 Init）时先不 Init：
+	// 初始化会产生副作用（连平台、起后台循环），而 register 是按顺序逐个进行的，
+	// 依赖方先于被依赖方注册是常态。这类插件留给 Resolve 在全部注册完成后统一裁决。
+	if e.enabled && !m.noInit && m.depsReadyLocked(name) {
+		if err := m.initLocked(name, e); err != nil {
 			// 只写诊断，不写 plugins.state.json：失败不能让「想开」被持久化成「关」，
 			// 否则下次启动就不再重试了。
-			m.saveDiagnosticsLocked()
-		} else {
-			e.inited = true
-			if e.initError != "" {
-				e.initError = ""
-				m.saveDiagnosticsLocked()
-			}
+			i18n.Logf(m.lang(), "log.plugin.init_failed", "插件 %q 初始化失败，保持禁用: %v", name, err)
 		}
+	}
+	return nil
+}
+
+// initLocked 调用插件 Init 并更新启用状态与诊断。调用方须持 m.mu。
+//
+// 失败时把 enabled 置 false，但保留 wanted：这一次没起来不等于用户关了它，
+// 下一次启动还要重试。依赖造成的强制关闭不走这里（见 Resolve）。
+func (m *Manager) initLocked(name string, e *entry) error {
+	if err := e.plugin.Init(m.initCtxFor(name), e.cfg); err != nil {
+		e.enabled = false
+		e.initError = err.Error()
+		m.saveDiagnosticsLocked()
+		return err
+	}
+	e.inited = true
+	if e.initError != "" {
+		e.initError = ""
+		m.saveDiagnosticsLocked()
 	}
 	return nil
 }
@@ -371,18 +384,10 @@ func (m *Manager) SetEnabled(name string, on bool) error {
 		// 用户明确点了开：先记下意图，初始化失败也要留着，下一次启动继续试。
 		e.wanted = true
 		if !e.inited && !m.noInit {
-			if err := e.plugin.Init(m.initCtxFor(name), e.cfg); err != nil {
-				e.enabled = false
-				e.initError = err.Error()
-				m.saveDiagnosticsLocked()
+			if err := m.initLocked(name, e); err != nil {
 				m.saveStateLocked()
 				m.mu.Unlock()
 				return fmt.Errorf("插件 %q 初始化失败: %w", name, err)
-			}
-			e.inited = true
-			if e.initError != "" {
-				e.initError = ""
-				m.saveDiagnosticsLocked()
 			}
 		}
 	} else {

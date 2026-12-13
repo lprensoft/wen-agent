@@ -579,7 +579,7 @@ func (p *Plugin) Init(ictx plugin.InitContext, cfg map[string]any) error {
 		return nil
 	}
 	p.wg.Add(1)
-	go p.loop(p.ctx)
+	go p.loop(p.ctx, ictx.Ready)
 	// 公告板来了新理由就叫醒循环重算下一拍。锁序恒为 p.mu → cue 内部锁
 	// （Post 的回调在 cue 锁外发起），不成环
 	cue.SetNotify(p.onCue)

@@ -129,6 +129,33 @@ func TestHeldMessagesSurviveRestart(t *testing.T) {
 	}
 }
 
+// 重启时先不放行扣着的消息：agenda 的忙碌状态尚未恢复，Agent 也还没就绪。
+// 提前放行会把消息从 held.json 删除，而那一轮失败后不会重新入队。
+func TestHeldMessagesWaitForReady(t *testing.T) {
+	dir := t.TempDir()
+	h := &holder{path: filepath.Join(dir, "held.json"), users: map[string][]heldMsg{}, kick: make(chan struct{}, 1)}
+	h.users["u1"] = []heldMsg{{Msg: Message{UserID: "u1", Text: "在吗"}, Arrived: time.Now()}}
+	if err := h.saveLocked(); err != nil {
+		t.Fatal(err)
+	}
+
+	ready := make(chan struct{})
+	rec := newTurnRecorder()
+	holdingCore(t, rec, func(cfg *Config) {
+		cfg.StateDir = dir
+		cfg.Ready = ready
+	})
+	rec.expectNone(t, 150*time.Millisecond)
+	if _, err := os.Stat(filepath.Join(dir, "held.json")); err != nil {
+		t.Fatalf("未就绪时扣着的消息不该被删除：%v", err)
+	}
+
+	close(ready)
+	if got := rec.expect(t); got != "在吗" {
+		t.Errorf("就绪后应放行扣着的消息：%q", got)
+	}
+}
+
 func TestHeldTurnKnowsItIsLate(t *testing.T) {
 	held := make(chan context.Context, 1)
 	c, _ := newCore(t, func(ctx context.Context, _, _ string) (string, error) {

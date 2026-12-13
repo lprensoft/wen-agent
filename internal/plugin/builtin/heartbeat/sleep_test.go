@@ -177,6 +177,23 @@ func TestSleepCompactRetriesWhenBusy(t *testing.T) {
 	}
 }
 
+// 运行时尚未就绪（ErrTurnNotStarted）与会话忙一样：这一觉还没整理，必须重试，
+// 不能把 sleep_compacted 记成 true。
+func TestSleepCompactRetriesWhenRuntimeNotReady(t *testing.T) {
+	p, _, calls := sleepyPlugin(t, 0.6, plugin.ErrTurnNotStarted)
+	fallAsleep(t, p, sleepSettle+time.Minute)
+	p.sleepCompact(context.Background())
+	p.mu.Lock()
+	done, due := p.sleepCompacted, p.sleepCompactDueLocked()
+	p.mu.Unlock()
+	if len(*calls) != 1 || done {
+		t.Fatalf("未就绪不算整理过：calls=%v done=%v", *calls, done)
+	}
+	if left := time.Until(due); left < compactRetry-time.Minute || left > compactRetry {
+		t.Errorf("应当隔一阵再试：还剩 %v", left)
+	}
+}
+
 func TestSleepSurvivesRestart(t *testing.T) {
 	_, store := newInited(t, noTurn, nil)
 	ictx := plugin.InitContext{

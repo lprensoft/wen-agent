@@ -38,6 +38,8 @@ func TurnVetoFrom(ctx context.Context) TurnVetoFunc {
 }
 
 // Check 在发起方回调异常时也叫停轮次，避免绕过它声明的投递条件。
+// panic 经 safelyErr 转成一条普通错误，调用方不能用 errors.Is 把它当成
+// 主动让开（ErrTurnVetoed）。
 func (fn TurnVetoFunc) Check(lang, origin string, scope Scope) error {
 	return safelyErr(lang, origin, "TurnVeto", func() error {
 		if fn(scope) {

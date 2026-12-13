@@ -155,7 +155,9 @@ func (p *Plugin) sleepCompactAt(ctx context.Context, now time.Time) {
 		err := compact(cctx, sid)
 		cancel()
 		switch {
-		case errors.Is(err, plugin.ErrSessionBusy):
+		case errors.Is(err, plugin.ErrSessionBusy), errors.Is(err, plugin.ErrTurnNotStarted):
+			// 会话忙与「运行时还没就绪」都说明这一觉还没真正整理，安排重试；
+			// 尤其不能把 ErrTurnNotStarted 记成已整理，否则这一觉再也不会尝试。
 			done = false
 		case err != nil:
 			if ctx.Err() == nil { // 停止时的取消错误不值得记

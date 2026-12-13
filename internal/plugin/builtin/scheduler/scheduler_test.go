@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -41,6 +42,326 @@ func newInited(t *testing.T, runTurn plugin.RunTurnFunc) (*Plugin, *session.Stor
 }
 
 func noTurn(context.Context, string, string) (string, error) { return "", nil }
+
+// 调度循环要等运行时就绪：重启时到期任务不能提前 NewSession 或派发。
+func TestLoopWaitsForReady(t *testing.T) {
+	store, err := session.NewStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	ready := make(chan struct{})
+	ran := make(chan struct{}, 1)
+	var newSessions atomic.Int32
+	p := New()
+	ictx := plugin.InitContext{
+		StateDir: t.TempDir(), Sessions: store, Ready: ready,
+		RunTurn: func(context.Context, string, string) (string, error) {
+			ran <- struct{}{}
+			return "ok", nil
+		},
+		NewSession: func() (string, error) {
+			newSessions.Add(1)
+			m, err := store.Create()
+			return m.ID, err
+		},
+	}
+	if err := p.Init(ictx, nil); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(p.Stop)
+	p.mu.Lock()
+	p.tasks = append(p.tasks, &Task{
+		ID: "t1", Content: "到点了", Type: typeOnce,
+		At: time.Now().Add(-time.Minute), CreatedAt: time.Now(),
+	})
+	p.mu.Unlock()
+	p.wakeup()
+
+	select {
+	case <-ran:
+		t.Fatal("未就绪就派发了任务")
+	case <-time.After(150 * time.Millisecond):
+	}
+	if got := newSessions.Load(); got != 0 {
+		t.Fatalf("未就绪就建了 %d 个会话", got)
+	}
+
+	close(ready)
+	select {
+	case <-ran:
+	case <-time.After(3 * time.Second):
+		t.Fatal("就绪后应派发到期任务")
+	}
+	if newSessions.Load() == 0 {
+		t.Error("派发时应已建会话")
+	}
+}
+
+// 取消之后不再派发：一次性任务不能被先标成「执行中」再因取消没跑，
+// 否则重启后它已经被当作完成，再也不会补跑。
+func TestDispatchSkipsCanceledContext(t *testing.T) {
+	p, _ := newInited(t, noTurn)
+	now := time.Now()
+	task := &Task{
+		ID: "t1", Content: "到点了", Type: typeOnce,
+		At: now.Add(-time.Minute), CreatedAt: now,
+	}
+	p.mu.Lock()
+	p.tasks = []*Task{task}
+	p.mu.Unlock()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if err := p.dispatchDueAt(ctx, now); err == nil {
+		t.Fatal("已取消时派发应返回错误")
+	}
+
+	p.mu.Lock()
+	done, note := task.Done, task.Note
+	p.mu.Unlock()
+	if done || note != "" {
+		t.Errorf("取消后任务不该被标记：done=%v note=%q", done, note)
+	}
+}
+
+// cancelOnLastActive 在查询最近会话时取消上下文，模拟「派发后、轮次开始前」停止。
+type cancelOnLastActive struct{ cancel context.CancelFunc }
+
+func (s cancelOnLastActive) LastActive() (string, time.Time, error) {
+	s.cancel()
+	return "sess-1", time.Time{}, nil
+}
+func (cancelOnLastActive) LastInteraction() (time.Time, error) { return time.Time{}, nil }
+func (cancelOnLastActive) Exists(string) bool                  { return true }
+
+// cancelThenFail 取消上下文并让查询失败，模拟「取消引起的查询错误」。
+type cancelThenFail struct{ cancel context.CancelFunc }
+
+func (s cancelThenFail) LastActive() (string, time.Time, error) {
+	s.cancel()
+	return "", time.Time{}, errors.New("查询被取消")
+}
+func (cancelThenFail) LastInteraction() (time.Time, error) { return time.Time{}, nil }
+func (cancelThenFail) Exists(string) bool                  { return true }
+
+// 查询期间取消，同时查询失败：要先看取消，不能按「找不到会话」把任务留在完成态。
+func TestDispatchRollsBackWhenCanceledQueryFails(t *testing.T) {
+	p, _ := newInited(t, noTurn)
+	p.manual = true
+	now := time.Now()
+	task := &Task{
+		ID: "t1", Content: "到点了", Type: typeOnce,
+		At: now.Add(-time.Minute), CreatedAt: now,
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	p.mu.Lock()
+	p.tasks = []*Task{task}
+	p.sessions = cancelThenFail{cancel: cancel}
+	p.mu.Unlock()
+
+	if err := p.dispatchDueAt(ctx, now); !errors.Is(err, plugin.ErrTurnNotStarted) {
+		t.Fatalf("应返回 ErrTurnNotStarted，得到 %v", err)
+	}
+	p.mu.Lock()
+	done := task.Done
+	p.mu.Unlock()
+	if done {
+		t.Error("取消引起的查询失败不该把任务留在完成态")
+	}
+}
+
+// emptySessions 返回「没有现存会话」，逼 pickSession 走新建分支。
+type emptySessions struct{}
+
+func (emptySessions) LastActive() (string, time.Time, error) { return "", time.Time{}, nil }
+func (emptySessions) LastInteraction() (time.Time, error)    { return time.Time{}, nil }
+func (emptySessions) Exists(string) bool                     { return true }
+
+// 取消之后不再新建会话：任务回滚了，但空会话会留下。
+// 父上下文先取消、子上下文尚未传播关闭是并发停止时的窗口，必须单独覆盖。
+func TestPickSessionSkipsNewSessionAfterCancel(t *testing.T) {
+	cases := []struct {
+		name         string
+		cancelParent bool
+		cancelTask   bool
+	}{
+		{"父上下文先取消", true, false},
+		{"两个上下文都取消", true, true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			p, _ := newInited(t, noTurn)
+			created := 0
+			p.mu.Lock()
+			p.sessions = emptySessions{}
+			p.newSession = func() (string, error) {
+				created++
+				return "sess-1", nil
+			}
+			p.mu.Unlock()
+
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			if tc.cancelParent {
+				cancel()
+			}
+			tctx, tcancel := context.WithCancel(context.Background())
+			defer tcancel()
+			if tc.cancelTask {
+				tcancel()
+			}
+			if _, err := p.pickSession(ctx, tctx); err == nil {
+				t.Fatal("已取消时不该返回会话")
+			}
+			if created != 0 {
+				t.Errorf("已取消时仍新建了 %d 个会话", created)
+			}
+		})
+	}
+}
+
+// flipContext 的 Done 为 nil，取消只体现在 Err 上：用来模拟父上下文已取消、
+// 子上下文尚未收到传播的那道窗口。
+type flipContext struct {
+	context.Context
+	mu  sync.Mutex
+	err error
+}
+
+func (c *flipContext) Err() error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.err
+}
+
+func (c *flipContext) Done() <-chan struct{} { return nil }
+
+func (c *flipContext) cancel(err error) {
+	c.mu.Lock()
+	c.err = err
+	c.mu.Unlock()
+}
+
+type flipSessions struct{ ctx *flipContext }
+
+func (s flipSessions) LastActive() (string, time.Time, error) {
+	s.ctx.cancel(context.Canceled)
+	return "", time.Time{}, nil
+}
+func (flipSessions) LastInteraction() (time.Time, error) { return time.Time{}, nil }
+func (flipSessions) Exists(string) bool                  { return true }
+
+// 查询期间父上下文取消，但子上下文还没被传播关闭：不能再建会话或启动轮次。
+func TestRunTaskStopsWhenParentCanceledAfterQuery(t *testing.T) {
+	p, _ := newInited(t, noTurn)
+	parent := &flipContext{Context: context.Background()}
+	created, ran := 0, 0
+	p.mu.Lock()
+	p.sessions = flipSessions{ctx: parent}
+	p.newSession = func() (string, error) {
+		created++
+		return "sess-1", nil
+	}
+	p.runTurn = func(context.Context, string, string) (string, error) {
+		ran++
+		return "ok", nil
+	}
+	p.mu.Unlock()
+
+	task := &Task{ID: "t1", Content: "到点了", Type: typeOnce, At: time.Now(), CreatedAt: time.Now()}
+	if err := p.runTaskAt(parent, task, 1, time.Now()); !errors.Is(err, plugin.ErrTurnNotStarted) {
+		t.Fatalf("父上下文取消应按轮次未开始处理，得到 %v", err)
+	}
+	if created != 0 || ran != 0 {
+		t.Errorf("父上下文取消后仍建了 %d 个会话、跑了 %d 轮", created, ran)
+	}
+}
+
+// slowSessions 在查询会话上耗掉单次任务的时间预算。
+type slowSessions struct{ delay time.Duration }
+
+func (s slowSessions) LastActive() (string, time.Time, error) {
+	time.Sleep(s.delay)
+	return "", time.Time{}, nil
+}
+func (slowSessions) LastInteraction() (time.Time, error) { return time.Time{}, nil }
+func (slowSessions) Exists(string) bool                  { return true }
+
+// 查询会话耗尽单次任务超时：新建会话也一样要有副作用前的取消检查，
+// 否则任务虽然回滚了，空会话已经落盘。
+func TestRunTaskTimeoutSkipsNewSession(t *testing.T) {
+	p, _ := newInited(t, noTurn)
+	created := 0
+	p.mu.Lock()
+	p.runTimeout = 20 * time.Millisecond
+	p.sessions = slowSessions{delay: 100 * time.Millisecond}
+	p.newSession = func() (string, error) {
+		created++
+		return "sess-1", nil
+	}
+	p.mu.Unlock()
+
+	task := &Task{ID: "t1", Content: "到点了", Type: typeOnce, At: time.Now(), CreatedAt: time.Now()}
+	if err := p.runTaskAt(context.Background(), task, 1, time.Now()); !errors.Is(err, plugin.ErrTurnNotStarted) {
+		t.Fatalf("超时应按轮次未开始处理，得到 %v", err)
+	}
+	if created != 0 {
+		t.Errorf("超时后仍新建了 %d 个会话", created)
+	}
+}
+
+// 查询会话期间取消：轮次确定没有开始，一次性任务要回滚，不能停在「执行中」。
+func TestDispatchRollsBackWhenCanceledWhilePickingSession(t *testing.T) {
+	p, _ := newInited(t, noTurn)
+	p.manual = true
+	now := time.Now()
+	task := &Task{
+		ID: "t1", Content: "到点了", Type: typeOnce,
+		At: now.Add(-time.Minute), CreatedAt: now,
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	p.mu.Lock()
+	p.tasks = []*Task{task}
+	p.sessions = cancelOnLastActive{cancel: cancel}
+	p.mu.Unlock()
+
+	if err := p.dispatchDueAt(ctx, now); !errors.Is(err, plugin.ErrTurnNotStarted) {
+		t.Fatalf("应返回 ErrTurnNotStarted，得到 %v", err)
+	}
+	p.mu.Lock()
+	done, note := task.Done, task.Note
+	p.mu.Unlock()
+	if done || note != "" {
+		t.Errorf("取消后任务不该保持完成：done=%v note=%q", done, note)
+	}
+}
+
+// 会话繁忙的等待期间取消：重试还没开始，同样按「这一轮没有发生」返回。
+func TestRunTaskReturnsNotStartedWhenBusyWaitCanceled(t *testing.T) {
+	p, store := newInited(t, noTurn)
+	meta, err := store.Create()
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = store.SetLastActive(meta.ID, time.Now())
+
+	ctx, cancel := context.WithCancel(context.Background())
+	p.mu.Lock()
+	p.manual = false
+	p.runTurn = func(context.Context, string, string) (string, error) {
+		return "", plugin.ErrSessionBusy
+	}
+	p.mu.Unlock()
+	go func() {
+		time.Sleep(20 * time.Millisecond) // 进入忙等之后再取消
+		cancel()
+	}()
+
+	task := &Task{ID: "t1", Content: "到点了", Type: typeOnce, At: time.Now(), CreatedAt: time.Now()}
+	if err := p.runTaskAt(ctx, task, 1, time.Now()); !errors.Is(err, plugin.ErrTurnNotStarted) {
+		t.Fatalf("忙等取消应返回 ErrTurnNotStarted，得到 %v", err)
+	}
+}
 
 func mustExec(t *testing.T, tool plugin.Tool, args string) string {
 	t.Helper()

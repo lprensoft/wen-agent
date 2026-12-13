@@ -115,6 +115,10 @@ func buildRuntime(cfg *config.Config, ov runtimeOverrides) (*runtime, error) {
 		plugins atomic.Pointer[plugin.Manager]
 		// budget 在本函数前段装配（要等账本）。闭包晚于它创建，读到的就是最终值。
 		budget *usage.Budget
+		// ready 在装配完成（插件全部 Init、Agent 已发布）后关闭，供在 Init 里就开始
+		// 消费外部输入的插件（IM 通道）等待。没有它，IM 通道会先于依赖方 agenda 起来，
+		// 在忙碌状态尚未恢复、Agent 尚未就绪时处理扣留的消息。
+		ready = make(chan struct{})
 	)
 	store, err := session.NewStore(sessionDir)
 	if err != nil {
@@ -165,6 +169,7 @@ func buildRuntime(cfg *config.Config, ov runtimeOverrides) (*runtime, error) {
 	ictx := plugin.InitContext{
 		Workdir:    workdir,
 		Lang:       lang,
+		Ready:      ready,
 		Sessions:   store,
 		SessionDir: sessionDir,
 		Clock:      ov.Clock,
@@ -296,6 +301,8 @@ func buildRuntime(cfg *config.Config, ov runtimeOverrides) (*runtime, error) {
 	// 的就是它。先配置后发布是「内容完整」的保证，原子指针是「读得到完整内容」的
 	// 保证——普通赋值在这两者之间还有一处数据竞争。
 	ag.Store(configured)
+	// 插件全部初始化、Agent 已可读，此时才让 IM 通道开始消费消息。
+	close(ready)
 	return &runtime{
 		cfg: cfg, workdir: workdir, store: store, plugins: mgr,
 		models: models, current: cur, agent: configured,
