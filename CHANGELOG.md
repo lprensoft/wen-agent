@@ -9,6 +9,92 @@ updates are not recorded here; they live in the commit history. Each release wri
 all Chinese sections first, then all English sections; earlier releases are Chinese
 only and are not being backfilled.
 
+## [v1.7.0] - 2026-12-13
+
+### 新增
+
+- 新增 `life_event` 插件（默认关闭）：按间隔与概率给角色的一天加入外部事件，间隔、概率与每日上限可配
+- 生活事件会避开夜里、忙碌与正在对话的时段，错过的顺延到下一个空档
+- 角色可以当场回应事件，也可以把它留作下一次主动开口的理由
+- 新增 `wen doctor`：检查配置、模型、目录、日志、端口、访问控制与插件
+- 服务日志按天写入 `<配置目录>/logs/`，保留 14 天，终端仍输出同一份
+- 心跳首次启用后约 5 分钟先醒一次，不再等满一个完整间隔
+- 插件新建的会话在侧栏标为「后台」
+- 插件初始化失败的原因会显示在设置页与 `wen doctor`，重启后仍保留
+- 关掉插件开关即可取消下次启动的自动重试
+- `wen status` 增加日志目录一行
+
+### 变更
+
+- 心跳提示词在必要时补充「距上次心跳」
+- 记忆提炼与按日时间线把后台轮次按角色独白计入
+- 成长注入的变化会带上依据与「为什么还是我」
+- 工具失败后可按回执提示用原参数重试
+- `exec_command` 的非零退出与超时明确报告为失败
+- 插件初始化失败不再等同于「用户关闭」
+
+### 修复
+
+- 重启时扣留的 IM 消息不再提前放行或丢失
+- 重启时到期的心跳与定时任务等到运行时就绪再执行
+- 定时任务在停止、取消或查询超时时回滚为待处理，不再误标完成
+- 插件依赖未满足时不再先初始化再强制关闭
+- 被依赖强制关闭的插件会真正停止后台活动
+- 生活事件不会越过人格可见域，跨日计数与重启投递不再丢失待办
+- 远程 IM 对话结束后心跳不再提前触发，首拍与倒计时状态在重启后保持
+- `wen doctor` 正确区分 IPv4/IPv6 回环与旧版运行登记
+- 日志保留按日期判断，边界日不再被误删
+- 插件诊断不会被一次初始化失败改写成「用户关闭」
+- 工具护栏只在执行成功后记「已经做过」，失败后不再误拦同参重试
+- 成长反思的到期时间不再被推迟一天
+
+### 安全
+
+- 会话、记忆、附件与归档的权限收紧为 0700/0600，并迁移已有文件
+
+---
+
+### Added
+
+- New `life_event` plugin (off by default): adds outside events to the character's day at a configurable interval, chance and daily cap
+- Life events skip nighttime, busy periods and active conversations; missed ones wait for the next opening
+- The character can respond to an event in the moment or keep it as a reason to speak up later
+- New `wen doctor`: checks configuration, models, directories, logs, port, access control and plugins
+- Service logs are written daily under `<config dir>/logs/` and kept for 14 days; the terminal shows the same output
+- A newly enabled heartbeat wakes once after about five minutes instead of waiting a full interval
+- Sessions created by plugins are marked "background" in the sidebar
+- Plugin initialisation failures are shown in Settings and `wen doctor` and survive restarts
+- Turning a plugin switch off cancels the automatic retry on the next start
+- `wen status` adds a line for the log directory
+
+### Changed
+
+- The heartbeat prompt adds time since the last heartbeat when relevant
+- Memory extraction and the daily timeline count background turns as the character's own monologue
+- Growth entries in the prompt carry their basis and why the character is still the same person
+- A failed tool call can be retried with the same arguments when its receipt says so
+- `exec_command` reports non-zero exits and timeouts as failures
+- A plugin that failed to initialise is no longer treated as switched off by the user
+
+### Fixed
+
+- Held IM messages are no longer released early or lost on restart
+- Heartbeats and scheduled tasks due at startup wait for the runtime to be ready
+- Scheduled tasks roll back to pending on stop, cancellation or a query timeout instead of being marked done
+- Plugins with unmet dependencies are no longer initialised before being forced off
+- Plugins forced off by dependencies now stop their background activity
+- Life events stay within persona visibility; day rollover and restart delivery no longer lose pending events
+- Heartbeat no longer fires early after a remote IM conversation, and first-beat and countdown state survive restarts
+- `wen doctor` distinguishes IPv4/IPv6 loopback and old runtime registrations correctly
+- Log retention compares dates, so the boundary day is no longer removed by mistake
+- A single initialisation failure no longer rewrites the plugin diagnostic as "switched off by the user"
+- The tool guard records "already done" only after success, so failed calls can retry with the same arguments
+- Growth reflection is no longer delayed by a day
+
+### Security
+
+- Sessions, memory, attachments and archives are tightened to 0700/0600, with existing files migrated
+
 ## [v1.6.0] - 2026-12-04
 
 ### 新增
