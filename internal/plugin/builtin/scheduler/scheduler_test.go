@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -190,11 +191,94 @@ func TestPickSessionSkipsNewSessionAfterCancel(t *testing.T) {
 
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	if _, err := p.pickSession(ctx); err == nil {
+	tctx, tcancel := context.WithCancel(context.Background())
+	defer tcancel()
+	if _, err := p.pickSession(ctx, tctx); err == nil {
 		t.Fatal("已取消时不该返回会话")
 	}
 	if created != 0 {
 		t.Errorf("已取消时仍新建了 %d 个会话", created)
+	}
+}
+
+// 父上下文先取消、子上下文尚未传播关闭：新建会话前必须看父上下文。
+func TestPickSessionSkipsNewSessionWhenParentCanceled(t *testing.T) {
+	p, _ := newInited(t, noTurn)
+	created := 0
+	p.mu.Lock()
+	p.sessions = emptySessions{}
+	p.newSession = func() (string, error) {
+		created++
+		return "sess-1", nil
+	}
+	p.mu.Unlock()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	tctx, tcancel := context.WithCancel(context.Background())
+	defer tcancel()
+	if _, err := p.pickSession(ctx, tctx); err == nil {
+		t.Fatal("父上下文已取消时不该返回会话")
+	}
+	if created != 0 {
+		t.Errorf("父上下文已取消时仍新建了 %d 个会话", created)
+	}
+}
+
+// flipContext 的 Done 为 nil，取消只体现在 Err 上：用来模拟父上下文已取消、
+// 子上下文尚未收到传播的那道窗口。
+type flipContext struct {
+	context.Context
+	mu  sync.Mutex
+	err error
+}
+
+func (c *flipContext) Err() error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.err
+}
+
+func (c *flipContext) Done() <-chan struct{} { return nil }
+
+func (c *flipContext) cancel(err error) {
+	c.mu.Lock()
+	c.err = err
+	c.mu.Unlock()
+}
+
+type flipSessions struct{ ctx *flipContext }
+
+func (s flipSessions) LastActive() (string, time.Time, error) {
+	s.ctx.cancel(context.Canceled)
+	return "", time.Time{}, nil
+}
+func (flipSessions) LastInteraction() (time.Time, error) { return time.Time{}, nil }
+func (flipSessions) Exists(string) bool                  { return true }
+
+// 查询期间父上下文取消，但子上下文还没被传播关闭：不能再建会话或启动轮次。
+func TestRunTaskStopsWhenParentCanceledAfterQuery(t *testing.T) {
+	p, _ := newInited(t, noTurn)
+	parent := &flipContext{Context: context.Background()}
+	created, ran := 0, 0
+	p.mu.Lock()
+	p.sessions = flipSessions{ctx: parent}
+	p.newSession = func() (string, error) {
+		created++
+		return "sess-1", nil
+	}
+	p.runTurn = func(context.Context, string, string) (string, error) {
+		ran++
+		return "ok", nil
+	}
+	p.mu.Unlock()
+
+	task := &Task{ID: "t1", Content: "到点了", Type: typeOnce, At: time.Now(), CreatedAt: time.Now()}
+	if err := p.runTaskAt(parent, task, 1, time.Now()); !errors.Is(err, plugin.ErrTurnNotStarted) {
+		t.Fatalf("父上下文取消应按轮次未开始处理，得到 %v", err)
+	}
+	if created != 0 || ran != 0 {
+		t.Errorf("父上下文取消后仍建了 %d 个会话、跑了 %d 轮", created, ran)
 	}
 }
 

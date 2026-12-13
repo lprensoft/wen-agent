@@ -300,11 +300,11 @@ func (p *Plugin) runTaskAt(ctx context.Context, t *Task, dispatched uint64, now 
 			return plugin.ErrTurnNotStarted
 		}
 		tctx, cancel := context.WithTimeout(ctx, timeout)
-		sid, e := p.pickSession(tctx)
-		// 先看这次尝试自己的 ctx：查询期间父上下文被取消，或查询耗尽了单次任务的
-		// 超时，都说明轮次还没开始。这要排在查询错误之前——查询失败可能正是取消
-		// 引起的，按「找不到会话」处理会把一次没发生的任务留在「执行中」。
-		if err := tctx.Err(); err != nil {
+		sid, e := p.pickSession(ctx, tctx)
+		// 两个 ctx 都要看：父上下文取消后，子上下文要等传播才关闭，只查 tctx 会
+		// 在那道窗口里继续往下走。查询失败也可能正是取消引起的，所以这排在查询
+		// 错误之前——按「找不到会话」处理会把一次没发生的任务留在「执行中」。
+		if ctx.Err() != nil || tctx.Err() != nil {
 			cancel()
 			return plugin.ErrTurnNotStarted
 		}
@@ -427,7 +427,7 @@ func latestRoundNote(t *Task) string {
 
 // pickSession 把任务落在最近活跃的会话上，一个都没有时新建。
 // 判定规则见 SessionQuery.LastActive，与心跳插件共用同一份。
-func (p *Plugin) pickSession(ctx context.Context) (string, error) {
+func (p *Plugin) pickSession(ctx, tctx context.Context) (string, error) {
 	p.mu.Lock()
 	sessions, newSession := p.sessions, p.newSession
 	p.mu.Unlock()
@@ -443,8 +443,12 @@ func (p *Plugin) pickSession(ctx context.Context) (string, error) {
 		return "", errors.New("没有会话且当前环境不支持新建")
 	}
 	// 查询期间可能已经取消：新建会话是会有副作用的动作，停止后不该再建一个
-	// 永远没人用的空会话。取消由调用方按「轮次没有发生」处理。
+	// 永远没人用的空会话。父上下文先关、子上下文后关，两者都要看——取消由调用方
+	// 按「轮次没有发生」处理。
 	if err := ctx.Err(); err != nil {
+		return "", err
+	}
+	if err := tctx.Err(); err != nil {
 		return "", err
 	}
 	return newSession()
