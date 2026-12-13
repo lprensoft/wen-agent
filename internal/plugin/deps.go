@@ -156,7 +156,7 @@ func (m *Manager) Resolve() {
 	if cycles := m.cyclesLocked(); len(cycles) > 0 {
 		i18n.Logf(m.lang(), "log.plugin.dep_cycle", "警告: 插件依赖成环，涉及 %s，这些插件将保持禁用", joinNames(m.lang(), cycles))
 	}
-	var toStop []Stoppable
+	var toStop []named[Stoppable]
 	for {
 		changed := false
 
@@ -171,7 +171,7 @@ func (m *Manager) Resolve() {
 				e.forcedOff = true
 				if e.inited {
 					if s, ok := e.plugin.(Stoppable); ok {
-						toStop = append(toStop, s)
+						toStop = append(toStop, named[Stoppable]{name: name, impl: s})
 						e.inited = false
 					}
 				}
@@ -209,8 +209,10 @@ func (m *Manager) Resolve() {
 	}
 	m.mu.Unlock()
 
+	// 与其它插件回调一样逐个兜住 panic：一个插件的 Stop 出错不能拦住后面的插件
+	// 停下来。名字在这里只用于把那行日志指到出事的插件上。
 	for _, s := range toStop {
-		s.Stop()
+		safely(m.lang(), s.name, "Stop", s.impl.Stop)
 	}
 }
 

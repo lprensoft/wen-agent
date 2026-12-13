@@ -96,6 +96,10 @@ type Config struct {
 	ConfirmTimeout time.Duration
 	TurnTimeout    time.Duration // 0 表示用 DefaultTurnTimeout
 	QueueSize      int           // 0 表示用 DefaultQueueSize
+	// Ready 在运行时装配完成后关闭（插件已按依赖初始化、Agent 已发布）。通道在它
+	// 关闭之前不处理消息、不放行扣留的消息：否则会撞上插件状态尚未恢复、Agent
+	// 尚未就绪的启动窗口。为 nil 表示没有这个信号（测试或独立使用）。
+	Ready <-chan struct{}
 
 	ShowThinking bool
 	ShowTools    bool
@@ -251,6 +255,20 @@ func (c *Core) Running() bool {
 	return c.cancel != nil
 }
 
+// waitReady 等到运行时装配完成。Ready 为 nil 表示没有这个信号，立刻放行；
+// ctx 结束说明通道正在停，返回 false 让调用方退出而不是继续消费。
+func (c *Core) waitReady(ctx context.Context) bool {
+	if c.cfg.Ready == nil {
+		return true
+	}
+	select {
+	case <-c.cfg.Ready:
+		return true
+	case <-ctx.Done():
+		return false
+	}
+}
+
 // UsersFor 反查绑定到某会话的全部用户：后台轮次落在该会话上时要推给他们。
 func (c *Core) UsersFor(sessionID string) []string { return c.binding.UsersFor(sessionID) }
 
@@ -291,6 +309,11 @@ func (c *Core) SessionFor(userID string) (string, error) {
 // /apply 与 /deny 不能进队列：worker 此刻正阻塞在等确认上，排队就是自锁。
 func (c *Core) Handle(ctx context.Context, msg Message) {
 	if msg.UserID == "" {
+		return
+	}
+	// 启动窗口里先不消费：插件状态（如 agenda 的忙碌恢复）与 Agent 都还没就绪。
+	// 这里等一等而不是丢弃——通道的读循环只是晚几毫秒继续，消息本身不会丢。
+	if !c.waitReady(ctx) {
 		return
 	}
 	if c.dedup.IsDuplicate(msg.DedupID) {

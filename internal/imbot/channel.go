@@ -108,6 +108,7 @@ func NewCore(opts CoreOptions) (*Core, error) {
 		CommandDisplay: opts.CommandDisplay,
 		StateDir:       opts.Ctx.StateDir,
 		ConfirmTimeout: ConfirmTimeout(opts.Cfg),
+		Ready:          opts.Ctx.Ready,
 		ShowThinking:   plugin.CfgBool(opts.Cfg, keyShowThinking, false),
 		ShowTools:      plugin.CfgBool(opts.Cfg, keyShowTools, false),
 		PushNotices:    plugin.CfgBool(opts.Cfg, keyPushNotices, false),

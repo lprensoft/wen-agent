@@ -251,12 +251,38 @@ func TestResolveStopsForceOffPlugin(t *testing.T) {
 	}
 }
 
+// Stop 的 panic 要被隔离：一个插件出错不能拦住后面的插件停下来。
+func TestResolveStopPanicIsolated(t *testing.T) {
+	m := NewManager(InitContext{}, "")
+	base := &fakePlugin{name: "base"}
+	bad := &stoppableDep{name: "bad", requires: []string{"base"}, panicOnStop: true}
+	good := &stoppableDep{name: "good", requires: []string{"base"}}
+	for _, p := range []Plugin{base, bad, good} {
+		if err := m.Register(p, PluginConfig{Enabled: true}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if bad.stops != 0 || good.stops != 0 {
+		t.Fatal("此时还没有被强制关闭")
+	}
+
+	m.mu.Lock()
+	m.entries["base"].enabled = false
+	m.mu.Unlock()
+
+	m.Resolve()
+	if bad.stops != 1 || good.stops != 1 {
+		t.Errorf("两个插件都应被 Stop，stops = bad:%d good:%d", bad.stops, good.stops)
+	}
+}
+
 // stoppableDep 是同时声明依赖与 Stop 的测试插件。
 type stoppableDep struct {
-	name     string
-	requires []string
-	inits    int
-	stops    int
+	name        string
+	requires    []string
+	inits       int
+	stops       int
+	panicOnStop bool
 }
 
 func (p *stoppableDep) Name() string        { return p.name }
@@ -268,7 +294,12 @@ func (p *stoppableDep) Init(InitContext, map[string]any) error {
 func (p *stoppableDep) SystemPrompt() string { return "" }
 func (p *stoppableDep) Tools() []Tool        { return nil }
 func (p *stoppableDep) Requires() []string   { return p.requires }
-func (p *stoppableDep) Stop()                { p.stops++ }
+func (p *stoppableDep) Stop() {
+	p.stops++
+	if p.panicOnStop {
+		panic("boom")
+	}
+}
 
 // 离线模式不初始化，但强制关闭仍要沿依赖链迭代到稳定（依赖方可能排在前面）。
 func TestResolveTransitiveInNoInitMode(t *testing.T) {

@@ -319,6 +319,12 @@ func heldMessages(batch []heldMsg) []Message {
 // holdLoop 是扣留的唯一放行者：到点、公告板变化、新消息扣下时重算一遍。
 func (c *Core) holdLoop(ctx context.Context) {
 	defer c.wg.Done()
+	// 扣着的消息要等运行时装配完成再放行：agenda 的忙碌状态由它的 Init 恢复，
+	// 而依赖让它排在 IM 通道之后初始化；提前放行会把仍在「不回」期间的消息
+	// 从 held.json 里删掉，Agent 又还没就绪，那一轮失败后不会重新入队。
+	if !c.waitReady(ctx) {
+		return
+	}
 	for {
 		next := c.releaseDue(time.Now())
 		var (
