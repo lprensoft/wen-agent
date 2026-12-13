@@ -128,7 +128,7 @@ func (p *Plugin) nextBeatAt(now time.Time) (next time.Time, busySeen bool, busyU
 	// 执行之前，调度必须按「待重置到的时刻」算，否则仍会用旧起点算出一个已经过期
 	// 的下一拍，让循环在两步之间多跳一次。
 	base := p.lastBeat
-	if !p.pendingResetAt.IsZero() {
+	if p.pendingResetAt.After(base) {
 		base = p.pendingResetAt
 	}
 	next = base.Add(p.cur)

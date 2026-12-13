@@ -3,6 +3,7 @@ package main
 import (
 	"errors"
 	"fmt"
+	"net"
 	goruntime "runtime"
 	"syscall"
 	"testing"
@@ -34,12 +35,52 @@ func TestListeningConflict(t *testing.T) {
 	}
 }
 
-func TestListenerAddrPrefersBound(t *testing.T) {
-	if got := listenerAddr(runlock.Info{Addr: "localhost:1", BoundAddr: "127.0.0.1:1"}); got != "127.0.0.1:1" {
-		t.Errorf("listenerAddr = %q，应优先用实际绑定地址", got)
+func TestSameListenAddr(t *testing.T) {
+	cases := []struct {
+		a, b string
+		want bool
+	}{
+		{"[0:0:0:0:0:0:0:1]:80", "[::1]:80", true},
+		{"127.0.0.1:80", "[::1]:80", false},
+		{"127.0.0.1:80", "127.0.0.1:81", false},
+		{"0.0.0.0:80", "127.0.0.1:80", true},
+		{"localhost:80", "127.0.0.1:80", true},
 	}
-	if got := listenerAddr(runlock.Info{Addr: "127.0.0.1:1"}); got != "127.0.0.1:1" {
-		t.Errorf("旧登记 listenerAddr = %q，应回落到 Addr", got)
+	for _, c := range cases {
+		if got := sameListenAddr(c.a, c.b); got != c.want {
+			t.Errorf("sameListenAddr(%q, %q) = %v，want %v", c.a, c.b, got, c.want)
+		}
+	}
+}
+
+// 真实监听错误里要能拿到实际尝试的地址；否则 doctor 又只能猜。
+func TestListenAttemptAddrFromRealError(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Skipf("无法取得监听端口: %v", err)
+	}
+	addr := ln.Addr().String()
+	defer ln.Close()
+	if _, err := net.Listen("tcp", addr); err == nil {
+		t.Skip("同一地址还能再次监听，无法构造冲突错误")
+	} else if got := listenAttemptAddr(err); got == "" {
+		t.Fatalf("监听错误里没有实际尝试地址: %v", err)
+	} else if !sameListenAddr(got, addr) {
+		t.Errorf("尝试地址 = %q，与 %q 不是同一个监听", got, addr)
+	}
+}
+
+func TestListenerOwnsErrorUsesBoundAddr(t *testing.T) {
+	opErr := &net.OpError{
+		Op:   "listen",
+		Net:  "tcp",
+		Addr: &net.TCPAddr{IP: net.ParseIP("127.0.0.1"), Port: 80},
+	}
+	if !listenerOwnsError(opErr, runlock.Info{BoundAddr: "127.0.0.1:80"}, "localhost:80") {
+		t.Error("同地址的登记实例应被认领")
+	}
+	if listenerOwnsError(opErr, runlock.Info{BoundAddr: "[::1]:80"}, "localhost:80") {
+		t.Error("不同地址族不该被认领")
 	}
 }
 

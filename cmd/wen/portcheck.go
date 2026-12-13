@@ -69,12 +69,64 @@ func sameHost(a, b string) bool {
 	return fa == fb
 }
 
-// listenerAddr 优先用 net.Listen 实际绑定的地址；旧版登记没有它，回落到配置地址。
-func listenerAddr(info runlock.Info) string {
-	if info.BoundAddr != "" {
-		return info.BoundAddr
+// listenAttemptAddr 取出 net.Listen 失败时实际尝试绑定的地址。
+//
+// localhost 或展开形式的 IPv6 在配置里看不出最终地址族；OpError.Addr 是解析后的
+// 实际地址，用它和登记里的 BoundAddr 比较，不需要再单独做一次解析。
+func listenAttemptAddr(err error) string {
+	var op *net.OpError
+	if errors.As(err, &op) && op.Addr != nil {
+		return op.Addr.String()
 	}
-	return info.Addr
+	return ""
+}
+
+// listenerOwnsError 判断这次绑定失败能不能归到本目录的运行实例。
+// 新登记优先比较实际绑定地址；旧登记没有 BoundAddr，退回按配置地址与别名判断。
+func listenerOwnsError(err error, info runlock.Info, fallbackTarget string) bool {
+	tried := listenAttemptAddr(err)
+	if tried == "" {
+		tried = fallbackTarget
+	}
+	if info.BoundAddr == "" {
+		return listeningConflict(tried, info.Addr)
+	}
+	return sameListenAddr(tried, info.BoundAddr)
+}
+
+// sameListenAddr 比较两个实际监听地址：端口相等，IP 按解析后的值比较，
+// 这样 [0:0:0:0:0:0:0:1] 与 [::1] 是同一个地址，v4 与 v6 回环不会被混同。
+func sameListenAddr(a, b string) bool {
+	ah, ap, err := net.SplitHostPort(a)
+	if err != nil {
+		return false
+	}
+	bh, bp, err := net.SplitHostPort(b)
+	if err != nil || ap != bp {
+		return false
+	}
+	if ah == "" || bh == "" {
+		return true // 通配地址与任何同端口的本地地址冲突
+	}
+	aip, aok := parseBindIP(ah)
+	bip, bok := parseBindIP(bh)
+	if aok && bok {
+		if aip.IsUnspecified() || bip.IsUnspecified() {
+			return true
+		}
+		return aip.Equal(bip)
+	}
+	// 旧登记的 localhost 等非 IP 主机名，退回别名判断。
+	return sameHost(ah, bh)
+}
+
+func parseBindIP(h string) (net.IP, bool) {
+	h = strings.Trim(h, "[]")
+	if h == "" {
+		return nil, false
+	}
+	ip := net.ParseIP(h)
+	return ip, ip != nil
 }
 
 // ambiguousListener 判断登记地址的地址族是否确定。localhost 可能落到 v4 或 v6，

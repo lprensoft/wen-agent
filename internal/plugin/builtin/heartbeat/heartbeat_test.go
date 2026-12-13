@@ -1122,6 +1122,17 @@ func TestPendingResetDrivesScheduleBeforeIdle(t *testing.T) {
 	if want := now.Add(5 * time.Minute); !next.Equal(want) {
 		t.Errorf("待重置 + 重试的下一拍 = %v，want %v", next, want)
 	}
+
+	// 另一条真人轮次把 lastBeat 推得更晚时，不能用更早的待重置时间回拨。
+	p.mu.Lock()
+	p.lastBeat = now.Add(time.Minute)
+	p.pendingResetSession = "s"
+	p.pendingResetAt = now
+	p.mu.Unlock()
+	next, _, _, _ = p.nextBeatAt(now)
+	if want := now.Add(6 * time.Minute); !next.Equal(want) {
+		t.Errorf("并发真人轮次后下一拍 = %v，want %v", next, want)
+	}
 }
 
 // IM 真人轮次也要更新新鲜度、恢复基础间隔、解除旧暂停——这些不需要等会话解锁。
