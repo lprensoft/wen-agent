@@ -31,10 +31,14 @@ const (
 
 // Info 是运行中实例登记的信息。
 type Info struct {
-	PID     int    `json:"pid"`
-	Addr    string `json:"addr"` // 实际监听地址 host:port（可能与配置文件不同）
-	Version string `json:"version"`
-	Started string `json:"started"`
+	PID int `json:"pid"`
+	// Addr 是配置/探测用的 host:port（可能与配置文件不同），调用方用它连服务。
+	Addr string `json:"addr"`
+	// BoundAddr 是 net.Listen 实际绑定的地址（ln.Addr()），供诊断判断监听地址族。
+	// 旧版登记没有这个字段；需要区分 localhost 实际落到 v4 还是 v6 时只能降级处理。
+	BoundAddr string `json:"bound_addr,omitempty"`
+	Version   string `json:"version"`
+	Started   string `json:"started"`
 }
 
 // Path 返回登记文件的路径。

@@ -115,13 +115,18 @@ func runDoctor(args []string) error {
 		}
 		add(tr("cli.doctor.port", "监听端口"), doctorOK, detail)
 	} else if info, state := runlock.ReadState(cfg.BaseDir); state != runlock.StateNone &&
-		addrInUse(err) && listeningConflict(addr, info.Addr) {
+		addrInUse(err) && listeningConflict(addr, listenerAddr(info)) {
 		// 只认本地运行登记与进程身份，不做 HTTP 探活：doctor 的承诺是不发网络请求。
 		// 同端口但不同地址不算冲突（例如登记在 127.0.0.1，配置改成了本机不存在的地址）。
-		if state == runlock.StateRunning {
+		switch {
+		case state == runlock.StateRunning && !ambiguousListener(addr) &&
+			(info.BoundAddr != "" || !ambiguousListener(info.Addr)):
 			add(tr("cli.doctor.port", "监听端口"), doctorOK,
 				trf("cli.doctor.port_running", "%s（由正在运行的实例占用）", info.Addr))
-		} else {
+		case ambiguousListener(addr) || (info.BoundAddr == "" && ambiguousListener(info.Addr)):
+			add(tr("cli.doctor.port", "监听端口"), doctorWarn,
+				trf("cli.doctor.port_ambiguous", "%s 被占用；监听地址的地址族无法核实", info.Addr))
+		default:
 			add(tr("cli.doctor.port", "监听端口"), doctorWarn,
 				trf("cli.doctor.port_unverified", "%s 被占用；本目录的实例登记无法核实", info.Addr))
 		}

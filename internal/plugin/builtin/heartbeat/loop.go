@@ -124,7 +124,14 @@ func (p *Plugin) nextBeatLockedAt(now time.Time) time.Time {
 // 而不会因为一次「查看」改变忙碌观察。
 func (p *Plugin) nextBeatAt(now time.Time) (next time.Time, busySeen bool, busyUntil, busyEndedAt time.Time) {
 	busySeen, busyUntil, busyEndedAt = p.busySeen, p.busyUntil, p.busyEndedAt
-	next = p.lastBeat.Add(p.cur)
+	// 远程 IM 的对话结束后，倒计时重置要等 OnSessionIdle（轮次锁释放）。在它真正
+	// 执行之前，调度必须按「待重置到的时刻」算，否则仍会用旧起点算出一个已经过期
+	// 的下一拍，让循环在两步之间多跳一次。
+	base := p.lastBeat
+	if !p.pendingResetAt.IsZero() {
+		base = p.pendingResetAt
+	}
+	next = base.Add(p.cur)
 	// 首拍比常规间隔更早：没有其它理由时，它就是这个目标。
 	if !p.firstBeatAt.IsZero() && p.firstBeatAt.Before(next) {
 		next = p.firstBeatAt
@@ -136,7 +143,7 @@ func (p *Plugin) nextBeatAt(now time.Time) (next time.Time, busySeen bool, busyU
 	if p.dynamic && cue.Pending(now) {
 		id, sc := p.pullTarget()
 		if cue.PendingFor(now, func(c cue.Cue) bool { return c.VisibleTo(sc) }) {
-			if c := p.lastBeat.Add(p.minIv); c.Before(next) {
+			if c := base.Add(p.minIv); c.Before(next) {
 				next = c
 			}
 			// 理由可以提前普通的一拍，但不能把首拍/过期首拍的宽限期拉到过去；
@@ -153,7 +160,7 @@ func (p *Plugin) nextBeatAt(now time.Time) (next time.Time, busySeen bool, busyU
 			// 永久改写成调大期间的那个时刻。
 			if !p.beatRetryAt.IsZero() && p.beatRetrySession == id {
 				retry := p.beatRetryAt
-				if bound := p.lastBeat.Add(p.minIv); bound.After(retry) {
+				if bound := base.Add(p.minIv); bound.After(retry) {
 					retry = bound
 				}
 				next = retry
@@ -621,8 +628,8 @@ func (p *Plugin) OnTurnEnd(ctx context.Context, ev plugin.TurnEndEvent) {
 		// 真人刚聊完，心跳倒计时从此刻重新开始：心跳是「没人说话时才主动开口」的
 		// 机制，聊天途中插进来的心跳既打断对话，也让间隔配置失去意义。
 		p.resetClockLocked(ev.EndedAt)
-	} else if p.pendingResetAt.IsZero() || ev.EndedAt.After(p.pendingResetAt) {
-		p.pendingResetSession, p.pendingResetAt = ev.SessionID, ev.EndedAt
+	} else if p.pendingResetAt.IsZero() || endedAt.After(p.pendingResetAt) {
+		p.pendingResetSession, p.pendingResetAt = ev.SessionID, endedAt
 	}
 	var dir string
 	var st state

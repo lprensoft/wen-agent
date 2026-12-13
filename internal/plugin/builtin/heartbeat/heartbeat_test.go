@@ -1063,7 +1063,8 @@ func TestIMTurnCancelsFirstBeat(t *testing.T) {
 	if retry.IsZero() {
 		t.Error("IM 轮次在锁内，重试不应在这里被清掉")
 	}
-	if want := prevBeat.Add(30 * time.Minute); !next.Equal(want) {
+	// 待重置期间调度已经按 IM 对话结束的时刻算，不再用旧的 lastBeat。
+	if want := now.Add(30 * time.Minute); !next.Equal(want) {
 		t.Errorf("下一拍 = %v，want %v", next, want)
 	}
 	st := p.loadStateLocked()
@@ -1079,6 +1080,47 @@ func TestIMTurnCancelsFirstBeat(t *testing.T) {
 	st = p.loadStateLocked()
 	if !st.LastBeat.Equal(now) || !st.FirstBeatAt.IsZero() {
 		t.Errorf("会话空闲后未重置并落盘: lastBeat=%v firstBeatAt=%v", st.LastBeat, st.FirstBeatAt)
+	}
+}
+
+// 会话空闲通知执行之前，调度就要按待重置的起点算，不能用旧 lastBeat 算出过期的一拍。
+func TestPendingResetDrivesScheduleBeforeIdle(t *testing.T) {
+	p, store := newInited(t, noTurn, map[string]any{
+		"interval_minutes": 30, "min_minutes": 5, "max_minutes": 120,
+	})
+	sess, err := store.Create()
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = store.SetLastActive(sess.ID, time.Now().Add(-time.Minute))
+
+	now := time.Now()
+	p.mu.Lock()
+	p.lastBeat = now.Add(-time.Hour)
+	p.pendingResetSession = "s"
+	p.pendingResetAt = now
+	p.mu.Unlock()
+
+	next, _, _, _ := p.nextBeatAt(now)
+	if want := now.Add(30 * time.Minute); !next.Equal(want) {
+		t.Errorf("待重置期间下一拍 = %v，want %v", next, want)
+	}
+
+	cue.Reset()
+	t.Cleanup(cue.Reset)
+	cue.Post(cue.Cue{Source: "test", Key: "k", Text: "有事", Expire: now.Add(time.Hour)})
+	next, _, _, _ = p.nextBeatAt(now)
+	if want := now.Add(5 * time.Minute); !next.Equal(want) {
+		t.Errorf("待重置 + 理由的下一拍 = %v，want %v", next, want)
+	}
+
+	p.mu.Lock()
+	p.beatRetryAt = now.Add(time.Second)
+	p.beatRetrySession = sess.ID
+	p.mu.Unlock()
+	next, _, _, _ = p.nextBeatAt(now)
+	if want := now.Add(5 * time.Minute); !next.Equal(want) {
+		t.Errorf("待重置 + 重试的下一拍 = %v，want %v", next, want)
 	}
 }
 

@@ -134,6 +134,7 @@
   "cli.doctor.plugins": "Plugins",
   "cli.doctor.plugins_summary": "%d enabled · %d disabled · %d not in effect",
   "cli.doctor.port": "Listen port",
+  "cli.doctor.port_ambiguous": "%s is in use; the address family in the old registration cannot be verified",
   "cli.doctor.port_downgraded": "%s (configured %s will fall back to localhost)",
   "cli.doctor.port_running": "%s (held by the running instance)",
   "cli.doctor.port_taken": "%s is unavailable: %v",

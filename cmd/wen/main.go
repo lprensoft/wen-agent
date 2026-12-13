@@ -150,7 +150,7 @@ func runServe(args []string) {
 		log.Fatal(anotherInstanceRunning(cfg.BaseDir))
 	}
 	if err := inst.Register(runlock.Info{
-		PID: os.Getpid(), Addr: addr, Version: version.Version,
+		PID: os.Getpid(), Addr: addr, BoundAddr: ln.Addr().String(), Version: version.Version,
 		Started: time.Now().Format(time.RFC3339),
 	}); err != nil {
 		// 登记失败只是让配置工具退回离线模式，运行权仍在手里。

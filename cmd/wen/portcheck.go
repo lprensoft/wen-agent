@@ -6,6 +6,8 @@ import (
 	goruntime "runtime"
 	"strings"
 	"syscall"
+
+	"wen/internal/runlock"
 )
 
 // addrInUse 判断监听失败是不是「地址已被占用」这一类。只有这一类才可能由
@@ -65,6 +67,24 @@ func sameHost(a, b string) bool {
 		return true
 	}
 	return fa == fb
+}
+
+// listenerAddr 优先用 net.Listen 实际绑定的地址；旧版登记没有它，回落到配置地址。
+func listenerAddr(info runlock.Info) string {
+	if info.BoundAddr != "" {
+		return info.BoundAddr
+	}
+	return info.Addr
+}
+
+// ambiguousListener 判断登记地址的地址族是否确定。localhost 可能落到 v4 或 v6，
+// 旧登记又没有 BoundAddr；这种冲突只能降级为警告，不能当成确认。
+func ambiguousListener(addr string) bool {
+	h, _, err := net.SplitHostPort(addr)
+	if err != nil {
+		return true
+	}
+	return strings.EqualFold(strings.Trim(h, "[]"), "localhost")
 }
 
 func loopbackFamily(h string) string {
