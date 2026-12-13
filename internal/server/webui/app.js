@@ -574,6 +574,17 @@ async function loadSessions() {
     title.textContent = label;
     li.appendChild(title);
 
+    // 机器发起、还没有人说过话的会话在侧栏留一个记号：它可能是心跳或定时任务
+    // 新建的，不标出来就只是一条自己冒出来的「新会话」。一旦有人在这里说过话，
+    // 它就和普通会话没有分别，标签随之消失。悬停可看具体发起方。
+    if (m.created_by && !m.last_active_at) {
+      const badge = document.createElement("span");
+      badge.className = "session-origin";
+      badge.textContent = t("session.background");
+      badge.title = m.created_by;
+      li.appendChild(badge);
+    }
+
     if (unread) {
       const dot = document.createElement("span");
       dot.className = "unread-dot";
@@ -2292,7 +2303,10 @@ function buildPluginCard(p) {
   label.className = "switch";
   const input = document.createElement("input");
   input.type = "checkbox";
-  input.checked = p.enabled;
+  // 开关表示「想开」而不是「此刻跑着」：初始化失败的插件仍显示为开，
+  // 用户把它关掉就是取消下次启动的自动重试。旧版服务没有 wanted，回落 enabled。
+  const wanted = p.wanted ?? p.enabled;
+  input.checked = wanted;
   const slider = document.createElement("span");
   slider.className = "slider";
   label.append(input, slider);
@@ -2330,7 +2344,8 @@ function buildPluginCard(p) {
   const unmet = p.unmet || [];
   if (unmet.length > 0) {
     addTag(t("settings.plugins.blocked", { names: I18N.list(unmet) }), "tag-blocked");
-    input.disabled = true;
+    // 已经想开的插件要允许关掉，否则初始化失败/依赖未满足时没法取消重试意图。
+    input.disabled = !wanted;
     label.title = t("settings.plugins.blockedTitle", { names: I18N.list(unmet) });
     card.classList.add("plugin-card-blocked");
   } else if ((p.requires || []).length > 0) {
@@ -2340,6 +2355,13 @@ function buildPluginCard(p) {
   const conflicting = p.conflicting || [];
   if (p.enabled && conflicting.length > 0) {
     addTag(t("settings.plugins.conflicts", { names: I18N.list(conflicting) }), "tag-warn");
+  }
+  // 初始化失败与「用户关的」看起来都是开关没开；这里把它们分开。
+  // 已启用但仍有错误，说明最后一次保存的配置没生效，旧配置还在跑。
+  if (p.init_error) {
+    addTag(p.enabled
+      ? t("settings.plugins.configNotApplied")
+      : t("settings.plugins.initFailed"), "tag-warn");
   }
   card.appendChild(tags);
 
@@ -2353,6 +2375,13 @@ function buildPluginCard(p) {
   desc.className = "plugin-card-desc";
   desc.textContent = p.description;
   card.appendChild(desc);
+
+  if (p.init_error) {
+    const err = document.createElement("div");
+    err.className = "plugin-card-error";
+    err.textContent = p.init_error;
+    card.appendChild(err);
+  }
 
   input.addEventListener("change", async () => {
     const want = input.checked;
@@ -2369,9 +2398,16 @@ function buildPluginCard(p) {
       }
       renderSettingsPlugins(await res.json());
     } catch (e) {
-      input.checked = !want; // 失败回滚开关状态
+      input.checked = !want; // 先回滚；服务端可能仍然保存了「想开」的意图
       input.disabled = false;
       addError(t("settings.plugins.toggleFailed", { msg: e.message }));
+      // 初始化失败时 wanted 仍为 true，重新拉一次才能显示成「开 + 初始化失败」，
+      // 用户才有机会再关掉、取消下次启动的自动重试。
+      try {
+        renderSettingsPlugins(await fetch(withLang("/api/plugins")).then((r) => r.json()));
+      } catch {
+        // 拉不到就保留上面的手动回滚。
+      }
     }
   });
 

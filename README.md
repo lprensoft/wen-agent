@@ -77,6 +77,7 @@ wen config [栏目]          引导式修改配置（栏目：plugins / models /
 wen export [-o 文件]       把配置目录备份成归档
 wen import <备份文件>      从备份恢复到一个空目录
 wen status                 打印当前配置与运行状态
+wen doctor                 体检：配置、模型、目录、日志、端口与插件
 wen eval <脚本.json>       回放一段脚本对话，生成文风与角色一致性报告
 wen update [--check] [-y]  检查并安装新版本
 ```

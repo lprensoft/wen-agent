@@ -10,6 +10,7 @@ import (
 	"regexp"
 	"strings"
 	"sync"
+	"time"
 
 	"wen/internal/atomicfile"
 	"wen/internal/i18n"
@@ -35,14 +36,23 @@ func SourceLabel(source string) string {
 
 // Status 是插件在 /api/plugins 中展示的状态。
 type Status struct {
-	Name        string   `json:"name"`
-	Description string   `json:"description"`
-	Source      string   `json:"source"`
-	Category    string   `json:"category"`     // 功能分组的展示名（会随界面语言变）
-	CategoryKey string   `json:"category_key"` // 功能分组的稳定标识（界面按它分组）
-	Enabled     bool     `json:"enabled"`
-	ToolNames   []string `json:"tool_names"`
-	HasPrompt   bool     `json:"has_prompt"`
+	Name        string `json:"name"`
+	Description string `json:"description"`
+	Source      string `json:"source"`
+	Category    string `json:"category"`     // 功能分组的展示名（会随界面语言变）
+	CategoryKey string `json:"category_key"` // 功能分组的稳定标识（界面按它分组）
+	Enabled     bool   `json:"enabled"`
+	// Wanted 是用户的启用意图。它与 Enabled 不同：初始化失败的插件 Enabled=false，
+	// 但 Wanted 仍为 true，表示下次启动还会重试。界面用它决定开关的位置，用户才能
+	// 把「待重试」明确关掉。
+	Wanted bool `json:"wanted"`
+	Inited bool `json:"inited"`
+	// InitError 是最近一次初始化的失败原因。
+	// Enabled=false 且这里非空：不是用户关的，而是它最近一次初始化失败；
+	// Enabled=true 且这里非空：最后一次保存的配置没生效，仍在用旧配置。
+	InitError string   `json:"init_error,omitempty"`
+	ToolNames []string `json:"tool_names"`
+	HasPrompt bool     `json:"has_prompt"`
 	// ConfigFields 为空表示该插件没有可配置项（界面不显示配置入口）。
 	ConfigFields []ConfigField  `json:"config_fields,omitempty"`
 	Config       map[string]any `json:"config,omitempty"` // 当前生效值（含默认值）
@@ -61,8 +71,14 @@ type entry struct {
 	baseCfg map[string]any // 配置文件 plugins.<name>.config
 	userCfg map[string]any // 界面上保存过的配置（持久化到状态文件，覆盖 baseCfg）
 	cfg     map[string]any // 交给 Init 的那份：baseCfg 叠加 userCfg，再补齐缺省项
+	// wanted 是用户想不想开；enabled 是此刻实际有没有跑起来。两者必须分开：
+	// 初始化失败会把 enabled 置 false，如果拿它回写状态，一次失败就会被持久化成
+	// 「用户关的」，下次启动不再重试。落盘只认 wanted（以及依赖造成的 forcedOff）。
+	wanted  bool
 	enabled bool
 	inited  bool
+	// initError 是最近一次初始化的失败原因；成功时清空。
+	initError string
 	// forcedOff 表示「用户想开，但依赖没满足所以被强制关掉」。持久化时按想开来写，
 	// 使依赖恢复后插件能自动回来，见 Resolve 的说明。
 	forcedOff bool
@@ -115,6 +131,12 @@ type Manager struct {
 	stateDir string
 	// suppressed 非 nil 时，命中的插件只登记、不启用，见 WithSuppressed。
 	suppressed func(Plugin) bool
+
+	// diagnostics 是最近一次初始化的失败记录，单独落盘（plugins.diagnostics.json）。
+	// 不写进 plugins.state.json：那份文件表达用户想开还是想关，而一次启动失败
+	// 不该把用户的意图改写成「关」，否则下次启动就不再重试了。
+	diag       map[string]pluginDiagnostic
+	diagLoaded bool
 }
 
 // Option 调整 Manager 的行为。
@@ -228,6 +250,24 @@ func (m *Manager) initCtxFor(name string) InitContext {
 			return base(WithTurnOrigin(ctx, name), sessionID, text)
 		}
 	}
+	// 新建会话时顺手记下是谁建的。NewSession 没有 ctx，发起方只能由 Manager 在
+	// 这里补：插件的 RunTurn 已经有 WithTurnOrigin，而会话的「出生」发生在它之前。
+	if base := m.ictx.NewSession; base != nil {
+		marker, _ := m.ictx.Sessions.(sessionMarker)
+		ictx.NewSession = func() (string, error) {
+			sid, err := base()
+			if err != nil {
+				return "", err
+			}
+			if marker != nil {
+				if err := marker.SetCreatedBy(sid, name); err != nil {
+					i18n.Logf(m.lang(), "log.plugin.mark_session_failed",
+						"插件 %q 新建会话后记录发起方失败: %v", name, err)
+				}
+			}
+			return sid, nil
+		}
+	}
 	return ictx
 }
 
@@ -264,14 +304,18 @@ func (m *Manager) register(p Plugin, cfg PluginConfig, source string) error {
 		}
 	}
 
-	e := &entry{plugin: p, source: source, baseCfg: cfg.Config, enabled: cfg.Enabled}
+	e := &entry{plugin: p, source: source, baseCfg: cfg.Config, wanted: cfg.Enabled, enabled: cfg.Enabled}
+	// 上一次进程留下的失败原因先挂上，等这次 Init 的结果决定留还是清。
+	if d, ok := m.loadDiagnosticsLocked()[name]; ok {
+		e.initError = d.Error
+	}
 	m.entries[name] = e
 	m.order = append(m.order, name)
 	fields := m.fieldsFor(p, source)
 
 	// 持久化状态覆盖配置文件的初始值（界面上的改动优先）
 	if saved, ok := m.loadState()[name]; ok {
-		e.enabled = saved.Enabled
+		e.wanted, e.enabled = saved.Enabled, saved.Enabled
 		e.userCfg = saved.Config
 		// JSON 会把整数读成 float64，按字段声明还原类型；非法值退回配置文件
 		if len(fields) > 0 && len(e.userCfg) > 0 {
@@ -290,9 +334,17 @@ func (m *Manager) register(p Plugin, cfg PluginConfig, source string) error {
 	if e.enabled && !m.noInit {
 		if err := p.Init(m.initCtxFor(name), e.cfg); err != nil {
 			e.enabled = false
+			e.initError = err.Error()
 			i18n.Logf(m.lang(), "log.plugin.init_failed", "插件 %q 初始化失败，保持禁用: %v", name, err)
+			// 只写诊断，不写 plugins.state.json：失败不能让「想开」被持久化成「关」，
+			// 否则下次启动就不再重试了。
+			m.saveDiagnosticsLocked()
 		} else {
 			e.inited = true
+			if e.initError != "" {
+				e.initError = ""
+				m.saveDiagnosticsLocked()
+			}
 		}
 	}
 	return nil
@@ -316,12 +368,22 @@ func (m *Manager) SetEnabled(name string, on bool) error {
 			m.mu.Unlock()
 			return err
 		}
+		// 用户明确点了开：先记下意图，初始化失败也要留着，下一次启动继续试。
+		e.wanted = true
 		if !e.inited && !m.noInit {
 			if err := e.plugin.Init(m.initCtxFor(name), e.cfg); err != nil {
+				e.enabled = false
+				e.initError = err.Error()
+				m.saveDiagnosticsLocked()
+				m.saveStateLocked()
 				m.mu.Unlock()
 				return fmt.Errorf("插件 %q 初始化失败: %w", name, err)
 			}
 			e.inited = true
+			if e.initError != "" {
+				e.initError = ""
+				m.saveDiagnosticsLocked()
+			}
 		}
 	} else {
 		if err := m.checkDisableLocked(name); err != nil {
@@ -333,6 +395,12 @@ func (m *Manager) SetEnabled(name string, on bool) error {
 			toStop = s
 			e.inited = false
 		}
+		if e.initError != "" {
+			// 用户显式关掉之后，上一次失败不再是「为什么它是关的」的答案。
+			e.initError = ""
+			m.saveDiagnosticsLocked()
+		}
+		e.wanted = false
 	}
 	e.enabled = on
 	e.forcedOff = false // 用户显式操作过，此后以他的意图为准
@@ -385,8 +453,15 @@ func (m *Manager) SetConfig(name string, cfg map[string]any) error {
 		if err := e.plugin.Init(ictx, e.cfg); err != nil {
 			e.userCfg, e.cfg = oldUser, oldCfg
 			_ = e.plugin.Init(ictx, oldCfg) // 尽力恢复旧配置下的状态
+			// 旧配置还在跑，但用户刚保存的那份没生效——Status 里要看得见。
+			e.initError = err.Error()
+			m.saveDiagnosticsLocked()
 			m.mu.Unlock()
 			return fmt.Errorf("插件 %q 应用配置失败: %w", name, err)
+		}
+		if e.initError != "" {
+			e.initError = ""
+			m.saveDiagnosticsLocked()
 		}
 	}
 	m.saveStateLocked()
@@ -534,7 +609,9 @@ type entrySnapshot struct {
 	plugin      Plugin
 	source      string
 	enabled     bool
+	wanted      bool
 	inited      bool
+	initError   string
 	cfg         map[string]any
 	requires    []string
 	unmet       []string
@@ -550,7 +627,7 @@ func (m *Manager) List() []Status {
 		e := m.entries[name]
 		snaps = append(snaps, entrySnapshot{
 			name: name, plugin: e.plugin, source: e.source,
-			enabled: e.enabled, inited: e.inited, cfg: e.cfg,
+			enabled: e.enabled, wanted: e.wanted, inited: e.inited, initError: e.initError, cfg: e.cfg,
 			requires:    RequiresOf(e.plugin),
 			unmet:       m.unmetLocked(name),
 			conflicts:   ConflictsOf(e.plugin),
@@ -565,6 +642,9 @@ func (m *Manager) List() []Status {
 			Name:      sn.name,
 			Source:    sn.source,
 			Enabled:   sn.enabled,
+			Wanted:    sn.wanted,
+			Inited:    sn.inited,
+			InitError: sn.initError,
 			ToolNames: []string{},
 			Requires:  sn.requires,
 			Unmet:     sn.unmet,
@@ -845,8 +925,9 @@ func (m *Manager) saveStateLocked() {
 	state := map[string]persistedEntry{}
 	for name, e := range m.entries {
 		// 只持久化界面上改过的配置，未改动的插件仍跟随配置文件；
-		// 被依赖强制关掉的插件按「用户想开」持久化，依赖恢复后能自动回来
-		state[name] = persistedEntry{Enabled: e.enabled || e.forcedOff, Config: e.userCfg}
+		// 落盘写的是「用户想开」而不是「此刻跑着」：初始化失败只是这一次没起来，
+		// 不该把用户的意图改写成关闭。被依赖强制关掉的同理。
+		state[name] = persistedEntry{Enabled: e.wanted || e.forcedOff, Config: e.userCfg}
 	}
 	raw, _ := json.MarshalIndent(state, "", "  ")
 	_ = os.MkdirAll(filepath.Dir(m.statePath), 0o755)
@@ -854,4 +935,106 @@ func (m *Manager) saveStateLocked() {
 	if err := atomicfile.WriteFile(m.statePath, raw, 0o600); err != nil {
 		i18n.Logf(m.lang(), "log.plugin.save_state_failed", "保存插件状态失败: %v", err)
 	}
+}
+
+// pluginDiagnostic 是一个插件最近一次初始化的失败记录。
+// At 只在错误原文不变时沿用旧值，免得每次重写都把同一件事的时间刷新成「刚刚」。
+type pluginDiagnostic struct {
+	Error string    `json:"error"`
+	At    time.Time `json:"at"`
+}
+
+// diagnosticsPath 与插件数据落在同一个根上。
+//
+// 评测（wen eval）用 WithStateDir 把插件数据搬进临时目录，但 statePath 仍指向正式
+// 配置目录；诊断若按 statePath 推导，评测里的初始化成败就会改写正式记录。有
+// stateDir 时跟随它，没有时才回落到 statePath 的同级目录。
+func (m *Manager) diagnosticsPath() string {
+	if m.stateDir != "" {
+		return filepath.Join(m.stateDir, "plugins.diagnostics.json")
+	}
+	if m.statePath == "" {
+		return ""
+	}
+	return filepath.Join(filepath.Dir(m.statePath), "plugins.diagnostics.json")
+}
+
+// loadDiagnosticsLocked 读一次诊断记录并缓存。调用方须持 m.mu。
+func (m *Manager) loadDiagnosticsLocked() map[string]pluginDiagnostic {
+	if m.diagLoaded {
+		return m.diag
+	}
+	m.diagLoaded = true
+	m.diag = map[string]pluginDiagnostic{}
+	path := m.diagnosticsPath()
+	if path == "" {
+		return m.diag
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return m.diag
+	}
+	if err := json.Unmarshal(raw, &m.diag); err != nil {
+		i18n.Logf(m.lang(), "log.plugin.bad_diagnostics", "插件诊断文件无效，已忽略: %v", err)
+		m.diag = map[string]pluginDiagnostic{}
+	} else if m.diag == nil {
+		m.diag = map[string]pluginDiagnostic{}
+	}
+	return m.diag
+}
+
+// saveDiagnosticsLocked 把当前失败记录落盘。调用方须持 m.mu。
+//
+// 从已加载的诊断表增量更新，而不是按当前 m.entries 重建：注册是逐个进行的，
+// A 恢复成功时 B 可能还没注册，重建会把 B 的历史错误一起删掉。未注册条目要等
+// Resolve 确认全部注册完成后再清（见 pruneDiagnosticsLocked）。
+//
+// 只写失败项：插件成功初始化后它的旧记录就删掉，下一次启动不会再把已经好了的
+// 错误翻出来。文件可能为空对象，保留它比删掉更省事——删掉与「没失败过」是同一种
+// 状态，下次失败会重新创建。
+func (m *Manager) saveDiagnosticsLocked() {
+	path := m.diagnosticsPath()
+	if path == "" {
+		return
+	}
+	out := make(map[string]pluginDiagnostic, len(m.diag))
+	for name, d := range m.diag {
+		out[name] = d
+	}
+	for name, e := range m.entries {
+		if e.initError == "" {
+			delete(out, name)
+			continue
+		}
+		at := time.Now()
+		if prev, ok := out[name]; ok && prev.Error == e.initError && !prev.At.IsZero() {
+			at = prev.At
+		}
+		out[name] = pluginDiagnostic{Error: e.initError, At: at}
+	}
+	m.diag = out
+	m.diagLoaded = true
+	raw, _ := json.MarshalIndent(out, "", "  ")
+	_ = os.MkdirAll(filepath.Dir(path), 0o755)
+	if err := atomicfile.WriteFile(path, raw, 0o600); err != nil {
+		i18n.Logf(m.lang(), "log.plugin.save_diagnostics_failed", "保存插件诊断信息失败: %v", err)
+	}
+}
+
+// pruneDiagnosticsLocked 清掉已经不再注册的插件的诊断记录，返回是否有变化。
+// 调用方须持 m.mu，并且只在全部插件注册完成之后调用：注册途中清会把还没轮到
+// 的插件当成「已卸载」。离线/评测的只读路径不调用。
+func (m *Manager) pruneDiagnosticsLocked() bool {
+	if m.diagnosticsPath() == "" {
+		return false
+	}
+	m.loadDiagnosticsLocked()
+	changed := false
+	for name := range m.diag {
+		if _, ok := m.entries[name]; !ok {
+			delete(m.diag, name)
+			changed = true
+		}
+	}
+	return changed
 }

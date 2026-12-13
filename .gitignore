@@ -6,6 +6,7 @@ config.yaml
 # 本地会话数据与运行时状态（models.json 含明文 API Key）
 sessions/
 plugins.state.json
+plugins.diagnostics.json
 models.json
 auth.json
 wen.lock

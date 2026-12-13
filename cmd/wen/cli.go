@@ -100,6 +100,16 @@ func commands() []command {
 			run:     runStatus,
 		},
 		{
+			name:    "doctor",
+			usage:   tr("cli.cmd.doctor.usage", "wen doctor [-c 配置文件]"),
+			summary: tr("cli.cmd.doctor.summary", "体检：配置、模型、目录、日志、端口与插件"),
+			detail: tr("cli.cmd.doctor.detail", "逐项检查服务能不能正常跑起来：配置文件、模型与密钥、要写的目录、\n"+
+				"监听端口、访问控制，以及每个插件为什么没起来（含上一次初始化的失败原因）。\n"+
+				"只读，不初始化插件、不发网络请求；缺的目录会被建出来用于试写。\n"+
+				"有检查没通过时以非零状态退出。"),
+			run: runDoctor,
+		},
+		{
 			name:    "usage",
 			usage:   tr("cli.cmd.usage.usage", "wen usage [-c 配置文件] [--month] [--days N] [--by day|source|model|kind|provider|provider_model]"),
 			summary: tr("cli.cmd.usage.summary", "汇总用量账本（当前自然月或最近 N 天）"),

@@ -40,6 +40,7 @@ func runStatus(args []string) error {
 		fmt.Print(tr("cli.status.no_config_file", "配置文件  无（全部使用默认值）\n"))
 	}
 	fmt.Print(trf("cli.status.config_dir", "配置目录  %s\n", cfg.BaseDir))
+	fmt.Print(trf("cli.status.log_dir", "日志目录  %s\n", logDirFor(cfg)))
 	fmt.Print(trf("cli.status.lang", "界面语言  %s\n", langSummary(cfg)))
 
 	info, state := runlock.ReadState(cfg.BaseDir)

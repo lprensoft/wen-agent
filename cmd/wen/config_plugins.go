@@ -80,7 +80,7 @@ func pluginOptions(list []plugin.Status) []huh.Option[string] {
 	for _, cat := range order {
 		for i, p := range byCat[cat] {
 			mark := "○"
-			if p.Enabled {
+			if pluginWanted(p) {
 				mark = "●"
 			}
 			group := ""
@@ -139,7 +139,7 @@ func editPlugin(b backend, st plugin.Status) error {
 		}
 	}
 
-	enabled := st.Enabled
+	enabled := pluginWanted(st)
 	fields := []huh.Field{
 		huh.NewConfirm().
 			Title(trf("cli.plugins.enableTitle", "启用 %s", st.Name)).
@@ -170,7 +170,7 @@ func editPlugin(b backend, st plugin.Status) error {
 		}
 		note(trf("cli.plugins.saved", "✓ %s 的配置已保存", st.Name))
 	}
-	if enabled != st.Enabled {
+	if enabled != pluginWanted(st) {
 		if err := b.setPluginEnabled(st.Name, enabled); err != nil {
 			return err
 		}
@@ -184,6 +184,9 @@ func editPlugin(b backend, st plugin.Status) error {
 }
 
 // pluginHint 把依赖与冲突讲清楚——它们是开关会失败的唯一原因。
+// pluginWanted 兼容旧版服务：旧 /api/plugins 没有 wanted 字段，Enabled 就是意图。
+func pluginWanted(st plugin.Status) bool { return st.Wanted || st.Enabled }
+
 func pluginHint(st plugin.Status) string {
 	var parts []string
 	parts = append(parts, st.Description)
@@ -192,6 +195,9 @@ func pluginHint(st plugin.Status) string {
 	}
 	if len(st.Conflicting) > 0 {
 		parts = append(parts, trf("cli.plugins.conflicts", "与已启用的 %s 冲突（仅提示，不阻止）", joinList(st.Conflicting)))
+	}
+	if st.InitError != "" {
+		parts = append(parts, trf("cli.plugins.initError", "上次初始化失败：%s", st.InitError))
 	}
 	return strings.Join(parts, "\n")
 }

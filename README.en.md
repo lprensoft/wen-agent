@@ -75,6 +75,7 @@ wen config [section]       guided configuration (sections: plugins / models / se
 wen export [-o file]       back up the configuration directory
 wen import <backup file>   restore a backup into an empty directory
 wen status                 print the current configuration and runtime state
+wen doctor                 diagnose the configuration, model, directories, logs, port and plugins
 wen eval <script.json>     replay a scripted conversation, report style and consistency
 wen update [--check] [-y]  check for and install a new version
 ```

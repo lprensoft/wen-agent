@@ -27,6 +27,7 @@ func TestNextBeatPulledForwardByCue(t *testing.T) {
 
 	p.mu.Lock()
 	p.lastBeat = time.Now()
+	p.firstBeatAt = time.Time{} // 模拟上一次心跳已经发生
 	base := p.nextBeatLocked()
 	p.mu.Unlock()
 
@@ -59,6 +60,7 @@ func TestNextBeatPulledForwardByCue(t *testing.T) {
 	postCue("下雨了")
 	q.mu.Lock()
 	q.lastBeat = time.Now()
+	q.firstBeatAt = time.Time{} // 模拟已有上一次心跳，固定节奏只看 lastBeat
 	fixed := q.nextBeatLocked()
 	q.mu.Unlock()
 	if got := fixed.Sub(q.lastBeat); got != 60*time.Minute {
@@ -81,6 +83,7 @@ func TestNextBeatIgnoresOtherDomainCuesForPull(t *testing.T) {
 	p.takeCues(turnCueCtx("outer", []string{"outer"}), "") // 记住上一次心跳的可读域
 	p.mu.Lock()
 	p.lastBeat = time.Now()
+	p.firstBeatAt = time.Time{} // 模拟上一次心跳已经发生
 	base := p.nextBeatLocked()
 	p.mu.Unlock()
 
@@ -128,6 +131,7 @@ func TestPersonaSwitchRefreshesPullScope(t *testing.T) {
 	p.takeCues(turnCueCtx("outer", []string{"outer"}), sess.ID) // 上一次心跳属于表人格
 	p.mu.Lock()
 	p.lastBeat = time.Now()
+	p.firstBeatAt = time.Time{} // 模拟上一次心跳已经发生
 	base := p.nextBeatLocked()
 	p.mu.Unlock()
 
@@ -214,6 +218,7 @@ func TestTurnPromptRecordsScopeBeforeTurnEnds(t *testing.T) {
 	p.takeCues(turnCueCtx("outer", []string{"outer"}), sess.ID)
 	p.mu.Lock()
 	p.lastBeat = time.Now()
+	p.firstBeatAt = time.Time{} // 模拟上一次心跳已经发生
 	base := p.nextBeatLocked()
 	p.mu.Unlock()
 	cue.Post(cue.Cue{Source: "agenda", Key: "inner", Domain: "inner", Text: "里", Expire: time.Now().Add(15 * time.Minute)})
@@ -333,7 +338,7 @@ func TestBusyBeatRetriesSoonWhileCuePending(t *testing.T) {
 		t.Fatal("轮次锁未释放前不该清掉重试等待")
 	}
 
-	// 锁真正释放后才清掉等待，下一拍立刻到期。
+	// 锁真正释放后才清掉等待，并按这次真人对话重置倒计时；仍有理由时按最快间隔。
 	p.OnSessionIdle(context.Background(), sess.ID)
 	p.mu.Lock()
 	retry, next = p.beatRetryAt, p.nextBeatLocked()
@@ -341,8 +346,8 @@ func TestBusyBeatRetriesSoonWhileCuePending(t *testing.T) {
 	if !retry.IsZero() {
 		t.Fatalf("会话空闲后应清掉重试等待：%v", retry)
 	}
-	if next.After(now.Add(time.Second)) {
-		t.Fatalf("会话空闲后应立刻重试：next=%v", next)
+	if want := now.Add(time.Second).Add(5 * time.Minute); !next.Equal(want) {
+		t.Fatalf("会话空闲后应按真人对话重算：next=%v want=%v", next, want)
 	}
 
 	busy = false

@@ -124,7 +124,18 @@ func (p *Plugin) nextBeatLockedAt(now time.Time) time.Time {
 // 而不会因为一次「查看」改变忙碌观察。
 func (p *Plugin) nextBeatAt(now time.Time) (next time.Time, busySeen bool, busyUntil, busyEndedAt time.Time) {
 	busySeen, busyUntil, busyEndedAt = p.busySeen, p.busyUntil, p.busyEndedAt
-	next = p.lastBeat.Add(p.cur)
+	// 远程 IM 的对话结束后，倒计时重置要等 OnSessionIdle（轮次锁释放）。在它真正
+	// 执行之前，调度必须按「待重置到的时刻」算，否则仍会用旧起点算出一个已经过期
+	// 的下一拍，让循环在两步之间多跳一次。
+	base := p.lastBeat
+	if p.pendingResetAt.After(base) {
+		base = p.pendingResetAt
+	}
+	next = base.Add(p.cur)
+	// 首拍比常规间隔更早：没有其它理由时，它就是这个目标。
+	if !p.firstBeatAt.IsZero() && p.firstBeatAt.Before(next) {
+		next = p.firstBeatAt
+	}
 	// 只让「这一轮读得到」的理由把下一拍提前：别的人格域的提醒留在公告板上，
 	// 不该把表人格的心跳反复叫醒却每次都拿不到东西。
 	// 先看公告板再问目标会话：没有待发理由时下一拍与可见域无关，不必为此扫描
@@ -132,8 +143,13 @@ func (p *Plugin) nextBeatAt(now time.Time) (next time.Time, busySeen bool, busyU
 	if p.dynamic && cue.Pending(now) {
 		id, sc := p.pullTarget()
 		if cue.PendingFor(now, func(c cue.Cue) bool { return c.VisibleTo(sc) }) {
-			if c := p.lastBeat.Add(p.minIv); c.Before(next) {
+			if c := base.Add(p.minIv); c.Before(next) {
 				next = c
+			}
+			// 理由可以提前普通的一拍，但不能把首拍/过期首拍的宽限期拉到过去；
+			// 这个下限放在撞忙重试之前：重试是同一拍的第二次尝试，允许更早。
+			if !p.firstBeatAt.IsZero() && next.Before(p.firstBeatAt) {
+				next = p.firstBeatAt
 			}
 			// 会话忙跳过的临期提醒按重试时刻来：它可能早于常规间隔，也可能晚于
 			// 「已经到期」的此刻——后者正是为了不在会话还锁着时打转。退避只属于
@@ -144,7 +160,7 @@ func (p *Plugin) nextBeatAt(now time.Time) (next time.Time, busySeen bool, busyU
 			// 永久改写成调大期间的那个时刻。
 			if !p.beatRetryAt.IsZero() && p.beatRetrySession == id {
 				retry := p.beatRetryAt
-				if bound := p.lastBeat.Add(p.minIv); bound.After(retry) {
+				if bound := base.Add(p.minIv); bound.After(retry) {
 					retry = bound
 				}
 				next = retry
@@ -203,6 +219,9 @@ func (p *Plugin) resetClockLocked(at time.Time) {
 	// 带的时刻早于本次尝试，时间戳不前进也仍是一次新的重设。
 	p.clockGen++
 	p.beatRetryAt, p.beatRetrySession = time.Time{}, ""
+	// 一次显式重设（真人开口、模型改间隔）都意味着「见面礼」不再成立：
+	// 首拍取消，改由 lastBeat 按新节奏推算。
+	p.firstBeatAt = time.Time{}
 	if at.IsZero() {
 		at = p.nowTime()
 	}
@@ -236,6 +255,7 @@ func (p *Plugin) beatAt(ctx context.Context, now time.Time) error {
 	p.mu.Lock()
 	prevBeat := p.lastBeat
 	prevBeatAt := p.lastBeatAt
+	prevFirst := p.firstBeatAt
 	// 暂停到点后的第一拍是「睡醒」：节奏恢复到基础值——睡前的快慢都属于睡前那段
 	// 对话，人睡一觉起来回到平常状态。与 OnTurnEnd 的「见人恢复常态」是同一条规则，
 	// 只是醒来这一次连快节奏也不保留：隔了一觉，热聊的势头已经不在了。
@@ -247,6 +267,7 @@ func (p *Plugin) beatAt(ctx context.Context, now time.Time) error {
 		p.resumeDecayAfterPauseLocked(now)
 	}
 	p.lastBeat = now
+	p.firstBeatAt = time.Time{} // 这一拍就是首拍；失败回滚时再恢复
 	p.beatRetryAt, p.beatRetrySession = time.Time{}, ""
 	attemptGen := p.clockGen
 	runTurn, beatPrompt, cur := p.runTurn, p.beatPromptLocked(), p.cur
@@ -306,6 +327,10 @@ func (p *Plugin) beatAt(ctx context.Context, now time.Time) error {
 		p.mu.Lock()
 		if p.lastBeat.Equal(now) {
 			p.lastBeat = prevBeat
+			p.firstBeatAt = prevFirst
+			// 开跑前已经按 now 落过盘；回滚后的起点也要落盘，否则重启后
+			// 这一拍像是发生过了，首拍/待处理状态一起消失。
+			p.commitState(p.snapshotStateLocked())
 		}
 		p.mu.Unlock()
 		return err
@@ -322,6 +347,7 @@ func (p *Plugin) beatAt(ctx context.Context, now time.Time) error {
 			// 一次新的重设。
 			if p.clockGen == attemptGen && p.lastBeat.Equal(now) {
 				p.lastBeat = prevBeat
+				p.firstBeatAt = prevFirst
 				p.beatRetryAt = now.Add(busyRetryDelay)
 				p.beatRetrySession = sid
 				if p.idleGenLocked(sid) != idleBefore {
@@ -560,26 +586,26 @@ func (p *Plugin) maybeDecayAt(now time.Time) {
 // 再设一次——那正是它实测中最可靠触发的场景。比基础值快的设定保留：热聊中调快
 // 的节奏不该被一条新消息打回去。往快超过常态是带社交判断的决定，仍归模型。
 func (p *Plugin) OnTurnEnd(ctx context.Context, ev plugin.TurnEndEvent) {
-	// 真人轮次结束时的可见域就是下一拍要落的那一域——人格可能在上一拍之后切过。
-	// 放在 Origin 判断之前：远程 IM 的真人轮次同样会切换人格，同样要刷新。
-	if ev.Interactive {
-		p.observeCueScope(ev.SessionID, plugin.ScopeFrom(ctx), clock.Now(ctx))
-	}
-	if ev.Origin != "" || !ev.Interactive {
+	if !ev.Interactive {
 		return
 	}
+	// 真人轮次结束时的可见域就是下一拍要落的那一域——人格可能在上一拍之后切过。
+	// Web UI 与远程 IM 的真人轮次同样会切换人格，同样要刷新。
+	p.observeCueScope(ev.SessionID, plugin.ScopeFrom(ctx), clock.Now(ctx))
+
 	p.mu.Lock()
 	endedAt := ev.EndedAt
 	if endedAt.IsZero() {
 		endedAt = p.nowTime()
 	}
+	// 下面这些是 Web 与 IM 共用的真人交互状态：新鲜度、基础节奏、暂停。
+	// 首拍是新增的短延迟，任何真人轮次都取消它。
+	hadFirst := !p.firstBeatAt.IsZero()
+	if hadFirst {
+		p.firstBeatAt = time.Time{}
+	}
 	p.lastActive = ev.EndedAt
-	// 真人刚聊完，心跳倒计时从此刻重新开始：心跳是「没人说话时才主动开口」的机制，
-	// 聊天途中插进来的心跳既打断对话，也让间隔配置失去意义。
-	p.resetClockLocked(ev.EndedAt)
-	// 状态变化要落盘，但只在确实变了时才写——本方法在轮次收尾的同步路径上，
-	// 不为每轮都付一次写盘。
-	persist := false
+	persist := hadFirst
 	if p.dynamic && p.cur > p.base {
 		p.cur = p.normalize(p.base)
 		p.adjusted = false
@@ -595,13 +621,33 @@ func (p *Plugin) OnTurnEnd(ctx context.Context, ev plugin.TurnEndEvent) {
 		p.resumeDecayAfterPauseLocked(endedAt)
 		persist = true
 	}
+	// Web 的轮次收尾不在插件的会话锁里，可以立刻重置倒计时。远程 IM 的轮次由
+	// 插件发起，仍在轮次锁内：立刻 resetClockLocked 会清掉撞忙重试，让心跳立刻
+	// 再撞一次；把这段推迟到 OnSessionIdle。
+	if ev.Origin == "" {
+		// 真人刚聊完，心跳倒计时从此刻重新开始：心跳是「没人说话时才主动开口」的
+		// 机制，聊天途中插进来的心跳既打断对话，也让间隔配置失去意义。
+		p.resetClockLocked(ev.EndedAt)
+	} else if p.pendingResetAt.IsZero() || endedAt.After(p.pendingResetAt) {
+		p.pendingResetSession, p.pendingResetAt = ev.SessionID, endedAt
+	}
 	var dir string
 	var st state
 	if persist {
 		dir, st = p.snapshotStateLocked()
 	}
+	wake := p.wake
 	p.mu.Unlock()
+
 	if persist {
 		p.commitState(dir, st)
+	}
+	// Web 的 resetClockLocked 自己会叫醒循环；IM 这边只有首拍/节奏变化会改下一拍，
+	// 需要主动叫一次，等 OnSessionIdle 的重置还会再叫一次。
+	if ev.Origin != "" && persist && wake != nil {
+		select {
+		case wake <- struct{}{}:
+		default:
+		}
 	}
 }

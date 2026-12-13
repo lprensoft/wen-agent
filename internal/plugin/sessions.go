@@ -21,3 +21,11 @@ type SessionQuery interface {
 	// Exists 判断会话是否仍然存在。
 	Exists(id string) bool
 }
+
+// sessionMarker 是 SessionQuery 的可选能力：记下会话由哪个插件新建。
+//
+// 由 session.Store 实现，Manager 在包装 InitContext.NewSession 时用；它刻意
+// 不放进 SessionQuery——那条接口是只读的，写元数据不该成为插件的能力。
+type sessionMarker interface {
+	SetCreatedBy(id, origin string) error
+}
