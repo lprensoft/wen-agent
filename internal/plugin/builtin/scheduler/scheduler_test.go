@@ -201,6 +201,7 @@ func TestPickSessionSkipsNewSessionAfterCancel(t *testing.T) {
 			p.mu.Unlock()
 
 			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
 			if tc.cancelParent {
 				cancel()
 			}
