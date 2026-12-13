@@ -123,6 +123,69 @@ func TestDispatchSkipsCanceledContext(t *testing.T) {
 	}
 }
 
+// cancelOnLastActive 在查询最近会话时取消上下文，模拟「派发后、轮次开始前」停止。
+type cancelOnLastActive struct{ cancel context.CancelFunc }
+
+func (s cancelOnLastActive) LastActive() (string, time.Time, error) {
+	s.cancel()
+	return "sess-1", time.Time{}, nil
+}
+func (cancelOnLastActive) LastInteraction() (time.Time, error) { return time.Time{}, nil }
+func (cancelOnLastActive) Exists(string) bool                  { return true }
+
+// 查询会话期间取消：轮次确定没有开始，一次性任务要回滚，不能停在「执行中」。
+func TestDispatchRollsBackWhenCanceledWhilePickingSession(t *testing.T) {
+	p, _ := newInited(t, noTurn)
+	p.manual = true
+	now := time.Now()
+	task := &Task{
+		ID: "t1", Content: "到点了", Type: typeOnce,
+		At: now.Add(-time.Minute), CreatedAt: now,
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	p.mu.Lock()
+	p.tasks = []*Task{task}
+	p.sessions = cancelOnLastActive{cancel: cancel}
+	p.mu.Unlock()
+
+	if err := p.dispatchDueAt(ctx, now); !errors.Is(err, plugin.ErrTurnNotStarted) {
+		t.Fatalf("应返回 ErrTurnNotStarted，得到 %v", err)
+	}
+	p.mu.Lock()
+	done, note := task.Done, task.Note
+	p.mu.Unlock()
+	if done || note != "" {
+		t.Errorf("取消后任务不该保持完成：done=%v note=%q", done, note)
+	}
+}
+
+// 会话繁忙的等待期间取消：重试还没开始，同样按「这一轮没有发生」返回。
+func TestRunTaskReturnsNotStartedWhenBusyWaitCanceled(t *testing.T) {
+	p, store := newInited(t, noTurn)
+	meta, err := store.Create()
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = store.SetLastActive(meta.ID, time.Now())
+
+	ctx, cancel := context.WithCancel(context.Background())
+	p.mu.Lock()
+	p.manual = false
+	p.runTurn = func(context.Context, string, string) (string, error) {
+		return "", plugin.ErrSessionBusy
+	}
+	p.mu.Unlock()
+	go func() {
+		time.Sleep(20 * time.Millisecond) // 进入忙等之后再取消
+		cancel()
+	}()
+
+	task := &Task{ID: "t1", Content: "到点了", Type: typeOnce, At: time.Now(), CreatedAt: time.Now()}
+	if err := p.runTaskAt(ctx, task, 1, time.Now()); !errors.Is(err, plugin.ErrTurnNotStarted) {
+		t.Fatalf("忙等取消应返回 ErrTurnNotStarted，得到 %v", err)
+	}
+}
+
 func mustExec(t *testing.T, tool plugin.Tool, args string) string {
 	t.Helper()
 	out, err := tool.Execute(context.Background(), json.RawMessage(args))

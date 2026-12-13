@@ -269,6 +269,10 @@ func (p *Plugin) rollbackTask(t *Task, mark taskState, dispatched uint64, blocke
 // 会话忙时 once 任务限次重试，周期任务直接跳过（下个周期自然会来）。
 // 手动模式下不真睡重试：会话锁在上一轮返回时已释放，重试只会拖住时间线。
 //
+// 取消发生在轮次开始之前（查会话、忙等重试）时返回 ErrTurnNotStarted，让派发方
+// 把任务回滚成待处理；轮次已经开始后的取消不在这里回滚，避免停机后重做一次
+// 可能已经动过外部世界的任务。
+//
 // dispatched 是派发时拿到的那一轮序号：备注按轮次记进每轮备注表，显示取最新有结论
 // 的那一轮，重叠的旧轮次因此既不会把新轮次的结论盖掉，也不会因为新轮次没跑成而
 // 连自己的结论都留不下（见 setNoteForRound）。
@@ -286,6 +290,11 @@ func (p *Plugin) runTaskAt(ctx context.Context, t *Task, dispatched uint64, now 
 	p.mu.Unlock()
 
 	for attempt := 0; ; attempt++ {
+		// 取消已经发生：这一轮确定没有开始，返回 ErrTurnNotStarted 让派发方回滚。
+		// 不能在这里返回 nil，否则一次性任务会停在「执行中」，重启后不再补跑。
+		if ctx.Err() != nil {
+			return plugin.ErrTurnNotStarted
+		}
 		tctx, cancel := context.WithTimeout(ctx, runTimeout)
 		sid, e := p.pickSession()
 		if e != nil {
@@ -293,6 +302,12 @@ func (p *Plugin) runTaskAt(ctx context.Context, t *Task, dispatched uint64, now 
 			i18n.Logf(p.langOf(), "log.scheduler.no_session", "scheduler: 任务 %s 找不到可用会话: %v", t.ID, e)
 			p.setNoteForRound(t, dispatched, prompt.T(lang, "prompt.scheduler.note.no_session", "找不到可用会话"))
 			return nil
+		}
+		// 查会话可能花掉一段时间（新建会话也要落盘）。查完发现已经取消，说明轮次
+		// 还没开始，同样按「没有发生」回滚，而不是带着已取消的 ctx 去调 RunTurn。
+		if ctx.Err() != nil {
+			cancel()
+			return plugin.ErrTurnNotStarted
 		}
 		_, e = runTurn(tctx, sid, prompt.T(lang, "prompt.scheduler.task_prefix", taskPrefixZH)+t.Content)
 		cancel()
@@ -322,7 +337,8 @@ func (p *Plugin) runTaskAt(ctx context.Context, t *Task, dispatched uint64, now 
 			select {
 			case <-time.After(busyRetryEvery):
 			case <-ctx.Done():
-				return nil
+				// 重试还没开始就停了：本轮同样没有发生，交给派发方回滚。
+				return plugin.ErrTurnNotStarted
 			}
 		default:
 			if ctx.Err() != nil {
