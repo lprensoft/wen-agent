@@ -579,52 +579,25 @@ func (p *Plugin) maybeDecayAt(now time.Time) {
 // 再设一次——那正是它实测中最可靠触发的场景。比基础值快的设定保留：热聊中调快
 // 的节奏不该被一条新消息打回去。往快超过常态是带社交判断的决定，仍归模型。
 func (p *Plugin) OnTurnEnd(ctx context.Context, ev plugin.TurnEndEvent) {
-	// 真人轮次结束时的可见域就是下一拍要落的那一域——人格可能在上一拍之后切过。
-	// 放在 Origin 判断之前：远程 IM 的真人轮次同样会切换人格，同样要刷新。
-	hadFirst := false
-	if ev.Interactive {
-		p.observeCueScope(ev.SessionID, plugin.ScopeFrom(ctx), clock.Now(ctx))
-		// 首拍是新增的短延迟：任何真人轮次（含远程 IM）都该取消它。
-		p.mu.Lock()
-		hadFirst = !p.firstBeatAt.IsZero()
-		if hadFirst {
-			p.firstBeatAt = time.Time{}
-		}
-		wake := p.wake
-		p.mu.Unlock()
-		if hadFirst && wake != nil {
-			select {
-			case wake <- struct{}{}:
-			default:
-			}
-		}
-	}
-	if ev.Origin != "" {
-		// 远程 IM 的真人轮次在轮次锁内收尾：倒计时重置推迟到 OnSessionIdle，
-		// 否则 resetClockLocked 会在这里清掉撞忙重试，心跳立刻再撞一次忙。
-		if ev.Interactive {
-			p.mu.Lock()
-			if p.pendingResetAt.IsZero() || ev.EndedAt.After(p.pendingResetAt) {
-				p.pendingResetSession, p.pendingResetAt = ev.SessionID, ev.EndedAt
-			}
-			p.mu.Unlock()
-		}
-		return
-	}
 	if !ev.Interactive {
 		return
 	}
+	// 真人轮次结束时的可见域就是下一拍要落的那一域——人格可能在上一拍之后切过。
+	// Web UI 与远程 IM 的真人轮次同样会切换人格，同样要刷新。
+	p.observeCueScope(ev.SessionID, plugin.ScopeFrom(ctx), clock.Now(ctx))
+
 	p.mu.Lock()
 	endedAt := ev.EndedAt
 	if endedAt.IsZero() {
 		endedAt = p.nowTime()
 	}
+	// 下面这些是 Web 与 IM 共用的真人交互状态：新鲜度、基础节奏、暂停。
+	// 首拍是新增的短延迟，任何真人轮次都取消它。
+	hadFirst := !p.firstBeatAt.IsZero()
+	if hadFirst {
+		p.firstBeatAt = time.Time{}
+	}
 	p.lastActive = ev.EndedAt
-	// 真人刚聊完，心跳倒计时从此刻重新开始：心跳是「没人说话时才主动开口」的机制，
-	// 聊天途中插进来的心跳既打断对话，也让间隔配置失去意义。
-	p.resetClockLocked(ev.EndedAt)
-	// 状态变化要落盘，但只在确实变了时才写——本方法在轮次收尾的同步路径上，
-	// 不为每轮都付一次写盘。首拍被这次对话取消也是一次变化。
 	persist := hadFirst
 	if p.dynamic && p.cur > p.base {
 		p.cur = p.normalize(p.base)
@@ -641,13 +614,33 @@ func (p *Plugin) OnTurnEnd(ctx context.Context, ev plugin.TurnEndEvent) {
 		p.resumeDecayAfterPauseLocked(endedAt)
 		persist = true
 	}
+	// Web 的轮次收尾不在插件的会话锁里，可以立刻重置倒计时。远程 IM 的轮次由
+	// 插件发起，仍在轮次锁内：立刻 resetClockLocked 会清掉撞忙重试，让心跳立刻
+	// 再撞一次；把这段推迟到 OnSessionIdle。
+	if ev.Origin == "" {
+		// 真人刚聊完，心跳倒计时从此刻重新开始：心跳是「没人说话时才主动开口」的
+		// 机制，聊天途中插进来的心跳既打断对话，也让间隔配置失去意义。
+		p.resetClockLocked(ev.EndedAt)
+	} else if p.pendingResetAt.IsZero() || ev.EndedAt.After(p.pendingResetAt) {
+		p.pendingResetSession, p.pendingResetAt = ev.SessionID, ev.EndedAt
+	}
 	var dir string
 	var st state
 	if persist {
 		dir, st = p.snapshotStateLocked()
 	}
+	wake := p.wake
 	p.mu.Unlock()
+
 	if persist {
 		p.commitState(dir, st)
+	}
+	// Web 的 resetClockLocked 自己会叫醒循环；IM 这边只有首拍/节奏变化会改下一拍，
+	// 需要主动叫一次，等 OnSessionIdle 的重置还会再叫一次。
+	if ev.Origin != "" && persist && wake != nil {
+		select {
+		case wake <- struct{}{}:
+		default:
+		}
 	}
 }

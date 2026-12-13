@@ -55,13 +55,26 @@ func sameHost(a, b string) bool {
 	if strings.EqualFold(a, b) {
 		return true
 	}
-	return loopbackAlias(a) && loopbackAlias(b)
-}
-
-func loopbackAlias(h string) bool {
-	switch strings.ToLower(h) {
-	case "localhost", "127.0.0.1", "::1":
+	// 127.0.0.1 与 ::1 是两个可以同时监听的地址，不能当成同一个回环。
+	// localhost 的解析结果取决于系统，按「任一族」处理，宁可保守。
+	fa, fb := loopbackFamily(a), loopbackFamily(b)
+	if fa == "" || fb == "" {
+		return false
+	}
+	if fa == "any" || fb == "any" {
 		return true
 	}
-	return false
+	return fa == fb
+}
+
+func loopbackFamily(h string) string {
+	switch strings.ToLower(h) {
+	case "127.0.0.1":
+		return "v4"
+	case "::1":
+		return "v6"
+	case "localhost":
+		return "any"
+	}
+	return ""
 }

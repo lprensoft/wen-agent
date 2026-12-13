@@ -2304,8 +2304,9 @@ function buildPluginCard(p) {
   const input = document.createElement("input");
   input.type = "checkbox";
   // 开关表示「想开」而不是「此刻跑着」：初始化失败的插件仍显示为开，
-  // 用户把它关掉就是取消下次启动的自动重试。
-  input.checked = p.wanted;
+  // 用户把它关掉就是取消下次启动的自动重试。旧版服务没有 wanted，回落 enabled。
+  const wanted = p.wanted ?? p.enabled;
+  input.checked = wanted;
   const slider = document.createElement("span");
   slider.className = "slider";
   label.append(input, slider);
@@ -2344,7 +2345,7 @@ function buildPluginCard(p) {
   if (unmet.length > 0) {
     addTag(t("settings.plugins.blocked", { names: I18N.list(unmet) }), "tag-blocked");
     // 已经想开的插件要允许关掉，否则初始化失败/依赖未满足时没法取消重试意图。
-    input.disabled = !p.wanted;
+    input.disabled = !wanted;
     label.title = t("settings.plugins.blockedTitle", { names: I18N.list(unmet) });
     card.classList.add("plugin-card-blocked");
   } else if ((p.requires || []).length > 0) {

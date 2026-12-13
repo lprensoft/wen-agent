@@ -352,20 +352,31 @@ func (p *Plugin) OnSessionIdle(_ context.Context, sessionID string) {
 	}
 	p.sessionIdleGen[sessionID]++
 	// 远程 IM 的真人轮次把倒计时重置推迟到这里：锁已经释放，清掉撞忙重试
-	// 不会再让心跳撞上同一个锁。
-	if p.pendingResetSession == sessionID {
+	// 不会再让心跳撞上同一个锁。重置后的起点也在这里补一次落盘——OnTurnEnd
+	// 那次快照拿到的还是重置前的 lastBeat。
+	var dir string
+	var st state
+	reset := p.pendingResetSession == sessionID
+	if reset {
 		at := p.pendingResetAt
 		p.pendingResetSession, p.pendingResetAt = "", time.Time{}
 		p.resetClockLocked(at)
+		dir, st = p.snapshotStateLocked()
 	}
-	if p.beatRetrySession != sessionID {
-		p.mu.Unlock()
-		return
+	clearRetry := p.beatRetrySession == sessionID
+	if clearRetry {
+		p.beatRetrySession = ""
+		p.beatRetryAt = time.Time{}
 	}
-	p.beatRetrySession = ""
-	p.beatRetryAt = time.Time{}
 	wake := p.wake
 	p.mu.Unlock()
+
+	if reset {
+		p.commitState(dir, st)
+	}
+	if !reset && !clearRetry {
+		return
+	}
 	if wake == nil {
 		return
 	}

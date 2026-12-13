@@ -1035,14 +1035,15 @@ func TestResetClockCancelsFirstBeat(t *testing.T) {
 	}
 }
 
-// 远程 IM 的真人轮次也带 Origin；它仍应取消首拍，只是不重置 lastBeat/重试。
+// 远程 IM 的真人轮次也带 Origin；它仍应取消首拍，只是不在锁内重置 lastBeat/重试。
 func TestIMTurnCancelsFirstBeat(t *testing.T) {
 	p, _ := newInited(t, noTurn, map[string]any{
 		"interval_minutes": 30, "min_minutes": 5, "max_minutes": 120,
 	})
 	now := time.Now()
+	prevBeat := now.Add(-10 * time.Minute)
 	p.mu.Lock()
-	p.lastBeat = now
+	p.lastBeat = prevBeat
 	p.firstBeatAt = now.Add(5 * time.Minute)
 	p.beatRetryAt = now.Add(time.Minute)
 	p.beatRetrySession = "s"
@@ -1062,8 +1063,61 @@ func TestIMTurnCancelsFirstBeat(t *testing.T) {
 	if retry.IsZero() {
 		t.Error("IM 轮次在锁内，重试不应在这里被清掉")
 	}
-	if want := now.Add(30 * time.Minute); !next.Equal(want) {
+	if want := prevBeat.Add(30 * time.Minute); !next.Equal(want) {
 		t.Errorf("下一拍 = %v，want %v", next, want)
+	}
+	st := p.loadStateLocked()
+	if !st.FirstBeatAt.IsZero() {
+		t.Errorf("首拍取消没有落盘: %v", st.FirstBeatAt)
+	}
+	if !st.LastBeat.Equal(prevBeat) {
+		t.Errorf("OnTurnEnd 不该在锁内重置 lastBeat: %v", st.LastBeat)
+	}
+
+	// 锁释放后补上倒计时重置，并把它落盘。
+	p.OnSessionIdle(context.Background(), "s")
+	st = p.loadStateLocked()
+	if !st.LastBeat.Equal(now) || !st.FirstBeatAt.IsZero() {
+		t.Errorf("会话空闲后未重置并落盘: lastBeat=%v firstBeatAt=%v", st.LastBeat, st.FirstBeatAt)
+	}
+}
+
+// IM 真人轮次也要更新新鲜度、恢复基础间隔、解除旧暂停——这些不需要等会话解锁。
+func TestIMTurnAppliesInteractiveState(t *testing.T) {
+	p, _ := newInited(t, noTurn, map[string]any{
+		"interval_minutes": 30, "min_minutes": 5, "max_minutes": 120, "dynamic": true,
+	})
+	now := time.Now()
+	p.mu.Lock()
+	p.lastBeat = now.Add(-10 * time.Minute)
+	p.lastActive = now.Add(-time.Hour)
+	p.cur = 45 * time.Minute
+	p.adjusted = true
+	p.base = 30 * time.Minute
+	p.pausedUntil = now.Add(time.Hour)
+	p.pausedAt = now.Add(-time.Hour)
+	p.mu.Unlock()
+
+	p.OnTurnEnd(context.Background(), plugin.TurnEndEvent{
+		SessionID: "s", Origin: "telegram_bot", Interactive: true,
+		StartedAt: now.Add(-time.Minute), EndedAt: now,
+	})
+
+	p.mu.Lock()
+	cur, adjusted, paused, lastActive := p.cur, p.adjusted, p.pausedUntil, p.lastActive
+	p.mu.Unlock()
+	if cur != 30*time.Minute || adjusted {
+		t.Errorf("IM 后节奏 = %v adjusted=%v，应恢复到基础间隔", cur, adjusted)
+	}
+	if !paused.IsZero() {
+		t.Errorf("IM 后旧暂停仍在: %v", paused)
+	}
+	if !lastActive.Equal(now) {
+		t.Errorf("IM 后 lastActive = %v，want %v", lastActive, now)
+	}
+	st := p.loadStateLocked()
+	if st.IntervalSeconds != 1800 || st.Adjusted || !st.PausedUntil.IsZero() {
+		t.Errorf("状态未落盘: interval=%d adjusted=%v paused=%v", st.IntervalSeconds, st.Adjusted, st.PausedUntil)
 	}
 }
 
