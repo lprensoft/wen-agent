@@ -287,7 +287,11 @@ func (p *Plugin) runTaskAt(ctx context.Context, t *Task, dispatched uint64, now 
 
 	p.mu.Lock()
 	runTurn, lang, manual := p.runTurn, p.lang, p.manual
+	timeout := p.runTimeout
 	p.mu.Unlock()
+	if timeout <= 0 {
+		timeout = defaultRunTimeout
+	}
 
 	for attempt := 0; ; attempt++ {
 		// 取消已经发生：这一轮确定没有开始，返回 ErrTurnNotStarted 让派发方回滚。
@@ -295,8 +299,8 @@ func (p *Plugin) runTaskAt(ctx context.Context, t *Task, dispatched uint64, now 
 		if ctx.Err() != nil {
 			return plugin.ErrTurnNotStarted
 		}
-		tctx, cancel := context.WithTimeout(ctx, runTimeout)
-		sid, e := p.pickSession(ctx)
+		tctx, cancel := context.WithTimeout(ctx, timeout)
+		sid, e := p.pickSession(tctx)
 		// 先看这次尝试自己的 ctx：查询期间父上下文被取消，或查询耗尽了单次任务的
 		// 超时，都说明轮次还没开始。这要排在查询错误之前——查询失败可能正是取消
 		// 引起的，按「找不到会话」处理会把一次没发生的任务留在「执行中」。

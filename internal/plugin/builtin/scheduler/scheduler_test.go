@@ -198,6 +198,39 @@ func TestPickSessionSkipsNewSessionAfterCancel(t *testing.T) {
 	}
 }
 
+// slowSessions 在查询会话上耗掉单次任务的时间预算。
+type slowSessions struct{ delay time.Duration }
+
+func (s slowSessions) LastActive() (string, time.Time, error) {
+	time.Sleep(s.delay)
+	return "", time.Time{}, nil
+}
+func (slowSessions) LastInteraction() (time.Time, error) { return time.Time{}, nil }
+func (slowSessions) Exists(string) bool                  { return true }
+
+// 查询会话耗尽单次任务超时：新建会话也一样要有副作用前的取消检查，
+// 否则任务虽然回滚了，空会话已经落盘。
+func TestRunTaskTimeoutSkipsNewSession(t *testing.T) {
+	p, _ := newInited(t, noTurn)
+	created := 0
+	p.mu.Lock()
+	p.runTimeout = 20 * time.Millisecond
+	p.sessions = slowSessions{delay: 100 * time.Millisecond}
+	p.newSession = func() (string, error) {
+		created++
+		return "sess-1", nil
+	}
+	p.mu.Unlock()
+
+	task := &Task{ID: "t1", Content: "到点了", Type: typeOnce, At: time.Now(), CreatedAt: time.Now()}
+	if err := p.runTaskAt(context.Background(), task, 1, time.Now()); !errors.Is(err, plugin.ErrTurnNotStarted) {
+		t.Fatalf("超时应按轮次未开始处理，得到 %v", err)
+	}
+	if created != 0 {
+		t.Errorf("超时后仍新建了 %d 个会话", created)
+	}
+}
+
 // 查询会话期间取消：轮次确定没有开始，一次性任务要回滚，不能停在「执行中」。
 func TestDispatchRollsBackWhenCanceledWhilePickingSession(t *testing.T) {
 	p, _ := newInited(t, noTurn)
