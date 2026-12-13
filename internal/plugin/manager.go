@@ -44,7 +44,7 @@ type Status struct {
 	Enabled     bool   `json:"enabled"`
 	Inited      bool   `json:"inited"`
 	// InitError 是最近一次初始化的失败原因。
-	// Enabled=false 且这里非空：不是用户关的，是启动失败；
+	// Enabled=false 且这里非空：不是用户关的，而是它最近一次初始化失败；
 	// Enabled=true 且这里非空：最后一次保存的配置没生效，仍在用旧配置。
 	InitError string   `json:"init_error,omitempty"`
 	ToolNames []string `json:"tool_names"`
@@ -953,7 +953,10 @@ func (m *Manager) loadDiagnosticsLocked() map[string]pluginDiagnostic {
 	if err != nil {
 		return m.diag
 	}
-	if err := json.Unmarshal(raw, &m.diag); err != nil || m.diag == nil {
+	if err := json.Unmarshal(raw, &m.diag); err != nil {
+		i18n.Logf(m.lang(), "log.plugin.bad_diagnostics", "插件诊断文件无效，已忽略: %v", err)
+		m.diag = map[string]pluginDiagnostic{}
+	} else if m.diag == nil {
 		m.diag = map[string]pluginDiagnostic{}
 	}
 	return m.diag

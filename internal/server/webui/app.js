@@ -574,9 +574,10 @@ async function loadSessions() {
     title.textContent = label;
     li.appendChild(title);
 
-    // 机器发起的会话在侧栏留一个记号：它可能是心跳或定时任务新建的，
-    // 不标出来就只是一条自己冒出来的「新会话」。悬停可看具体发起方。
-    if (m.created_by) {
+    // 机器发起、还没有人说过话的会话在侧栏留一个记号：它可能是心跳或定时任务
+    // 新建的，不标出来就只是一条自己冒出来的「新会话」。一旦有人在这里说过话，
+    // 它就和普通会话没有分别，标签随之消失。悬停可看具体发起方。
+    if (m.created_by && !m.last_active_at) {
       const badge = document.createElement("span");
       badge.className = "session-origin";
       badge.textContent = t("session.background");

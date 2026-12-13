@@ -36,8 +36,8 @@ func TestDailyLogWriterAndLatest(t *testing.T) {
 func TestPruneOldLogs(t *testing.T) {
 	dir := t.TempDir()
 	now := time.Now()
-	old := filepath.Join(dir, logFileName(now.AddDate(0, 0, -logKeepDays-1)))
-	keep := filepath.Join(dir, logFileName(now.AddDate(0, 0, -1)))
+	old := filepath.Join(dir, logFileName(now.AddDate(0, 0, -logKeepDays)))
+	keep := filepath.Join(dir, logFileName(now.AddDate(0, 0, -(logKeepDays-1))))
 	other := filepath.Join(dir, "notes.txt")
 	for _, p := range []string{old, keep, other} {
 		if err := os.WriteFile(p, []byte("x"), 0o600); err != nil {

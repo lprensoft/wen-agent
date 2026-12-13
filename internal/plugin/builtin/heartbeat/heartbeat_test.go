@@ -959,6 +959,17 @@ func TestFreshInstallFirstBeatCappedByInterval(t *testing.T) {
 	}
 }
 
+// 用户设的「最快间隔」同样是别太频繁，第一拍不该绕过它。
+func TestFreshInstallFirstBeatHonoursMinInterval(t *testing.T) {
+	p := &Plugin{cur: 60 * time.Minute, minIv: 10 * time.Minute}
+	now := time.Now()
+
+	got := p.resumeLastBeat(time.Time{}, time.Time{}, now)
+	if d := got.Add(p.cur).Sub(now); d != 10*time.Minute {
+		t.Errorf("第一拍在 %v 后，应不短于最快间隔 %v", d, 10*time.Minute)
+	}
+}
+
 // 间隔一律取整到分钟：三个间隔配置项的单位都是分钟，亚分钟的精度用户表达不出来。
 func TestNormalizeRoundsToMinutes(t *testing.T) {
 	p := &Plugin{minIv: 5 * time.Minute, maxIv: 120 * time.Minute}

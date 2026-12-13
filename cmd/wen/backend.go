@@ -174,6 +174,9 @@ func newOfflineBackend(cfg *config.Config) (*offlineBackend, error) {
 		return nil, fmt.Errorf(tr("cli.err.load_auth", "加载访问口令失败: %w"), err)
 	}
 	plugins := buildPlugins(cfg, plugin.InitContext{
+		// 离线后端也要带上界面语言：日志与状态行按它取，配置项的默认值也按它
+		// 解析（与在线路径的中文/英文两份不能分叉）。
+		Lang:       uiLang,
 		Workdir:    cfg.Agent.Workdir,
 		SessionDir: cfg.SessionDir(),
 	}, nil, plugin.WithoutInit())

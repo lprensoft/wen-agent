@@ -80,6 +80,8 @@ func (w *dailyLogWriter) rotateLocked(now time.Time) error {
 		w.day = ""
 		return err
 	}
+	// 已存在的文件不会被 O_CREATE 的 mode 收窄：升级前留下的 0644 要在这里补一次。
+	_ = os.Chmod(path, 0o600)
 	w.f, w.day = f, day
 	// 轮转时顺手清理过期文件；启动时也走这里，所以不必另找时机。
 	pruneOldLogs(w.dir, now)
@@ -146,7 +148,9 @@ func pruneOldLogs(dir string, now time.Time) {
 	if err != nil {
 		return
 	}
-	cutoff := now.AddDate(0, 0, -logKeepDays)
+	// 保留「今天 + 之前 logKeepDays-1 天」，共 logKeepDays 个日期。按日期字符串比较：
+	// 文件名里只有日期，拿带时分秒的 now 去比会把边界那一天误判成过期。
+	cutoff := now.AddDate(0, 0, -(logKeepDays - 1)).Format("2006-01-02")
 	for _, e := range entries {
 		if e.IsDir() {
 			continue
@@ -156,7 +160,7 @@ func pruneOldLogs(dir string, now time.Time) {
 			continue
 		}
 		day, err := time.Parse("2006-01-02", strings.TrimSuffix(strings.TrimPrefix(name, logPrefix), logSuffix))
-		if err != nil || !day.Before(cutoff) {
+		if err != nil || day.Format("2006-01-02") >= cutoff {
 			continue
 		}
 		_ = os.Remove(filepath.Join(dir, name))

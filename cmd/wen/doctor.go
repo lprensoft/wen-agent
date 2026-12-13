@@ -28,9 +28,10 @@ const (
 
 // runDoctor 做一次只读体检：配置、模型、目录、日志、端口、插件。
 //
-// 它刻意不初始化插件，也不发任何网络请求。插件为什么没起来，从
-// plugins.diagnostics.json 与 plugins.state.json 读；正在运行的服务则走在线接口，
-// 拿的是它内存里的实时状态。这样即使服务起不来，doctor 也能把原因说出来。
+// 它刻意不初始化插件，也不发任何网络请求——服务正在跑时同样只读本地落盘的状态，
+// 不经过它的 HTTP 接口。这样即使服务起不来、或设置了口令而当前进程拿不到凭据，
+// doctor 也能把原因说出来；插件为什么没起来，从 plugins.diagnostics.json 与
+// plugins.state.json 读。
 func runDoctor(args []string) error {
 	fs := flag.NewFlagSet("doctor", flag.ExitOnError)
 	configPath := fs.String("c", "", tr("cli.flag.config", "配置文件路径（默认 ./config.yaml 或 ~/.wen/config.yaml）"))
@@ -50,10 +51,11 @@ func runDoctor(args []string) error {
 	}
 
 	// 配置文件本身：没有它是正常的（全部用默认值），但要说清楚。
+	// 这不是「注意」——config.yaml 整个是可选的，缺它不该让体检看起来有问题。
 	if _, err := os.Stat(path); err == nil {
 		add(tr("cli.doctor.config", "配置文件"), doctorOK, path)
 	} else {
-		add(tr("cli.doctor.config", "配置文件"), doctorWarn,
+		add(tr("cli.doctor.config", "配置文件"), doctorOK,
 			tr("cli.doctor.config_default", "没有配置文件，全部使用默认值"))
 	}
 
@@ -67,7 +69,7 @@ func runDoctor(args []string) error {
 	status, detail = dirCheck(logDir)
 	add(tr("cli.doctor.log_dir", "日志目录"), status, detail)
 
-	b, berr := openBackend(cfg)
+	b, berr := newOfflineBackend(cfg)
 	if berr != nil {
 		add(tr("cli.doctor.backend", "配置后端"), doctorFail, berr.Error())
 	}
@@ -102,12 +104,15 @@ func runDoctor(args []string) error {
 		}
 	}
 
-	// 端口：能监听就是可用；监听不了但本实例正在跑，也算正常。
+	// 端口：能监听就是可用；监听不了但**同一个端口**上正是本目录的实例，也算正常。
+	// 只按「有实例在跑」放行是不够的：实例若换了端口跑，配置里的这个端口仍可能在
+	// 下次启动时被别的程序占着。
 	addr := fmt.Sprintf("%s:%d", cfg.Server.Host, cfg.Server.Port)
 	if ln, err := net.Listen("tcp", addr); err == nil {
 		_ = ln.Close()
 		add(tr("cli.doctor.port", "监听端口"), doctorOK, addr)
-	} else if info, state := runlock.ReadState(cfg.BaseDir); state == runlock.StateRunning && reachable(info.Addr) {
+	} else if info, state := runlock.ReadState(cfg.BaseDir); state == runlock.StateRunning &&
+		reachable(info.Addr) && portOf(info.Addr) == fmt.Sprint(cfg.Server.Port) {
 		add(tr("cli.doctor.port", "监听端口"), doctorOK,
 			trf("cli.doctor.port_running", "%s（由正在运行的实例占用）", info.Addr))
 	} else {
@@ -150,31 +155,37 @@ func doctorPlugins(add func(string, int, string), b backend) {
 		add(tr("cli.doctor.plugins", "插件"), doctorFail, err.Error())
 		return
 	}
-	enabled, disabled, failed := 0, 0, 0
+	enabled, disabled, failed, unmet := 0, 0, 0, 0
 	for _, p := range list {
-		if p.Enabled {
+		// 三档互斥：失败的不再算「启用」或「关闭」，否则三个数字加起来会超过
+		// 插件总数，读起来像统计错了。
+		switch {
+		case p.InitError != "":
+			failed++
+		case p.Enabled:
 			enabled++
-		} else {
+		default:
 			disabled++
 		}
-		if p.InitError != "" {
-			failed++
+		if p.InitError == "" && !p.Enabled && len(p.Unmet) > 0 {
+			unmet++
 		}
 	}
 	status := doctorOK
-	if failed > 0 {
+	switch {
+	case failed > 0:
 		status = doctorFail
+	case unmet > 0:
+		status = doctorWarn
 	}
 	add(tr("cli.doctor.plugins", "插件"), status,
-		trf("cli.doctor.plugins_summary", "启用 %d · 关闭 %d · 初始化失败 %d", enabled, disabled, failed))
+		trf("cli.doctor.plugins_summary", "启用 %d · 关闭 %d · 未生效 %d", enabled, disabled, failed))
 
 	for _, p := range list {
 		if p.InitError != "" {
-			label := trf("cli.doctor.plugin_failed", "插件 %s", p.Name)
-			if p.Enabled {
-				label = trf("cli.doctor.plugin_not_applied", "插件 %s（配置未生效）", p.Name)
-			}
-			add(label, doctorFail, p.InitError)
+			// 这里的 enabled 是持久化下来的「想开」，不是此刻真的跑着；不再加
+			// 「配置未生效」这类需要运行时才能判定的后缀，只报插件名与原因。
+			add(trf("cli.doctor.plugin_failed", "插件 %s", p.Name), doctorFail, p.InitError)
 			continue
 		}
 		if !p.Enabled && len(p.Unmet) > 0 {
@@ -182,6 +193,15 @@ func doctorPlugins(add func(string, int, string), b backend) {
 				trf("cli.doctor.plugin_unmet_detail", "依赖未满足：%s", joinNames(p.Unmet)))
 		}
 	}
+}
+
+// portOf 取监听地址里的端口；解析不了时返回空串（与任何配置端口都不相等）。
+func portOf(addr string) string {
+	_, port, err := net.SplitHostPort(addr)
+	if err != nil {
+		return ""
+	}
+	return port
 }
 
 func joinNames(names []string) string {

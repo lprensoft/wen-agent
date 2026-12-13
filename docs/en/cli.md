@@ -60,8 +60,8 @@ What it checks:
 | Config / session / log directories | They can be created and written |
 | Model | The selected provider exists, and an API key is set when one is required |
 | Access control | A password is set, or none is set and the service listens locally |
-| Listen port | It can be bound, or it is already held by this directory's running instance |
-| Plugins | Every enabled plugin initialised; failures and unmet dependencies are listed with reasons |
+| Listen port | It can be bound, or this directory's running instance already holds the same port |
+| Plugins | Counts enabled, disabled and "not in effect" from the persisted state; the last initialisation failure and unmet dependencies are listed with reasons |
 
 It exits non-zero when a check fails and prints the path of the latest log file at the end.
 

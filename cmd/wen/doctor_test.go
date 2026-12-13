@@ -29,6 +29,21 @@ func TestDirCheckReportsUnwritable(t *testing.T) {
 	}
 }
 
+func TestPortOf(t *testing.T) {
+	cases := map[string]string{
+		"127.0.0.1:8080": "8080",
+		"0.0.0.0:8080":   "8080",
+		"[::1]:8080":     "8080",
+		"bad":            "",
+		"":               "",
+	}
+	for addr, want := range cases {
+		if got := portOf(addr); got != want {
+			t.Errorf("portOf(%q) = %q，want %q", addr, got, want)
+		}
+	}
+}
+
 func TestJoinNames(t *testing.T) {
 	if got := joinNames([]string{"a", "b"}); got != "a"+tr("cli.doctor.name_sep", "、")+"b" {
 		t.Errorf("joinNames = %q", got)

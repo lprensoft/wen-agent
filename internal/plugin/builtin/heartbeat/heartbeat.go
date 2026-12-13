@@ -655,7 +655,8 @@ const startupGrace = 2 * time.Minute
 // 此前首次启用会等满一个完整间隔（默认半小时），而这一拍很可能新建一个会话：
 // 用户看到的是一个没有任何标题的新会话自己冒出来，既不知道为什么，也不知道该
 // 等多久。给一次「见面礼」——先短一点醒来一次，让侧栏那条会话有内容、有来历；
-// 间隔本身仍按配置走，这里只影响第一拍。
+// 间隔本身仍按配置走，这里只影响第一拍。实际值取它与「最快间隔」中较长者，
+// 再不超过当前间隔：用户把最快间隔调大，同样是在说「别太频繁」。
 const firstBeatDelay = 5 * time.Minute
 
 // resumeLastBeat 定出重启后的倒计时起点。
@@ -669,13 +670,18 @@ func (p *Plugin) resumeLastBeat(lastBeat, lastActive, now time.Time) time.Time {
 		last = lastActive
 	}
 	if last.IsZero() {
-		// 没有先前状态（首次启用）：先短一点醒来一次，但不超过一个完整间隔。
+		// 没有先前状态（首次启用）：先短一点醒来一次，但不超过一个完整间隔，
+		// 也不短于用户设的最快间隔——那同样是「别太频繁」的配置，首拍没理由绕过。
 		// 返回值是倒计时起点而不是下一拍时刻，所以这里预先减去整个间隔：
 		// last + cur = now + first。起点落在过去是正常的，nextBeatAt 只认这个和。
 		if p.cur <= 0 {
 			return now
 		}
-		return now.Add(min(firstBeatDelay, p.cur) - p.cur)
+		first := max(firstBeatDelay, p.minIv)
+		if first > p.cur {
+			first = p.cur
+		}
+		return now.Add(first - p.cur)
 	}
 	if earliest := now.Add(startupGrace - p.cur); last.Before(earliest) {
 		return earliest // 已经过期，补一次，但至少等到宽限期之后
