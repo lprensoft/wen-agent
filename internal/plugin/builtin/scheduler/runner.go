@@ -31,6 +31,11 @@ func (p *Plugin) loop(ctx context.Context, ready <-chan struct{}) {
 		case <-p.wake: // 任务表变了，重算
 			timer.Stop()
 		case <-timer.C:
+			// 取消与到点同时就绪时，select 可能选到定时器；不要再派发一轮
+			// 「已经在停」的任务。
+			if ctx.Err() != nil {
+				return
+			}
 			_ = p.dispatchDueAt(ctx, p.nowTime())
 		}
 	}
@@ -123,6 +128,11 @@ func stateOf(t *Task) taskState {
 // Done 再当作失败。手动模式同步执行，遇到「轮次未开始」或预算拦下就回滚当前项并
 // 向上返回；生产模式仍每个任务一个 goroutine。
 func (p *Plugin) dispatchDueAt(ctx context.Context, now time.Time) error {
+	// 已经取消（或超时）就什么都不做：派发会把一次性任务先标成「执行中」并置
+	// Done，随后轮次因取消没跑成，这条任务就再也不会补跑了。
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	p.mu.Lock()
 	due := make([]*Task, 0)
 	for _, t := range p.tasks {
@@ -134,6 +144,9 @@ func (p *Plugin) dispatchDueAt(ctx context.Context, now time.Time) error {
 	p.mu.Unlock()
 
 	for _, t := range due {
+		if err := ctx.Err(); err != nil {
+			return err // 取消发生在派发途中：后面的任务保持待处理
+		}
 		p.mu.Lock()
 		// 同一轮里前一项可能已经改过状态（例如 once 完成后表被重写），重新核对。
 		if !t.dueAt(now) {

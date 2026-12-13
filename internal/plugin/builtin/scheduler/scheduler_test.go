@@ -96,6 +96,33 @@ func TestLoopWaitsForReady(t *testing.T) {
 	}
 }
 
+// 取消之后不再派发：一次性任务不能被先标成「执行中」再因取消没跑，
+// 否则重启后它已经被当作完成，再也不会补跑。
+func TestDispatchSkipsCanceledContext(t *testing.T) {
+	p, _ := newInited(t, noTurn)
+	now := time.Now()
+	task := &Task{
+		ID: "t1", Content: "到点了", Type: typeOnce,
+		At: now.Add(-time.Minute), CreatedAt: now,
+	}
+	p.mu.Lock()
+	p.tasks = []*Task{task}
+	p.mu.Unlock()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if err := p.dispatchDueAt(ctx, now); err == nil {
+		t.Fatal("已取消时派发应返回错误")
+	}
+
+	p.mu.Lock()
+	done, note := task.Done, task.Note
+	p.mu.Unlock()
+	if done || note != "" {
+		t.Errorf("取消后任务不该被标记：done=%v note=%q", done, note)
+	}
+}
+
 func mustExec(t *testing.T, tool plugin.Tool, args string) string {
 	t.Helper()
 	out, err := tool.Execute(context.Background(), json.RawMessage(args))
