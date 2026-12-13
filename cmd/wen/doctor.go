@@ -7,7 +7,6 @@ import (
 	"os"
 
 	"wen/internal/config"
-	"wen/internal/modelcfg"
 	"wen/internal/runlock"
 	"wen/internal/server"
 	"wen/internal/version"
@@ -74,47 +73,57 @@ func runDoctor(args []string) error {
 		add(tr("cli.doctor.backend", "配置后端"), doctorFail, berr.Error())
 	}
 
-	// 模型只看 Resolve 的结果（有没有提供商、有没有密钥），不试连——试连要花钱。
+	// 模型直接复用启动路径的 ResolveChain：提供商、模型、去掉空白后的密钥与备用模型
+	// 用同一套判据。只看结果，不试连——试连要花钱。
+	hasPassword := false
 	if b != nil {
-		if doc, err := b.loadModels(); err != nil {
+		if chain, err := b.models.ResolveChain(uiLang); err != nil {
 			add(tr("cli.doctor.model", "模型"), doctorFail, err.Error())
-		} else if doc.Current.Provider == "" {
+		} else if len(chain) == 0 {
 			add(tr("cli.doctor.model", "模型"), doctorFail,
 				tr("cli.doctor.model_none", "未配置（运行 wen onboard）"))
-		} else if p, ok := findProviderView(doc, doc.Current.Provider); !ok {
-			add(tr("cli.doctor.model", "模型"), doctorFail,
-				trf("cli.doctor.model_missing", "当前提供商 %s 不在配置里", doc.Current.Provider))
-		} else if !p.HasAPIKey && modelcfg.RequiresKey(p.BaseURL) {
-			add(tr("cli.doctor.model", "模型"), doctorFail,
-				trf("cli.doctor.model_no_key", "%s / %s 缺 API Key，无法使用", doc.Current.Provider, doc.Current.Model))
 		} else {
-			add(tr("cli.doctor.model", "模型"), doctorOK, doc.Current.Provider+" / "+doc.Current.Model)
+			add(tr("cli.doctor.model", "模型"), doctorOK, chain[0].ProviderName+" / "+chain[0].ModelID)
 		}
 
 		// 访问控制：没口令又配了对外监听时，服务启动会降级为只监听 127.0.0.1。
 		if auth, err := b.loadAuth(); err != nil {
 			add(tr("cli.doctor.auth", "访问控制"), doctorFail, err.Error())
-		} else if auth.HasPassword {
-			add(tr("cli.doctor.auth", "访问控制"), doctorOK, tr("cli.doctor.auth_set", "已设置口令"))
-		} else if server.IsLoopbackHost(cfg.Server.Host) {
-			add(tr("cli.doctor.auth", "访问控制"), doctorOK, tr("cli.doctor.auth_loopback", "未设置口令（只监听本机）"))
 		} else {
-			add(tr("cli.doctor.auth", "访问控制"), doctorWarn,
-				tr("cli.doctor.auth_exposed", "未设置口令，启动时会降级为只监听 127.0.0.1"))
+			hasPassword = auth.HasPassword
+			if auth.HasPassword {
+				add(tr("cli.doctor.auth", "访问控制"), doctorOK, tr("cli.doctor.auth_set", "已设置口令"))
+			} else if server.IsLoopbackHost(cfg.Server.Host) {
+				add(tr("cli.doctor.auth", "访问控制"), doctorOK, tr("cli.doctor.auth_loopback", "未设置口令（只监听本机）"))
+			} else {
+				add(tr("cli.doctor.auth", "访问控制"), doctorWarn,
+					tr("cli.doctor.auth_exposed", "未设置口令，启动时会降级为只监听 127.0.0.1"))
+			}
 		}
 	}
 
-	// 端口：能监听就是可用；监听不了但**同一个端口**上正是本目录的实例，也算正常。
-	// 只按「有实例在跑」放行是不够的：实例若换了端口跑，配置里的这个端口仍可能在
-	// 下次启动时被别的程序占着。
-	addr := fmt.Sprintf("%s:%d", cfg.Server.Host, cfg.Server.Port)
+	// 端口：用实际会监听的地址（未设口令时 serve 会降级到 127.0.0.1），否则会拿一个
+	// 已经不在的网卡地址去 bind，把能正常启动的配置报成失败。监听不了但**同一个端口**
+	// 上正是本目录的实例，也算正常；只按「有实例在跑」放行不够，实例换端口跑时配置
+	// 里的这个端口仍可能在下次启动时被别的程序占着。
+	addr, _, downgraded := listenAddr(cfg, hasPassword)
 	if ln, err := net.Listen("tcp", addr); err == nil {
 		_ = ln.Close()
-		add(tr("cli.doctor.port", "监听端口"), doctorOK, addr)
-	} else if info, state := runlock.ReadState(cfg.BaseDir); state == runlock.StateRunning &&
-		reachable(info.Addr) && portOf(info.Addr) == fmt.Sprint(cfg.Server.Port) {
-		add(tr("cli.doctor.port", "监听端口"), doctorOK,
-			trf("cli.doctor.port_running", "%s（由正在运行的实例占用）", info.Addr))
+		detail := addr
+		if downgraded {
+			detail = trf("cli.doctor.port_downgraded", "%s（配置的 %s 会降级到本机）", addr, cfg.Server.Host)
+		}
+		add(tr("cli.doctor.port", "监听端口"), doctorOK, detail)
+	} else if info, state := runlock.ReadState(cfg.BaseDir); state != runlock.StateNone &&
+		portOf(info.Addr) == fmt.Sprint(cfg.Server.Port) {
+		// 只认本地运行登记与进程身份，不做 HTTP 探活：doctor 的承诺是不发网络请求。
+		if state == runlock.StateRunning {
+			add(tr("cli.doctor.port", "监听端口"), doctorOK,
+				trf("cli.doctor.port_running", "%s（由正在运行的实例占用）", info.Addr))
+		} else {
+			add(tr("cli.doctor.port", "监听端口"), doctorWarn,
+				trf("cli.doctor.port_unverified", "%s 被占用；本目录的实例登记无法核实", info.Addr))
+		}
 	} else {
 		add(tr("cli.doctor.port", "监听端口"), doctorFail,
 			trf("cli.doctor.port_taken", "%s 不可用：%v", addr, err))

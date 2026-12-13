@@ -27,6 +27,7 @@ func TestNextBeatPulledForwardByCue(t *testing.T) {
 
 	p.mu.Lock()
 	p.lastBeat = time.Now()
+	p.firstBeatAt = time.Time{} // 模拟上一次心跳已经发生
 	base := p.nextBeatLocked()
 	p.mu.Unlock()
 
@@ -59,6 +60,7 @@ func TestNextBeatPulledForwardByCue(t *testing.T) {
 	postCue("下雨了")
 	q.mu.Lock()
 	q.lastBeat = time.Now()
+	q.firstBeatAt = time.Time{} // 模拟已有上一次心跳，固定节奏只看 lastBeat
 	fixed := q.nextBeatLocked()
 	q.mu.Unlock()
 	if got := fixed.Sub(q.lastBeat); got != 60*time.Minute {
@@ -81,6 +83,7 @@ func TestNextBeatIgnoresOtherDomainCuesForPull(t *testing.T) {
 	p.takeCues(turnCueCtx("outer", []string{"outer"}), "") // 记住上一次心跳的可读域
 	p.mu.Lock()
 	p.lastBeat = time.Now()
+	p.firstBeatAt = time.Time{} // 模拟上一次心跳已经发生
 	base := p.nextBeatLocked()
 	p.mu.Unlock()
 
@@ -128,6 +131,7 @@ func TestPersonaSwitchRefreshesPullScope(t *testing.T) {
 	p.takeCues(turnCueCtx("outer", []string{"outer"}), sess.ID) // 上一次心跳属于表人格
 	p.mu.Lock()
 	p.lastBeat = time.Now()
+	p.firstBeatAt = time.Time{} // 模拟上一次心跳已经发生
 	base := p.nextBeatLocked()
 	p.mu.Unlock()
 
@@ -214,6 +218,7 @@ func TestTurnPromptRecordsScopeBeforeTurnEnds(t *testing.T) {
 	p.takeCues(turnCueCtx("outer", []string{"outer"}), sess.ID)
 	p.mu.Lock()
 	p.lastBeat = time.Now()
+	p.firstBeatAt = time.Time{} // 模拟上一次心跳已经发生
 	base := p.nextBeatLocked()
 	p.mu.Unlock()
 	cue.Post(cue.Cue{Source: "agenda", Key: "inner", Domain: "inner", Text: "里", Expire: time.Now().Add(15 * time.Minute)})

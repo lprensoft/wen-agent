@@ -58,9 +58,9 @@ What it checks:
 |---|---|
 | Config file | It can be read; a missing file is fine (all defaults) |
 | Config / session / log directories | They can be created and written |
-| Model | The selected provider exists, and an API key is set when one is required |
+| Model | Uses the same `ResolveChain` as startup: the provider, model, trimmed API key and fallbacks all resolve |
 | Access control | A password is set, or none is set and the service listens locally |
-| Listen port | It can be bound, or this directory's running instance already holds the same port |
+| Listen port | The address the service would actually use (127.0.0.1 when no password is set) can be bound, or this directory's running instance already holds the same port |
 | Plugins | Counts enabled, disabled and "not in effect" from the persisted state; the last initialisation failure and unmet dependencies are listed with reasons |
 
 It exits non-zero when a check fails and prints the path of the latest log file at the end.

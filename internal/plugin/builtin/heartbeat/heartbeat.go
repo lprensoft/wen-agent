@@ -119,7 +119,11 @@ type Plugin struct {
 	// 重置到那一刻、重启补跳又会把它拽进宽限期，都不能代表「上次心跳」。提示词里的
 	// 「距上次心跳」只认这个值。
 	lastBeatAt time.Time
-	lastDecay  time.Time // 上一次空闲衰减检查的计划时刻（按 decayEvery 推进，不跟随实际处理时刻）
+	// firstBeatAt 是首次启用那一拍的截止时刻；零值表示首拍已经发生或没有待发的首拍。
+	// 它独立于 lastBeat：公告板提前唤醒按 lastBeat+minIv 算，不能因为首拍把 lastBeat
+	// 回拨到过去而绕过用户设的最快间隔。
+	firstBeatAt time.Time
+	lastDecay   time.Time // 上一次空闲衰减检查的计划时刻（按 decayEvery 推进，不跟随实际处理时刻）
 	// clockGen 每收到一次倒计时重设就加一，即使新时刻没有前移（延迟到达的轮次
 	// 结束通知会带早于本次尝试的时间戳）。撞忙结果回来时凭它认出「这次尝试的
 	// 起点已经不是当前倒计时」，不去回滚别人刚定下的节奏。
@@ -509,7 +513,9 @@ func (p *Plugin) Init(ictx plugin.InitContext, cfg map[string]any) error {
 	}
 	p.cur, p.adjusted = st.resolve(p.base, p.dynamic, p.normalize)
 	p.lastActive = p.probeLastActiveLocked()
-	p.lastBeat = p.resumeLastBeat(st.LastBeat, p.lastActive, p.nowTime())
+	now := p.nowTime()
+	p.lastBeat = p.resumeLastBeat(st.LastBeat, p.lastActive, now)
+	p.firstBeatAt = p.resumeFirstBeat(st, p.lastActive, now)
 	// 只认真正记过心跳的时刻。旧状态没有这个字段时留零：宁可第一次醒来先不报
 	// 「距上次心跳」，也不能把 LastBeat（可能只是首次启用时写下的倒计时起点）
 	// 当成一次真实心跳。
@@ -619,6 +625,9 @@ type state struct {
 	// 真人说话会把它重置到谈话时刻，重启补跳又会把它拽进宽限期；提示词里的
 	// 「距上次心跳」不能拿它算。
 	LastBeatAt time.Time `json:"last_beat_at,omitempty"`
+	// FirstBeatAt 是首次启用那一拍的截止时刻。与 LastBeat 分开：它只影响第一拍，
+	// 不参与倒计时起点，公告板提前唤醒因此不会把首拍拉到最快间隔之前。
+	FirstBeatAt time.Time `json:"first_beat_at,omitempty"`
 	// Context 是模型切到的情境（对应配置里的情境提示词名）。
 	Context string `json:"context,omitempty"`
 	// PausedUntil / PausedAt：暂停到何时、设于何时。要恢复暂停必须两个都看——
@@ -670,23 +679,46 @@ func (p *Plugin) resumeLastBeat(lastBeat, lastActive, now time.Time) time.Time {
 		last = lastActive
 	}
 	if last.IsZero() {
-		// 没有先前状态（首次启用）：先短一点醒来一次，但不超过一个完整间隔，
-		// 也不短于用户设的最快间隔——那同样是「别太频繁」的配置，首拍没理由绕过。
-		// 返回值是倒计时起点而不是下一拍时刻，所以这里预先减去整个间隔：
-		// last + cur = now + first。起点落在过去是正常的，nextBeatAt 只认这个和。
-		if p.cur <= 0 {
-			return now
-		}
-		first := max(firstBeatDelay, p.minIv)
-		if first > p.cur {
-			first = p.cur
-		}
-		return now.Add(first - p.cur)
+		// 没有先前状态（首次启用）：起点就是此刻。首拍那一次短延迟独立记在
+		// firstBeatAt 里，不能把 lastBeat 回拨到过去——公告板提前唤醒按
+		// lastBeat+minIv 算，回拨会让首拍绕过最快间隔。
+		return now
 	}
 	if earliest := now.Add(startupGrace - p.cur); last.Before(earliest) {
 		return earliest // 已经过期，补一次，但至少等到宽限期之后
 	}
 	return last
+}
+
+// resumeFirstBeat 定出首次启用那一拍的截止时刻；零值表示没有待发的首拍。
+//
+// 只在该插件还没有真正心跳过（LastBeatAt 为零）时有意义。它与 lastBeat 分开，
+// 是为了让「首拍提前」不影响倒计时起点，也就不会影响公告板按最快间隔提前唤醒。
+func (p *Plugin) resumeFirstBeat(st state, lastActive, now time.Time) time.Time {
+	if !st.LastBeatAt.IsZero() {
+		return time.Time{} // 已经真正心跳过，没有首拍这回事了
+	}
+	first := st.FirstBeatAt
+	if st.LastBeat.IsZero() && lastActive.IsZero() {
+		// 全新启用：给一次见面礼，但不短于最快间隔、不超过当前间隔。
+		d := max(firstBeatDelay, p.minIv)
+		if p.cur > 0 && d > p.cur {
+			d = p.cur
+		}
+		return now.Add(d)
+	}
+	if first.IsZero() {
+		return time.Time{}
+	}
+	if !lastActive.IsZero() && lastActive.After(st.LastBeat) {
+		// 装好之后已经有人说过话：首拍的见面礼过期了，按正常间隔走。
+		return time.Time{}
+	}
+	if first.After(now) {
+		return first
+	}
+	// 首拍已经过期：服务刚起来的那几秒不该立刻开口，补一次但要过宽限期。
+	return now.Add(startupGrace)
 }
 
 func (p *Plugin) statePath() string { return filepath.Join(p.stateDir, "state.json") }
@@ -723,6 +755,7 @@ func (p *Plugin) stateLocked() state {
 		Adjusted:        p.adjusted,
 		LastBeat:        p.lastBeat,
 		LastBeatAt:      p.lastBeatAt,
+		FirstBeatAt:     p.firstBeatAt,
 		Context:         p.curContext,
 		PausedUntil:     p.pausedUntil,
 		PausedAt:        p.pausedAt,

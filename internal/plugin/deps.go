@@ -168,8 +168,13 @@ func (m *Manager) Resolve() {
 			}
 		}
 		if !changed {
-			return
+			break
 		}
+	}
+	// 全部注册完成之后才能清掉「已不再注册」的诊断记录。注册途中清会把还没轮到
+	// 的插件当成已卸载；离线只读路径（noInit）不写盘，交给 doctor 安静地读。
+	if !m.noInit && m.pruneDiagnosticsLocked() {
+		m.saveDiagnosticsLocked()
 	}
 }
 

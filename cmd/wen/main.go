@@ -116,15 +116,14 @@ func runServe(args []string) {
 		fatalf("log.serve.auth_failed", "加载访问口令失败: %v", err)
 	}
 	// 启动守卫：配了对外监听却没设口令时，降级为只监听回环而不是拒绝启动。
-	exposed := !server.IsLoopbackHost(cfg.Server.Host)
-	if exposed && !auth.HasPassword() {
+	// 实际地址与 doctor 共用 listenAddr，避免一处降级、另一处还按原地址判定。
+	addr, exposed, downgraded := listenAddr(cfg, auth.HasPassword())
+	if downgraded {
 		logf("log.serve.exposed_no_password", "⚠ 配置的监听地址是 %s，但尚未设置访问口令，已降级为只监听 127.0.0.1。", cfg.Server.Host)
 		logf("log.serve.exposed_hint1", "  设置口令后重启即可对外提供服务：在本机执行 wen config server，")
 		logf("log.serve.exposed_hint2", "  或用 ssh -L %d:127.0.0.1:%d <用户>@<服务器> 建隧道后在设置页的「访问控制」里设置。", cfg.Server.Port, cfg.Server.Port)
 		cfg.Server.Host = "127.0.0.1"
-		exposed = false
 	}
-	addr := fmt.Sprintf("%s:%d", cfg.Server.Host, cfg.Server.Port)
 
 	// 先取得监听端口，再取出配置目录的运行权，然后才允许应用待更新包。端口只挡得住
 	// 同端口的第二个实例；换了端口的那个仍会共用状态文件，还会在启动时替换这里正在

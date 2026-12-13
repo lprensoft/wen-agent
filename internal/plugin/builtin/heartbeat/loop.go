@@ -125,6 +125,11 @@ func (p *Plugin) nextBeatLockedAt(now time.Time) time.Time {
 func (p *Plugin) nextBeatAt(now time.Time) (next time.Time, busySeen bool, busyUntil, busyEndedAt time.Time) {
 	busySeen, busyUntil, busyEndedAt = p.busySeen, p.busyUntil, p.busyEndedAt
 	next = p.lastBeat.Add(p.cur)
+	// 首拍有自己的截止时刻。它只可能比常规倒计时更早；公告板提前唤醒仍按
+	// lastBeat+minIv 算，因此不会把首拍拉到最快间隔之前。
+	if !p.firstBeatAt.IsZero() && p.firstBeatAt.Before(next) {
+		next = p.firstBeatAt
+	}
 	// 只让「这一轮读得到」的理由把下一拍提前：别的人格域的提醒留在公告板上，
 	// 不该把表人格的心跳反复叫醒却每次都拿不到东西。
 	// 先看公告板再问目标会话：没有待发理由时下一拍与可见域无关，不必为此扫描
@@ -203,6 +208,9 @@ func (p *Plugin) resetClockLocked(at time.Time) {
 	// 带的时刻早于本次尝试，时间戳不前进也仍是一次新的重设。
 	p.clockGen++
 	p.beatRetryAt, p.beatRetrySession = time.Time{}, ""
+	// 一次显式重设（真人开口、模型改间隔）都意味着「见面礼」不再成立：
+	// 首拍取消，改由 lastBeat 按新节奏推算。
+	p.firstBeatAt = time.Time{}
 	if at.IsZero() {
 		at = p.nowTime()
 	}
@@ -236,6 +244,7 @@ func (p *Plugin) beatAt(ctx context.Context, now time.Time) error {
 	p.mu.Lock()
 	prevBeat := p.lastBeat
 	prevBeatAt := p.lastBeatAt
+	prevFirst := p.firstBeatAt
 	// 暂停到点后的第一拍是「睡醒」：节奏恢复到基础值——睡前的快慢都属于睡前那段
 	// 对话，人睡一觉起来回到平常状态。与 OnTurnEnd 的「见人恢复常态」是同一条规则，
 	// 只是醒来这一次连快节奏也不保留：隔了一觉，热聊的势头已经不在了。
@@ -247,6 +256,7 @@ func (p *Plugin) beatAt(ctx context.Context, now time.Time) error {
 		p.resumeDecayAfterPauseLocked(now)
 	}
 	p.lastBeat = now
+	p.firstBeatAt = time.Time{} // 这一拍就是首拍；失败回滚时再恢复
 	p.beatRetryAt, p.beatRetrySession = time.Time{}, ""
 	attemptGen := p.clockGen
 	runTurn, beatPrompt, cur := p.runTurn, p.beatPromptLocked(), p.cur
@@ -306,6 +316,7 @@ func (p *Plugin) beatAt(ctx context.Context, now time.Time) error {
 		p.mu.Lock()
 		if p.lastBeat.Equal(now) {
 			p.lastBeat = prevBeat
+			p.firstBeatAt = prevFirst
 		}
 		p.mu.Unlock()
 		return err
@@ -322,6 +333,7 @@ func (p *Plugin) beatAt(ctx context.Context, now time.Time) error {
 			// 一次新的重设。
 			if p.clockGen == attemptGen && p.lastBeat.Equal(now) {
 				p.lastBeat = prevBeat
+				p.firstBeatAt = prevFirst
 				p.beatRetryAt = now.Add(busyRetryDelay)
 				p.beatRetrySession = sid
 				if p.idleGenLocked(sid) != idleBefore {
@@ -576,10 +588,11 @@ func (p *Plugin) OnTurnEnd(ctx context.Context, ev plugin.TurnEndEvent) {
 	p.lastActive = ev.EndedAt
 	// 真人刚聊完，心跳倒计时从此刻重新开始：心跳是「没人说话时才主动开口」的机制，
 	// 聊天途中插进来的心跳既打断对话，也让间隔配置失去意义。
+	hadFirst := !p.firstBeatAt.IsZero()
 	p.resetClockLocked(ev.EndedAt)
 	// 状态变化要落盘，但只在确实变了时才写——本方法在轮次收尾的同步路径上，
-	// 不为每轮都付一次写盘。
-	persist := false
+	// 不为每轮都付一次写盘。首拍被这次对话取消也是一次变化。
+	persist := hadFirst
 	if p.dynamic && p.cur > p.base {
 		p.cur = p.normalize(p.base)
 		p.adjusted = false

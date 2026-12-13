@@ -577,6 +577,8 @@ func TestLastBeatSurvivesRestart(t *testing.T) {
 	beatAt := time.Now().Add(-40 * time.Minute)
 	p.mu.Lock()
 	p.lastBeat = beatAt
+	p.lastBeatAt = beatAt
+	p.firstBeatAt = time.Time{}
 	dir, st := p.snapshotStateLocked()
 	p.mu.Unlock()
 	persistState(dir, st)
@@ -779,6 +781,7 @@ func TestReenableRefreshesPersonaCache(t *testing.T) {
 	now := time.Now()
 	p.mu.Lock()
 	p.lastBeat = now.Add(-time.Minute)
+	p.firstBeatAt = time.Time{} // 模拟上一次心跳已经发生
 	p.mu.Unlock()
 	cue.Post(cue.Cue{Source: "agenda", Key: "inner", Domain: "inner", Text: "里", Expire: now.Add(10 * time.Minute)})
 	p.mu.Lock()
@@ -827,6 +830,7 @@ func TestConfigReloadKeepsPersonaCache(t *testing.T) {
 	now := time.Now()
 	p.mu.Lock()
 	p.lastBeat = now.Add(-time.Minute)
+	p.firstBeatAt = time.Time{} // 模拟上一次心跳已经发生
 	p.mu.Unlock()
 	cue.Post(cue.Cue{Source: "agenda", Key: "inner", Domain: "inner", Text: "里", Expire: now.Add(10 * time.Minute)})
 
@@ -942,8 +946,11 @@ func TestFreshInstallHasShortFirstBeat(t *testing.T) {
 	p := &Plugin{cur: 60 * time.Minute}
 	now := time.Now()
 
-	got := p.resumeLastBeat(time.Time{}, time.Time{}, now)
-	if d := got.Add(p.cur).Sub(now); d != firstBeatDelay {
+	if got := p.resumeLastBeat(time.Time{}, time.Time{}, now); !got.Equal(now) {
+		t.Errorf("倒计时起点 = %v，首拍应保持真实起点 %v", got, now)
+	}
+	got := p.resumeFirstBeat(state{}, time.Time{}, now)
+	if d := got.Sub(now); d != firstBeatDelay {
 		t.Errorf("首次启用后的第一拍在 %v 后，应为 %v", d, firstBeatDelay)
 	}
 }
@@ -953,8 +960,8 @@ func TestFreshInstallFirstBeatCappedByInterval(t *testing.T) {
 	p := &Plugin{cur: 2 * time.Minute}
 	now := time.Now()
 
-	got := p.resumeLastBeat(time.Time{}, time.Time{}, now)
-	if d := got.Add(p.cur).Sub(now); d != p.cur {
+	got := p.resumeFirstBeat(state{}, time.Time{}, now)
+	if d := got.Sub(now); d != p.cur {
 		t.Errorf("第一拍在 %v 后，应不超过间隔 %v", d, p.cur)
 	}
 }
@@ -964,9 +971,65 @@ func TestFreshInstallFirstBeatHonoursMinInterval(t *testing.T) {
 	p := &Plugin{cur: 60 * time.Minute, minIv: 10 * time.Minute}
 	now := time.Now()
 
-	got := p.resumeLastBeat(time.Time{}, time.Time{}, now)
-	if d := got.Add(p.cur).Sub(now); d != 10*time.Minute {
+	got := p.resumeFirstBeat(state{}, time.Time{}, now)
+	if d := got.Sub(now); d != 10*time.Minute {
 		t.Errorf("第一拍在 %v 后，应不短于最快间隔 %v", d, 10*time.Minute)
+	}
+}
+
+// 首拍不能因为公告板有待发理由而被拉到最快间隔之前。
+func TestFirstBeatNotPulledBeforeMinInterval(t *testing.T) {
+	p := &Plugin{cur: 30 * time.Minute, minIv: 5 * time.Minute, dynamic: true}
+	now := time.Now()
+	p.lastBeat = now
+	p.firstBeatAt = now.Add(5 * time.Minute)
+
+	cue.Reset()
+	t.Cleanup(cue.Reset)
+	cue.Post(cue.Cue{Source: "test", Key: "k", Text: "有事", Expire: now.Add(time.Hour)})
+
+	got, _, _, _ := p.nextBeatAt(now)
+	if got.Before(now.Add(p.minIv)) {
+		t.Errorf("首拍被拉到 %v，早于最快间隔 %v", got, now.Add(p.minIv))
+	}
+}
+
+// 真人开口会取消首拍：之后按正常间隔走，而不是仍在 5 分钟后开口。
+func TestResetClockCancelsFirstBeat(t *testing.T) {
+	p := &Plugin{cur: 30 * time.Minute, minIv: 5 * time.Minute}
+	now := time.Now()
+	p.lastBeat = now
+	p.firstBeatAt = now.Add(5 * time.Minute)
+
+	spoken := now.Add(time.Minute)
+	p.resetClockLocked(spoken)
+	if !p.firstBeatAt.IsZero() {
+		t.Errorf("真人开口后首拍仍待发: %v", p.firstBeatAt)
+	}
+	got, _, _, _ := p.nextBeatAt(spoken)
+	if want := spoken.Add(p.cur); !got.Equal(want) {
+		t.Errorf("下一拍 = %v，按正常间隔应为 %v", got, want)
+	}
+}
+
+// 重启后首拍截止时刻仍在未来就保留；已经过期则等宽限期，不立刻开口。
+func TestResumeFirstBeatAcrossRestart(t *testing.T) {
+	now := time.Now()
+	p := &Plugin{cur: 30 * time.Minute, minIv: 5 * time.Minute}
+	st := state{LastBeat: now.Add(-time.Minute), FirstBeatAt: now.Add(4 * time.Minute)}
+	if got := p.resumeFirstBeat(st, time.Time{}, now); !got.Equal(st.FirstBeatAt) {
+		t.Errorf("首拍截止时刻 = %v，want %v", got, st.FirstBeatAt)
+	}
+
+	st.FirstBeatAt = now.Add(-time.Minute)
+	if got := p.resumeFirstBeat(st, time.Time{}, now); !got.Equal(now.Add(startupGrace)) {
+		t.Errorf("过期首拍 = %v，应等宽限期 %v", got, startupGrace)
+	}
+
+	// 装好之后已经有人说过话：首拍过期，交回正常间隔。
+	st.FirstBeatAt = now.Add(4 * time.Minute)
+	if got := p.resumeFirstBeat(st, now.Add(-30*time.Second), now); !got.IsZero() {
+		t.Errorf("有人说话后首拍 = %v，want 零值", got)
 	}
 }
 
