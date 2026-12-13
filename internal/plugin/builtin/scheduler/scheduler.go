@@ -149,7 +149,7 @@ func (p *Plugin) Init(ictx plugin.InitContext, _ map[string]any) error {
 		return nil // 手动时间线：不启循环，RunBackground 显式驱动
 	}
 	p.wg.Add(1)
-	go p.loop(ctx)
+	go p.loop(ctx, ictx.Ready)
 	return nil
 }
 

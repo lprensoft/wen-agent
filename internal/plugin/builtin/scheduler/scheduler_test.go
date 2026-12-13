@@ -42,6 +42,60 @@ func newInited(t *testing.T, runTurn plugin.RunTurnFunc) (*Plugin, *session.Stor
 
 func noTurn(context.Context, string, string) (string, error) { return "", nil }
 
+// 调度循环要等运行时就绪：重启时到期任务不能提前 NewSession 或派发。
+func TestLoopWaitsForReady(t *testing.T) {
+	store, err := session.NewStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	ready := make(chan struct{})
+	ran := make(chan struct{}, 1)
+	var newSessions atomic.Int32
+	p := New()
+	ictx := plugin.InitContext{
+		StateDir: t.TempDir(), Sessions: store, Ready: ready,
+		RunTurn: func(context.Context, string, string) (string, error) {
+			ran <- struct{}{}
+			return "ok", nil
+		},
+		NewSession: func() (string, error) {
+			newSessions.Add(1)
+			m, err := store.Create()
+			return m.ID, err
+		},
+	}
+	if err := p.Init(ictx, nil); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(p.Stop)
+	p.mu.Lock()
+	p.tasks = append(p.tasks, &Task{
+		ID: "t1", Content: "到点了", Type: typeOnce,
+		At: time.Now().Add(-time.Minute), CreatedAt: time.Now(),
+	})
+	p.mu.Unlock()
+	p.wakeup()
+
+	select {
+	case <-ran:
+		t.Fatal("未就绪就派发了任务")
+	case <-time.After(150 * time.Millisecond):
+	}
+	if got := newSessions.Load(); got != 0 {
+		t.Fatalf("未就绪就建了 %d 个会话", got)
+	}
+
+	close(ready)
+	select {
+	case <-ran:
+	case <-time.After(3 * time.Second):
+		t.Fatal("就绪后应派发到期任务")
+	}
+	if newSessions.Load() == 0 {
+		t.Error("派发时应已建会话")
+	}
+}
+
 func mustExec(t *testing.T, tool plugin.Tool, args string) string {
 	t.Helper()
 	out, err := tool.Execute(context.Background(), json.RawMessage(args))

@@ -58,6 +58,47 @@ func newInited(t *testing.T, runTurn plugin.RunTurnFunc, cfg map[string]any) (*P
 
 func noTurn(context.Context, string, string) (string, error) { return "", nil }
 
+// 心跳循环要等运行时就绪：重启时状态可能早就到期，不能对着尚未发布的 Agent 跑轮次。
+func TestLoopWaitsForReady(t *testing.T) {
+	store, err := session.NewStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	ready := make(chan struct{})
+	ran := make(chan struct{}, 1)
+	p := New()
+	ictx := plugin.InitContext{
+		StateDir: t.TempDir(), Sessions: store, Ready: ready,
+		RunTurn: func(context.Context, string, string) (string, error) {
+			ran <- struct{}{}
+			return "", nil
+		},
+		NewSession: func() (string, error) { m, err := store.Create(); return m.ID, err },
+	}
+	if err := p.Init(ictx, map[string]any{"interval_minutes": 30, "dynamic": false}); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(p.Stop)
+	// 模拟重启时已经过期的一拍；循环此刻还在等就绪，不会先算出下一拍。
+	p.mu.Lock()
+	p.lastBeat = time.Now().Add(-time.Hour)
+	p.firstBeatAt = time.Time{}
+	p.mu.Unlock()
+
+	select {
+	case <-ran:
+		t.Fatal("未就绪就跑了心跳")
+	case <-time.After(150 * time.Millisecond):
+	}
+
+	close(ready)
+	select {
+	case <-ran:
+	case <-time.After(3 * time.Second):
+		t.Fatal("就绪后应发一次心跳")
+	}
+}
+
 // 间隔配置必须满足 最快 ≤ 基础 ≤ 最慢。
 func TestInitValidatesIntervals(t *testing.T) {
 	p := New()

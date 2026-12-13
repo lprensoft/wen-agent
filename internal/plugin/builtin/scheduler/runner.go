@@ -14,8 +14,13 @@ import (
 
 // loop 是调度循环：算出最近的到期时刻定时等待（30 秒兜底），到点把任务逐个派发出去。
 // 派发本身只改状态与起 goroutine，从不在本循环里执行任务。
-func (p *Plugin) loop(ctx context.Context) {
+func (p *Plugin) loop(ctx context.Context, ready <-chan struct{}) {
 	defer p.wg.Done()
+	// 重启时可能有早已到期的任务：等运行时装配完成再派发，否则会提前调用
+	// NewSession，而 Agent 尚未发布，任务只能拿到 ErrTurnNotStarted。
+	if !plugin.WaitReady(ctx, ready) {
+		return
+	}
 	for {
 		wait := p.untilNext()
 		timer := time.NewTimer(wait)

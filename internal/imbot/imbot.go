@@ -255,18 +255,10 @@ func (c *Core) Running() bool {
 	return c.cancel != nil
 }
 
-// waitReady 等到运行时装配完成。Ready 为 nil 表示没有这个信号，立刻放行；
-// ctx 结束说明通道正在停，返回 false 让调用方退出而不是继续消费。
+// waitReady 等到运行时装配完成。语义见 plugin.WaitReady：nil 视为已就绪，
+// ctx 结束返回 false 让调用方退出而不是继续消费。
 func (c *Core) waitReady(ctx context.Context) bool {
-	if c.cfg.Ready == nil {
-		return true
-	}
-	select {
-	case <-c.cfg.Ready:
-		return true
-	case <-ctx.Done():
-		return false
-	}
+	return plugin.WaitReady(ctx, c.cfg.Ready)
 }
 
 // UsersFor 反查绑定到某会话的全部用户：后台轮次落在该会话上时要推给他们。

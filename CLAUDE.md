@@ -52,7 +52,7 @@
   28. `WithReplyMedia`：图片挂到**下一条** assistant 上；轮次没走完只记日志，不造空消息。
   29. `StateEditor`：域与行身份只认磁盘上真有的；`pinned` 查询裁掉编辑描述；写入一律走插件自己的 store。
   30. `TurnVeto`：只对本轮生效、按请求注入；在可见域裁决之后、落任何东西之前问一次；返回 true 返回 `ErrTurnVetoed`，回调 panic 转成普通错误，两者都叫停；与 `ErrTurnNotStarted` 分工不同。
-  31. `InitContext.Ready`：装配完成（依赖裁决与插件初始化完成、Agent 已发布）后关闭；`Init` 里就消费外部输入的插件必须等它；nil 视为已就绪。
+  31. `InitContext.Ready`：装配完成（依赖裁决与插件初始化完成、Agent 已发布）后关闭；`Init` 里就消费外部输入的插件应先等它，等不了的必须把 `ErrTurnNotStarted` 当「这一轮没发生」回滚；nil 视为已就绪。
 - 同一协议的不同租户域做成两个插件（`feishu_bot` / `lark_bot`），判据是「凭证不通用且要能同时连」。域**不做成配置项**。
 - 角色成长（`growth`）与程序自更新（`self_update`）的规矩，见 [角色成长与程序自更新](docs/decisions/growth-and-selfupdate.md)。要点：
   - `growth`：角色设定是用户写的配置，成长只叠在上面一层，批准后的大变化**不写回设定**。两个改动工具只在反思轮次（`plugin.TurnOriginFrom(ctx) == "growth"`）放行。批准只在设置页，不做成模型判断对方答应了。反思落在哪个人格上由那一轮自己认领。
