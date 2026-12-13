@@ -14,10 +14,19 @@ type depPlugin struct {
 	fakePlugin
 	requires  []string
 	conflicts []string
+	// order 非 nil 时记下 Init 的先后，用来验证依赖先于依赖方初始化。
+	order *[]string
 }
 
 func (p *depPlugin) Requires() []string  { return p.requires }
 func (p *depPlugin) Conflicts() []string { return p.conflicts }
+
+func (p *depPlugin) Init(ictx InitContext, cfg map[string]any) error {
+	if p.order != nil {
+		*p.order = append(*p.order, p.name)
+	}
+	return p.fakePlugin.Init(ictx, cfg)
+}
 
 func newDep(name string, requires ...string) *depPlugin {
 	return &depPlugin{fakePlugin: fakePlugin{name: name}, requires: requires}
@@ -79,6 +88,29 @@ func TestEnableCheckedBeforeInit(t *testing.T) {
 	}
 }
 
+// 依赖只是「开着」但还没 Init（它自己被更下一层依赖卡住）时，不能抢先初始化依赖方。
+func TestEnableRejectedWhileDependencyNotInited(t *testing.T) {
+	m := NewManager(InitContext{}, "")
+	base := newDep("base", "never_registered")
+	if err := m.Register(base, PluginConfig{Enabled: true}); err != nil {
+		t.Fatal(err)
+	}
+	if base.inited {
+		t.Fatal("依赖未注册时 base 不该 Init")
+	}
+	top := newDep("top", "base")
+	if err := m.Register(top, PluginConfig{Enabled: false}); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := m.SetEnabled("top", true); err == nil {
+		t.Fatal("依赖尚未就绪时应拒绝启用")
+	}
+	if top.inited {
+		t.Error("被拒绝的启用不该调用 Init")
+	}
+}
+
 func TestDisableRejectedWhileDepended(t *testing.T) {
 	m := NewManager(InitContext{}, "")
 	m.Register(&fakePlugin{name: "base"}, PluginConfig{Enabled: true})
@@ -116,6 +148,137 @@ func TestResolveIndependentOfRegistrationOrder(t *testing.T) {
 	m.Resolve()
 	if statusOf(m, "top").Enabled {
 		t.Error("Resolve 应关掉依赖未满足的插件")
+	}
+	if initedOf(m, "top") {
+		t.Error("依赖未满足的插件不该在 Resolve 里被 Init（不能产生副作用）")
+	}
+}
+
+// initedOf 读一个插件的初始化标记；测试用它验证「还没轮到 Init」。
+func initedOf(m *Manager, name string) bool {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	e, ok := m.entries[name]
+	return ok && e.inited
+}
+
+// 依赖方先注册时不能在 Register 里 Init：依赖还没轮到，Init 会产生副作用。
+func TestRegisterDefersInitUntilDependenciesReady(t *testing.T) {
+	m := NewManager(InitContext{}, "")
+	top := newDep("top", "base")
+	if err := m.Register(top, PluginConfig{Enabled: true}); err != nil {
+		t.Fatal(err)
+	}
+	if top.inited {
+		t.Error("依赖未注册时不应 Init")
+	}
+
+	base := &fakePlugin{name: "base"}
+	if err := m.Register(base, PluginConfig{Enabled: true}); err != nil {
+		t.Fatal(err)
+	}
+	if !base.inited {
+		t.Error("没有依赖的插件注册后应已 Init")
+	}
+	if top.inited {
+		t.Error("Resolve 之前依赖方仍不应 Init")
+	}
+
+	m.Resolve()
+	if !top.inited {
+		t.Error("依赖就绪后 Resolve 应补上 Init")
+	}
+	if st := statusOf(m, "top"); !st.Enabled {
+		t.Error("依赖满足的插件 Resolve 后应保持启用")
+	}
+}
+
+// 注册顺序与依赖顺序相反时，Resolve 仍要按依赖先后 Init。
+func TestResolveInitializesDependenciesFirst(t *testing.T) {
+	var order []string
+	m := NewManager(InitContext{}, "")
+	top := newDep("top", "mid")
+	top.order = &order
+	mid := newDep("mid", "base")
+	mid.order = &order
+	base := newDep("base")
+	base.order = &order
+
+	// 故意反着注册：依赖链是 top → mid → base。
+	for _, p := range []*depPlugin{top, mid, base} {
+		if err := m.Register(p, PluginConfig{Enabled: true}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	m.Resolve()
+
+	if !slices.Equal(order, []string{"base", "mid", "top"}) {
+		t.Errorf("Init 顺序 = %v，期望 base → mid → top", order)
+	}
+	for _, p := range []*depPlugin{top, mid, base} {
+		if !p.inited {
+			t.Errorf("%s 没有初始化", p.name)
+		}
+	}
+}
+
+// 依赖在 Resolve 之前失效时，已经初始化过的插件要真的 Stop，不能只翻开关。
+func TestResolveStopsForceOffPlugin(t *testing.T) {
+	m := NewManager(InitContext{}, "")
+	base := &fakePlugin{name: "base"}
+	top := &stoppableDep{name: "top", requires: []string{"base"}}
+	if err := m.Register(base, PluginConfig{Enabled: true}); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.Register(top, PluginConfig{Enabled: true}); err != nil {
+		t.Fatal(err)
+	}
+	if top.inits != 1 {
+		t.Fatalf("依赖就绪时应已 Init，inits=%d", top.inits)
+	}
+
+	// 模拟依赖在注册完成之前失效（例如它自己的 Init 失败后被停掉）。
+	m.mu.Lock()
+	m.entries["base"].enabled = false
+	m.mu.Unlock()
+
+	m.Resolve()
+	if top.stops != 1 {
+		t.Errorf("被强制关闭的已初始化插件应 Stop，stops=%d", top.stops)
+	}
+	if statusOf(m, "top").Enabled {
+		t.Error("依赖未满足时应保持禁用")
+	}
+}
+
+// stoppableDep 是同时声明依赖与 Stop 的测试插件。
+type stoppableDep struct {
+	name     string
+	requires []string
+	inits    int
+	stops    int
+}
+
+func (p *stoppableDep) Name() string        { return p.name }
+func (p *stoppableDep) Description() string { return "测试依赖停止" }
+func (p *stoppableDep) Init(InitContext, map[string]any) error {
+	p.inits++
+	return nil
+}
+func (p *stoppableDep) SystemPrompt() string { return "" }
+func (p *stoppableDep) Tools() []Tool        { return nil }
+func (p *stoppableDep) Requires() []string   { return p.requires }
+func (p *stoppableDep) Stop()                { p.stops++ }
+
+// 离线模式不初始化，但强制关闭仍要沿依赖链迭代到稳定（依赖方可能排在前面）。
+func TestResolveTransitiveInNoInitMode(t *testing.T) {
+	m := NewManager(InitContext{}, "", WithoutInit())
+	m.Register(newDep("top", "base"), PluginConfig{Enabled: true})
+	m.Register(newDep("base", "ghost"), PluginConfig{Enabled: true})
+
+	m.Resolve()
+	if statusOf(m, "base").Enabled || statusOf(m, "top").Enabled {
+		t.Error("依赖未满足的插件及其依赖方都应被强制关闭")
 	}
 }
 

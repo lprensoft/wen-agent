@@ -34,6 +34,8 @@
 
 **per-session 轮次锁**（`Agent.turnLocks`）：前台 `Run` / `Compact` 排队；插件的 `RunTurn` / `CompactTurn` 忙时立即返回 `plugin.ErrSessionBusy` **不排队**——后台任务堆在锁上只会在解锁瞬间连环轰炸会话，跳过等下个周期才是对的。这把锁同时根治并发轮次交错写历史与压缩 `Replace` 覆盖并发 `Append` 的丢消息竞态。
 
+**发起方可以否决本轮**：`WithTurnVeto(ctx, TurnVetoFunc)` / `ErrTurnVetoed`（`internal/plugin/turnveto.go`）让发起方在核心裁决完可见域、还没落任何东西之前叫停这一轮。判据归发起方——它比谁都清楚要送的东西是否还对得上这一轮的可见域、这一轮是否该被让开。回调返回 true 或自身 panic 都按叫停处理；`ErrTurnVetoed` 表示「这一轮本来就不该发生」，发起方据此回滚为执行而做的状态变更、待办保持待处理。它与 `ErrTurnNotStarted` 分工不同：后者是外部（预算、限额）把这一轮拦下，处置由发起方决定。与确认器同理按请求注入而不是放进 `InitContext`：插件是进程级单实例，放进去就成了「所有轮次都归它管」。核心在问完或轮次入口之后立刻把回调从 ctx 上摘掉，空闲通知与后续回调另起的轮次不会继承上一轮的投递条件。
+
 **交互标记**：真人在对面的轮次（Web UI 的 chat handler、QQ 等远程 IM 插件）用 `WithInteractive(ctx)` 标记，核心只在此时更新 `Meta.LastActiveAt`。「最近活跃会话」按它判定（缺字段回落 `CreatedAt`，查询逻辑放插件侧）；机器自发的轮次（心跳、定时任务）不标记，否则以最近活跃会话为落点的后台功能会自我续命。
 
 机器注入的提示词（如心跳）用 `WithEphemeralInput(ctx)` 标记为**一次性输入**：只在当轮发给模型，落盘带 `Kind=ephemeral`（审计与界面提示仍在），后续轮次的上下文、压缩摘要、会话标题都不含它，Web UI 渲染成一行来源提示而非用户气泡；助手的回复照常保留。抽掉 user 消息后 Anthropic 侧可能出现连续 assistant，其组装层本就合并同角色消息，安全。

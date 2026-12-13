@@ -73,11 +73,19 @@ func TestLifeEventVetoBeforeModelAndTurnObservers(t *testing.T) {
 	startAgent := func() *plugin.Manager {
 		t.Helper()
 		mgr := plugin.NewManager(ictx, "", plugin.WithStateDir(stateDir))
+		// lifeevent 依赖 roleplay 与 people：依赖就绪前它不会在 Register 里 Init，
+		// 补上两个只有名字的桩再统一 Resolve。
+		for _, name := range []string{"roleplay", "people"} {
+			if err := mgr.Register(depStub{name: name}, plugin.PluginConfig{Enabled: true}); err != nil {
+				t.Fatal(err)
+			}
+		}
 		for _, p := range []plugin.Plugin{scopes, observer, events} {
 			if err := mgr.Register(p, plugin.PluginConfig{Enabled: true, Config: map[string]any{"chance": 100}}); err != nil {
 				t.Fatal(err)
 			}
 		}
+		mgr.Resolve()
 		ag = New(model, mgr, store, Options{Model: "test"})
 		return mgr
 	}
@@ -247,6 +255,15 @@ func TestEphemeralInput(t *testing.T) {
 		}
 	}
 }
+
+// depStub 只提供一个名字，用来满足其它插件声明的依赖。
+type depStub struct{ name string }
+
+func (d depStub) Name() string                                  { return d.name }
+func (d depStub) Description() string                           { return "" }
+func (d depStub) Init(plugin.InitContext, map[string]any) error { return nil }
+func (d depStub) SystemPrompt() string                          { return "" }
+func (d depStub) Tools() []plugin.Tool                          { return nil }
 
 // observerPlugin 记录收到的轮次结束事件与解锁通知。
 type observerPlugin struct {
