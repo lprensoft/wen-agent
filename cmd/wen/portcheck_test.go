@@ -41,6 +41,7 @@ func TestSameListenAddr(t *testing.T) {
 		want bool
 	}{
 		{"[0:0:0:0:0:0:0:1]:80", "[::1]:80", true},
+		{"127.0.0.1:80", "[::ffff:127.0.0.1]:80", true},
 		{"127.0.0.1:80", "[::1]:80", false},
 		{"127.0.0.1:80", "127.0.0.1:81", false},
 		{"0.0.0.0:80", "127.0.0.1:80", true},
@@ -81,6 +82,23 @@ func TestListenerOwnsErrorUsesBoundAddr(t *testing.T) {
 	}
 	if listenerOwnsError(opErr, runlock.Info{BoundAddr: "[::1]:80"}, "localhost:80") {
 		t.Error("不同地址族不该被认领")
+	}
+}
+
+// 旧登记没有 BoundAddr：目标地址已被 net.OpError 规范化，登记里的非标准写法
+// 也要能认出来。
+func TestListenerOwnsErrorNormalizesOldRegistration(t *testing.T) {
+	v6 := &net.OpError{Addr: &net.TCPAddr{IP: net.ParseIP("::1"), Port: 80}}
+	if !listenerOwnsError(v6, runlock.Info{Addr: "[0:0:0:0:0:0:0:1]:80"}, "") {
+		t.Error("展开的 IPv6 回环应被认领")
+	}
+
+	v4 := &net.OpError{Addr: &net.TCPAddr{IP: net.ParseIP("127.0.0.1"), Port: 80}}
+	if !listenerOwnsError(v4, runlock.Info{Addr: "[::ffff:127.0.0.1]:80"}, "") {
+		t.Error("IPv4-mapped 写法应被认领")
+	}
+	if listenerOwnsError(v4, runlock.Info{Addr: "[::1]:80"}, "") {
+		t.Error("旧登记是 IPv6 时不该被 IPv4 目标认领")
 	}
 }
 

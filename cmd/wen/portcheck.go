@@ -89,7 +89,10 @@ func listenerOwnsError(err error, info runlock.Info, fallbackTarget string) bool
 		tried = fallbackTarget
 	}
 	if info.BoundAddr == "" {
-		return listeningConflict(tried, info.Addr)
+		// 旧登记没有实际绑定地址：既按别名判断，也按规范化后的 IP 再比一次。
+		// 目标地址已由 net.OpError 规范化，登记里可能还是 [0:0:…:1] 或
+		// [::ffff:127.0.0.1] 这类非标准写法。
+		return listeningConflict(tried, info.Addr) || sameListenAddr(tried, info.Addr)
 	}
 	return sameListenAddr(tried, info.BoundAddr)
 }
