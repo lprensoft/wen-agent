@@ -133,6 +133,71 @@ func (s cancelOnLastActive) LastActive() (string, time.Time, error) {
 func (cancelOnLastActive) LastInteraction() (time.Time, error) { return time.Time{}, nil }
 func (cancelOnLastActive) Exists(string) bool                  { return true }
 
+// cancelThenFail 取消上下文并让查询失败，模拟「取消引起的查询错误」。
+type cancelThenFail struct{ cancel context.CancelFunc }
+
+func (s cancelThenFail) LastActive() (string, time.Time, error) {
+	s.cancel()
+	return "", time.Time{}, errors.New("查询被取消")
+}
+func (cancelThenFail) LastInteraction() (time.Time, error) { return time.Time{}, nil }
+func (cancelThenFail) Exists(string) bool                  { return true }
+
+// 查询期间取消，同时查询失败：要先看取消，不能按「找不到会话」把任务留在完成态。
+func TestDispatchRollsBackWhenCanceledQueryFails(t *testing.T) {
+	p, _ := newInited(t, noTurn)
+	p.manual = true
+	now := time.Now()
+	task := &Task{
+		ID: "t1", Content: "到点了", Type: typeOnce,
+		At: now.Add(-time.Minute), CreatedAt: now,
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	p.mu.Lock()
+	p.tasks = []*Task{task}
+	p.sessions = cancelThenFail{cancel: cancel}
+	p.mu.Unlock()
+
+	if err := p.dispatchDueAt(ctx, now); !errors.Is(err, plugin.ErrTurnNotStarted) {
+		t.Fatalf("应返回 ErrTurnNotStarted，得到 %v", err)
+	}
+	p.mu.Lock()
+	done := task.Done
+	p.mu.Unlock()
+	if done {
+		t.Error("取消引起的查询失败不该把任务留在完成态")
+	}
+}
+
+// emptySessions 返回「没有现存会话」，逼 pickSession 走新建分支。
+type emptySessions struct{}
+
+func (emptySessions) LastActive() (string, time.Time, error) { return "", time.Time{}, nil }
+func (emptySessions) LastInteraction() (time.Time, error)    { return time.Time{}, nil }
+func (emptySessions) Exists(string) bool                     { return true }
+
+// 取消之后不再新建会话：任务回滚了，但空会话会留下。
+func TestPickSessionSkipsNewSessionAfterCancel(t *testing.T) {
+	p, _ := newInited(t, noTurn)
+	created := 0
+	p.mu.Lock()
+	p.sessions = emptySessions{}
+	p.newSession = func() (string, error) {
+		created++
+		return "sess-1", nil
+	}
+	p.mu.Unlock()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, err := p.pickSession(ctx); err == nil {
+		t.Fatal("已取消时不该返回会话")
+	}
+	if created != 0 {
+		t.Errorf("已取消时仍新建了 %d 个会话", created)
+	}
+}
+
 // 查询会话期间取消：轮次确定没有开始，一次性任务要回滚，不能停在「执行中」。
 func TestDispatchRollsBackWhenCanceledWhilePickingSession(t *testing.T) {
 	p, _ := newInited(t, noTurn)
