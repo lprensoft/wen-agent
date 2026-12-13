@@ -115,8 +115,9 @@ func runDoctor(args []string) error {
 		}
 		add(tr("cli.doctor.port", "监听端口"), doctorOK, detail)
 	} else if info, state := runlock.ReadState(cfg.BaseDir); state != runlock.StateNone &&
-		portOf(info.Addr) == fmt.Sprint(cfg.Server.Port) {
+		addrInUse(err) && listeningConflict(addr, info.Addr) {
 		// 只认本地运行登记与进程身份，不做 HTTP 探活：doctor 的承诺是不发网络请求。
+		// 同端口但不同地址不算冲突（例如登记在 127.0.0.1，配置改成了本机不存在的地址）。
 		if state == runlock.StateRunning {
 			add(tr("cli.doctor.port", "监听端口"), doctorOK,
 				trf("cli.doctor.port_running", "%s（由正在运行的实例占用）", info.Addr))
@@ -202,15 +203,6 @@ func doctorPlugins(add func(string, int, string), b backend) {
 				trf("cli.doctor.plugin_unmet_detail", "依赖未满足：%s", joinNames(p.Unmet)))
 		}
 	}
-}
-
-// portOf 取监听地址里的端口；解析不了时返回空串（与任何配置端口都不相等）。
-func portOf(addr string) string {
-	_, port, err := net.SplitHostPort(addr)
-	if err != nil {
-		return ""
-	}
-	return port
 }
 
 func joinNames(names []string) string {

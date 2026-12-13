@@ -125,8 +125,7 @@ func (p *Plugin) nextBeatLockedAt(now time.Time) time.Time {
 func (p *Plugin) nextBeatAt(now time.Time) (next time.Time, busySeen bool, busyUntil, busyEndedAt time.Time) {
 	busySeen, busyUntil, busyEndedAt = p.busySeen, p.busyUntil, p.busyEndedAt
 	next = p.lastBeat.Add(p.cur)
-	// 首拍有自己的截止时刻。它只可能比常规倒计时更早；公告板提前唤醒仍按
-	// lastBeat+minIv 算，因此不会把首拍拉到最快间隔之前。
+	// 首拍比常规间隔更早：没有其它理由时，它就是这个目标。
 	if !p.firstBeatAt.IsZero() && p.firstBeatAt.Before(next) {
 		next = p.firstBeatAt
 	}
@@ -139,6 +138,11 @@ func (p *Plugin) nextBeatAt(now time.Time) (next time.Time, busySeen bool, busyU
 		if cue.PendingFor(now, func(c cue.Cue) bool { return c.VisibleTo(sc) }) {
 			if c := p.lastBeat.Add(p.minIv); c.Before(next) {
 				next = c
+			}
+			// 理由可以提前普通的一拍，但不能把首拍/过期首拍的宽限期拉到过去；
+			// 这个下限放在撞忙重试之前：重试是同一拍的第二次尝试，允许更早。
+			if !p.firstBeatAt.IsZero() && next.Before(p.firstBeatAt) {
+				next = p.firstBeatAt
 			}
 			// 会话忙跳过的临期提醒按重试时刻来：它可能早于常规间隔，也可能晚于
 			// 「已经到期」的此刻——后者正是为了不在会话还锁着时打转。退避只属于
@@ -317,6 +321,9 @@ func (p *Plugin) beatAt(ctx context.Context, now time.Time) error {
 		if p.lastBeat.Equal(now) {
 			p.lastBeat = prevBeat
 			p.firstBeatAt = prevFirst
+			// 开跑前已经按 now 落过盘；回滚后的起点也要落盘，否则重启后
+			// 这一拍像是发生过了，首拍/待处理状态一起消失。
+			p.commitState(p.snapshotStateLocked())
 		}
 		p.mu.Unlock()
 		return err
@@ -574,10 +581,37 @@ func (p *Plugin) maybeDecayAt(now time.Time) {
 func (p *Plugin) OnTurnEnd(ctx context.Context, ev plugin.TurnEndEvent) {
 	// 真人轮次结束时的可见域就是下一拍要落的那一域——人格可能在上一拍之后切过。
 	// 放在 Origin 判断之前：远程 IM 的真人轮次同样会切换人格，同样要刷新。
+	hadFirst := false
 	if ev.Interactive {
 		p.observeCueScope(ev.SessionID, plugin.ScopeFrom(ctx), clock.Now(ctx))
+		// 首拍是新增的短延迟：任何真人轮次（含远程 IM）都该取消它。
+		p.mu.Lock()
+		hadFirst = !p.firstBeatAt.IsZero()
+		if hadFirst {
+			p.firstBeatAt = time.Time{}
+		}
+		wake := p.wake
+		p.mu.Unlock()
+		if hadFirst && wake != nil {
+			select {
+			case wake <- struct{}{}:
+			default:
+			}
+		}
 	}
-	if ev.Origin != "" || !ev.Interactive {
+	if ev.Origin != "" {
+		// 远程 IM 的真人轮次在轮次锁内收尾：倒计时重置推迟到 OnSessionIdle，
+		// 否则 resetClockLocked 会在这里清掉撞忙重试，心跳立刻再撞一次忙。
+		if ev.Interactive {
+			p.mu.Lock()
+			if p.pendingResetAt.IsZero() || ev.EndedAt.After(p.pendingResetAt) {
+				p.pendingResetSession, p.pendingResetAt = ev.SessionID, ev.EndedAt
+			}
+			p.mu.Unlock()
+		}
+		return
+	}
+	if !ev.Interactive {
 		return
 	}
 	p.mu.Lock()
@@ -588,7 +622,6 @@ func (p *Plugin) OnTurnEnd(ctx context.Context, ev plugin.TurnEndEvent) {
 	p.lastActive = ev.EndedAt
 	// 真人刚聊完，心跳倒计时从此刻重新开始：心跳是「没人说话时才主动开口」的机制，
 	// 聊天途中插进来的心跳既打断对话，也让间隔配置失去意义。
-	hadFirst := !p.firstBeatAt.IsZero()
 	p.resetClockLocked(ev.EndedAt)
 	// 状态变化要落盘，但只在确实变了时才写——本方法在轮次收尾的同步路径上，
 	// 不为每轮都付一次写盘。首拍被这次对话取消也是一次变化。

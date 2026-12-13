@@ -330,6 +330,7 @@
   "cli.plugins.col.name": "Name",
   "cli.plugins.col.version": "Version",
   "cli.plugins.conflicts": "Conflicts with %s, which is enabled (a warning only — nothing is blocked)",
+  "cli.plugins.initError": "last start failed: %s",
   "cli.plugins.connecting": "Connecting to %d MCP servers, %d of which will be started on this machine:",
   "cli.plugins.content": "  Content   %s\n",
   "cli.plugins.dir": "Bundle directory  %s\n\n",

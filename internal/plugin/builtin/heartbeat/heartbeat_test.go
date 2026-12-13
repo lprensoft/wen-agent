@@ -3,6 +3,7 @@ package heartbeat
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -48,6 +49,10 @@ func newInited(t *testing.T, runTurn plugin.RunTurnFunc, cfg map[string]any) (*P
 	// 到期」的状态塞了进去，于是循环立刻多跑一次，断言的计数就多了一。
 	// 要测循环本身的话另起一个不停的 helper，别把这里改回去。
 	p.Stop()
+	// 测试大多在模拟「已经有节奏」的插件，不需要首拍见面礼。
+	p.mu.Lock()
+	p.firstBeatAt = time.Time{}
+	p.mu.Unlock()
 	return p, store
 }
 
@@ -875,6 +880,7 @@ func TestConfigReloadRecomputesBusyRetry(t *testing.T) {
 	_ = store.SetLastActive(sess.ID, now.Add(-5*time.Minute))
 	p.mu.Lock()
 	p.lastBeat = now.Add(-5 * time.Minute)
+	p.firstBeatAt = time.Time{} // 模拟已有上一次心跳
 	p.beatRetryAt = oldRetry
 	p.beatRetrySession = sess.ID
 	p.mu.Unlock()
@@ -994,6 +1000,23 @@ func TestFirstBeatNotPulledBeforeMinInterval(t *testing.T) {
 	}
 }
 
+// 过期首拍补的宽限期也是调度下限：待发理由不能把它拉到过去、立刻开口。
+func TestExpiredFirstBeatHonoursGraceWithCue(t *testing.T) {
+	p := &Plugin{cur: 30 * time.Minute, minIv: 5 * time.Minute, dynamic: true}
+	now := time.Now()
+	p.lastBeat = now.Add(-10 * time.Minute)
+	p.firstBeatAt = now.Add(startupGrace) // resumeFirstBeat 对过期首拍算出的宽限期
+
+	cue.Reset()
+	t.Cleanup(cue.Reset)
+	cue.Post(cue.Cue{Source: "test", Key: "k", Text: "有事", Expire: now.Add(time.Hour)})
+
+	got, _, _, _ := p.nextBeatAt(now)
+	if got.Before(now.Add(startupGrace)) {
+		t.Errorf("过期首拍被理由拉到 %v，早于宽限期 %v", got, now.Add(startupGrace))
+	}
+}
+
 // 真人开口会取消首拍：之后按正常间隔走，而不是仍在 5 分钟后开口。
 func TestResetClockCancelsFirstBeat(t *testing.T) {
 	p := &Plugin{cur: 30 * time.Minute, minIv: 5 * time.Minute}
@@ -1012,7 +1035,76 @@ func TestResetClockCancelsFirstBeat(t *testing.T) {
 	}
 }
 
-// 重启后首拍截止时刻仍在未来就保留；已经过期则等宽限期，不立刻开口。
+// 远程 IM 的真人轮次也带 Origin；它仍应取消首拍，只是不重置 lastBeat/重试。
+func TestIMTurnCancelsFirstBeat(t *testing.T) {
+	p, _ := newInited(t, noTurn, map[string]any{
+		"interval_minutes": 30, "min_minutes": 5, "max_minutes": 120,
+	})
+	now := time.Now()
+	p.mu.Lock()
+	p.lastBeat = now
+	p.firstBeatAt = now.Add(5 * time.Minute)
+	p.beatRetryAt = now.Add(time.Minute)
+	p.beatRetrySession = "s"
+	p.mu.Unlock()
+
+	p.OnTurnEnd(context.Background(), plugin.TurnEndEvent{
+		SessionID: "s", Origin: "telegram_bot", Interactive: true, EndedAt: now,
+	})
+
+	p.mu.Lock()
+	first, retry := p.firstBeatAt, p.beatRetryAt
+	next, _, _, _ := p.nextBeatAt(now)
+	p.mu.Unlock()
+	if !first.IsZero() {
+		t.Errorf("IM 真人轮次后首拍仍待发: %v", first)
+	}
+	if retry.IsZero() {
+		t.Error("IM 轮次在锁内，重试不应在这里被清掉")
+	}
+	if want := now.Add(30 * time.Minute); !next.Equal(want) {
+		t.Errorf("下一拍 = %v，want %v", next, want)
+	}
+}
+
+// ErrTurnNotStarted 的回滚必须落盘：否则重启后这一拍像是发生过了，首拍一起消失。
+func TestTurnNotStartedRollbackPersists(t *testing.T) {
+	turn := func(context.Context, string, string) (string, error) {
+		return "", plugin.ErrTurnNotStarted
+	}
+	p, store := newInited(t, turn, map[string]any{
+		"interval_minutes": 60, "min_minutes": 5, "max_minutes": 120,
+	})
+	sess, err := store.Create()
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = store.SetLastActive(sess.ID, time.Now().Add(-time.Minute))
+
+	now := time.Now()
+	prevBeat, prevFirst := now.Add(-time.Minute), now.Add(4*time.Minute)
+	p.mu.Lock()
+	p.lastBeat = prevBeat
+	p.firstBeatAt = prevFirst
+	p.mu.Unlock()
+
+	if err := p.beatAt(context.Background(), now); !errors.Is(err, plugin.ErrTurnNotStarted) {
+		t.Fatalf("beatAt = %v，want ErrTurnNotStarted", err)
+	}
+
+	p.mu.Lock()
+	lb, first := p.lastBeat, p.firstBeatAt
+	p.mu.Unlock()
+	if !lb.Equal(prevBeat) || !first.Equal(prevFirst) {
+		t.Errorf("内存未回滚: lastBeat=%v firstBeatAt=%v", lb, first)
+	}
+	st := p.loadStateLocked()
+	if !st.LastBeat.Equal(prevBeat) || !st.FirstBeatAt.Equal(prevFirst) {
+		t.Errorf("磁盘未回滚: lastBeat=%v firstBeatAt=%v", st.LastBeat, st.FirstBeatAt)
+	}
+}
+
+// 重启后首拍截止时刻仍在未来就保留；已过期则至少等宽限期，且不能早于当前最快间隔。
 func TestResumeFirstBeatAcrossRestart(t *testing.T) {
 	now := time.Now()
 	p := &Plugin{cur: 30 * time.Minute, minIv: 5 * time.Minute}
@@ -1021,15 +1113,44 @@ func TestResumeFirstBeatAcrossRestart(t *testing.T) {
 		t.Errorf("首拍截止时刻 = %v，want %v", got, st.FirstBeatAt)
 	}
 
+	// 首拍已过期，但最快间隔是 5 分钟、上次起点在 1 分钟前：至少等到 now+4m。
 	st.FirstBeatAt = now.Add(-time.Minute)
+	if got := p.resumeFirstBeat(st, time.Time{}, now); !got.Equal(now.Add(4 * time.Minute)) {
+		t.Errorf("过期首拍 = %v，应不早于 now+4m", got)
+	}
+
+	// 起点已经远了：宽限期成立。
+	st.LastBeat = now.Add(-10 * time.Minute)
 	if got := p.resumeFirstBeat(st, time.Time{}, now); !got.Equal(now.Add(startupGrace)) {
 		t.Errorf("过期首拍 = %v，应等宽限期 %v", got, startupGrace)
 	}
 
 	// 装好之后已经有人说过话：首拍过期，交回正常间隔。
-	st.FirstBeatAt = now.Add(4 * time.Minute)
+	st = state{LastBeat: now.Add(-time.Minute), FirstBeatAt: now.Add(4 * time.Minute)}
 	if got := p.resumeFirstBeat(st, now.Add(-30*time.Second), now); !got.IsZero() {
 		t.Errorf("有人说话后首拍 = %v，want 零值", got)
+	}
+}
+
+// 热重载把最快间隔调大后，旧的 5 分钟截止要按新下限重算。
+func TestResumeFirstBeatRevalidatesMinInterval(t *testing.T) {
+	now := time.Now()
+	p := &Plugin{cur: 30 * time.Minute, minIv: 15 * time.Minute}
+	st := state{LastBeat: now.Add(-time.Minute), FirstBeatAt: now.Add(4 * time.Minute)}
+	got := p.resumeFirstBeat(st, time.Time{}, now)
+	if want := now.Add(14 * time.Minute); !got.Equal(want) {
+		t.Errorf("最快间隔调大后首拍 = %v，want %v", got, want)
+	}
+}
+
+// 基础间隔调小后，首拍也不能晚于当前间隔。
+func TestResumeFirstBeatCappedByCurrentInterval(t *testing.T) {
+	now := time.Now()
+	p := &Plugin{cur: 2 * time.Minute, minIv: 5 * time.Minute}
+	st := state{LastBeat: now.Add(-time.Minute), FirstBeatAt: now.Add(4 * time.Minute)}
+	got := p.resumeFirstBeat(st, time.Time{}, now)
+	if want := now.Add(time.Minute); !got.Equal(want) {
+		t.Errorf("基础间隔调小后首拍 = %v，want %v", got, want)
 	}
 }
 

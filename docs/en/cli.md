@@ -48,6 +48,8 @@ The first item on the top-level menu is `Language`. It changes **this run only**
 
 The form is generated from the config fields the plugins declare themselves, the same source the settings page uses, so a new plugin gets both interfaces at once. Plugin actions are here too: select the WeChat channel and a "bind by QR code" action appears, with the code drawn as text right in the terminal (black and white regardless of your color scheme, so it scans under a dark theme too), the raw link printed underneath as a fallback, and an automatic refresh and redraw when it expires — no need to open the web UI on a remote server just to scan a code.
 
+When a plugin fails to start, its switch still shows as on — that is your intent, and the next start will retry. Turn it off to cancel the retry; the reason is listed in the plugin description, matching the error on its settings-page card.
+
 ## wen doctor: a health check
 
 `wen doctor` answers "why won't the service start" and "why is this plugin off" one item at a time. It is read-only: it does not initialise plugins and makes no network requests. Missing directories are created so it can test a write.
@@ -60,7 +62,7 @@ What it checks:
 | Config / session / log directories | They can be created and written |
 | Model | Uses the same `ResolveChain` as startup: the provider, model, trimmed API key and fallbacks all resolve |
 | Access control | A password is set, or none is set and the service listens locally |
-| Listen port | The address the service would actually use (127.0.0.1 when no password is set) can be bound, or this directory's running instance already holds the same port |
+| Listen port | The address the service would actually use (127.0.0.1 when no password is set) can be bound, or this directory's running instance already holds the same address and port |
 | Plugins | Counts enabled, disabled and "not in effect" from the persisted state; the last initialisation failure and unmet dependencies are listed with reasons |
 
 It exits non-zero when a check fails and prints the path of the latest log file at the end.

@@ -31,21 +31,6 @@ func TestDirCheckReportsUnwritable(t *testing.T) {
 	}
 }
 
-func TestPortOf(t *testing.T) {
-	cases := map[string]string{
-		"127.0.0.1:8080": "8080",
-		"0.0.0.0:8080":   "8080",
-		"[::1]:8080":     "8080",
-		"bad":            "",
-		"":               "",
-	}
-	for addr, want := range cases {
-		if got := portOf(addr); got != want {
-			t.Errorf("portOf(%q) = %q，want %q", addr, got, want)
-		}
-	}
-}
-
 // 真实跑一遍 doctor：没有模型时必须失败，且全程不碰网络（端口只做本地 bind）。
 func TestRunDoctorReportsMissingModel(t *testing.T) {
 	ln, err := net.Listen("tcp", "127.0.0.1:0")

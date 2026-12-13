@@ -138,6 +138,11 @@ type Plugin struct {
 	// 只在内存里：重启后公告板本就空了，没有要重试的理由。
 	beatRetryAt      time.Time
 	beatRetrySession string
+	// pendingResetSession / pendingResetAt：远程 IM 的真人轮次在轮次锁内收尾，
+	// 此时重置倒计时会连带清掉撞忙重试，让心跳立刻再撞一次。先把「该重置到何时」
+	// 记下，等 OnSessionIdle 在解锁之后执行。
+	pendingResetSession string
+	pendingResetAt      time.Time
 	// sessionIdleGen 记录每个会话锁释放过几次。撞忙的结果回到 beatAt 时，若这一
 	// 次尝试期间已经收到解锁通知，说明会话可能已经空了，不该再等满退避。
 	sessionIdleGen map[string]uint64
@@ -346,6 +351,13 @@ func (p *Plugin) OnSessionIdle(_ context.Context, sessionID string) {
 		p.sessionIdleGen = make(map[string]uint64)
 	}
 	p.sessionIdleGen[sessionID]++
+	// 远程 IM 的真人轮次把倒计时重置推迟到这里：锁已经释放，清掉撞忙重试
+	// 不会再让心跳撞上同一个锁。
+	if p.pendingResetSession == sessionID {
+		at := p.pendingResetAt
+		p.pendingResetSession, p.pendingResetAt = "", time.Time{}
+		p.resetClockLocked(at)
+	}
 	if p.beatRetrySession != sessionID {
 		p.mu.Unlock()
 		return
@@ -497,6 +509,7 @@ func (p *Plugin) Init(ictx plugin.InitContext, cfg map[string]any) error {
 	// 但待执行的重试要按新的调度参数重算，旧退避不能比新的最快间隔还早。
 	if !ictx.Reload || !hot {
 		p.beatRetryAt, p.beatRetrySession = time.Time{}, ""
+		p.pendingResetSession, p.pendingResetAt = "", time.Time{}
 		p.cueMu.Lock()
 		p.cueScopes = nil
 		p.cueFallback = plugin.Scope{}
@@ -713,6 +726,34 @@ func (p *Plugin) resumeFirstBeat(st state, lastActive, now time.Time) time.Time 
 	if !lastActive.IsZero() && lastActive.After(st.LastBeat) {
 		// 装好之后已经有人说过话：首拍的见面礼过期了，按正常间隔走。
 		return time.Time{}
+	}
+	// 截止时刻要按**当前**配置重新校验：用户把最快间隔调大之后，旧的 5 分钟
+	// 截止不能继续用；把基础间隔调小之后，也不能晚于一个完整间隔。
+	if !st.LastBeat.IsZero() {
+		lower := st.LastBeat.Add(max(firstBeatDelay, p.minIv))
+		var upper time.Time
+		if p.cur > 0 {
+			upper = st.LastBeat.Add(p.cur)
+			if lower.After(upper) {
+				lower = upper
+			}
+		}
+		if first.Before(lower) {
+			first = lower
+		}
+		if !upper.IsZero() && first.After(upper) {
+			first = upper
+		}
+		if first.After(now) {
+			return first
+		}
+		// 首拍已经过期：服务刚起来的那几秒不该立刻开口，补一次但要过宽限期；
+		// 同时不能早于刚算出的下限。
+		ret := now.Add(startupGrace)
+		if ret.Before(lower) {
+			ret = lower
+		}
+		return ret
 	}
 	if first.After(now) {
 		return first

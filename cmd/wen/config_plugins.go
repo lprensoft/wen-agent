@@ -80,7 +80,7 @@ func pluginOptions(list []plugin.Status) []huh.Option[string] {
 	for _, cat := range order {
 		for i, p := range byCat[cat] {
 			mark := "○"
-			if p.Enabled {
+			if p.Wanted {
 				mark = "●"
 			}
 			group := ""
@@ -139,7 +139,7 @@ func editPlugin(b backend, st plugin.Status) error {
 		}
 	}
 
-	enabled := st.Enabled
+	enabled := st.Wanted
 	fields := []huh.Field{
 		huh.NewConfirm().
 			Title(trf("cli.plugins.enableTitle", "启用 %s", st.Name)).
@@ -170,7 +170,7 @@ func editPlugin(b backend, st plugin.Status) error {
 		}
 		note(trf("cli.plugins.saved", "✓ %s 的配置已保存", st.Name))
 	}
-	if enabled != st.Enabled {
+	if enabled != st.Wanted {
 		if err := b.setPluginEnabled(st.Name, enabled); err != nil {
 			return err
 		}
@@ -192,6 +192,9 @@ func pluginHint(st plugin.Status) string {
 	}
 	if len(st.Conflicting) > 0 {
 		parts = append(parts, trf("cli.plugins.conflicts", "与已启用的 %s 冲突（仅提示，不阻止）", joinList(st.Conflicting)))
+	}
+	if st.InitError != "" {
+		parts = append(parts, trf("cli.plugins.initError", "上次初始化失败：%s", st.InitError))
 	}
 	return strings.Join(parts, "\n")
 }

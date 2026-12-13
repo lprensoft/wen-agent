@@ -159,6 +159,9 @@ func TestInitFailureKeepsWantedOnInState(t *testing.T) {
 	if err := m.Register(&fakePlugin{name: "bad", initErr: fmt.Errorf("boom")}, PluginConfig{Enabled: true}); err != nil {
 		t.Fatal(err)
 	}
+	if st := m.List()[1]; !st.Wanted || st.Enabled {
+		t.Errorf("失败插件 status = %+v，应保持 wanted=true、enabled=false", st)
+	}
 	// 保存另一个插件的配置：saveStateLocked 会把所有插件写一遍。
 	if err := m.SetConfig("cfg", map[string]any{"size": 200}); err != nil {
 		t.Fatal(err)
@@ -200,8 +203,8 @@ func TestSetEnabledFailureKeepsIntent(t *testing.T) {
 		t.Fatal("SetEnabled should surface the Init error")
 	}
 	st := m.List()[0]
-	if st.Enabled || st.InitError != "boom" {
-		t.Errorf("失败后 status = %+v，应保持禁用并带上原因", st)
+	if st.Enabled || !st.Wanted || st.InitError != "boom" {
+		t.Errorf("失败后 status = %+v，应 wanted=true、enabled=false 并带上原因", st)
 	}
 	raw, err := os.ReadFile(statePath)
 	if err != nil {

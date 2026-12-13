@@ -42,7 +42,11 @@ type Status struct {
 	Category    string `json:"category"`     // 功能分组的展示名（会随界面语言变）
 	CategoryKey string `json:"category_key"` // 功能分组的稳定标识（界面按它分组）
 	Enabled     bool   `json:"enabled"`
-	Inited      bool   `json:"inited"`
+	// Wanted 是用户的启用意图。它与 Enabled 不同：初始化失败的插件 Enabled=false，
+	// 但 Wanted 仍为 true，表示下次启动还会重试。界面用它决定开关的位置，用户才能
+	// 把「待重试」明确关掉。
+	Wanted bool `json:"wanted"`
+	Inited bool `json:"inited"`
 	// InitError 是最近一次初始化的失败原因。
 	// Enabled=false 且这里非空：不是用户关的，而是它最近一次初始化失败；
 	// Enabled=true 且这里非空：最后一次保存的配置没生效，仍在用旧配置。
@@ -605,6 +609,7 @@ type entrySnapshot struct {
 	plugin      Plugin
 	source      string
 	enabled     bool
+	wanted      bool
 	inited      bool
 	initError   string
 	cfg         map[string]any
@@ -622,7 +627,7 @@ func (m *Manager) List() []Status {
 		e := m.entries[name]
 		snaps = append(snaps, entrySnapshot{
 			name: name, plugin: e.plugin, source: e.source,
-			enabled: e.enabled, inited: e.inited, initError: e.initError, cfg: e.cfg,
+			enabled: e.enabled, wanted: e.wanted, inited: e.inited, initError: e.initError, cfg: e.cfg,
 			requires:    RequiresOf(e.plugin),
 			unmet:       m.unmetLocked(name),
 			conflicts:   ConflictsOf(e.plugin),
@@ -637,6 +642,7 @@ func (m *Manager) List() []Status {
 			Name:      sn.name,
 			Source:    sn.source,
 			Enabled:   sn.enabled,
+			Wanted:    sn.wanted,
 			Inited:    sn.inited,
 			InitError: sn.initError,
 			ToolNames: []string{},

@@ -2303,7 +2303,9 @@ function buildPluginCard(p) {
   label.className = "switch";
   const input = document.createElement("input");
   input.type = "checkbox";
-  input.checked = p.enabled;
+  // 开关表示「想开」而不是「此刻跑着」：初始化失败的插件仍显示为开，
+  // 用户把它关掉就是取消下次启动的自动重试。
+  input.checked = p.wanted;
   const slider = document.createElement("span");
   slider.className = "slider";
   label.append(input, slider);
@@ -2341,7 +2343,8 @@ function buildPluginCard(p) {
   const unmet = p.unmet || [];
   if (unmet.length > 0) {
     addTag(t("settings.plugins.blocked", { names: I18N.list(unmet) }), "tag-blocked");
-    input.disabled = true;
+    // 已经想开的插件要允许关掉，否则初始化失败/依赖未满足时没法取消重试意图。
+    input.disabled = !p.wanted;
     label.title = t("settings.plugins.blockedTitle", { names: I18N.list(unmet) });
     card.classList.add("plugin-card-blocked");
   } else if ((p.requires || []).length > 0) {
@@ -2394,9 +2397,16 @@ function buildPluginCard(p) {
       }
       renderSettingsPlugins(await res.json());
     } catch (e) {
-      input.checked = !want; // 失败回滚开关状态
+      input.checked = !want; // 先回滚；服务端可能仍然保存了「想开」的意图
       input.disabled = false;
       addError(t("settings.plugins.toggleFailed", { msg: e.message }));
+      // 初始化失败时 wanted 仍为 true，重新拉一次才能显示成「开 + 初始化失败」，
+      // 用户才有机会再关掉、取消下次启动的自动重试。
+      try {
+        renderSettingsPlugins(await fetch(withLang("/api/plugins")).then((r) => r.json()));
+      } catch {
+        // 拉不到就保留上面的手动回滚。
+      }
     }
   });
 

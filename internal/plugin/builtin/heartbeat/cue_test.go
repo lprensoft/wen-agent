@@ -338,7 +338,7 @@ func TestBusyBeatRetriesSoonWhileCuePending(t *testing.T) {
 		t.Fatal("轮次锁未释放前不该清掉重试等待")
 	}
 
-	// 锁真正释放后才清掉等待，下一拍立刻到期。
+	// 锁真正释放后才清掉等待，并按这次真人对话重置倒计时；仍有理由时按最快间隔。
 	p.OnSessionIdle(context.Background(), sess.ID)
 	p.mu.Lock()
 	retry, next = p.beatRetryAt, p.nextBeatLocked()
@@ -346,8 +346,8 @@ func TestBusyBeatRetriesSoonWhileCuePending(t *testing.T) {
 	if !retry.IsZero() {
 		t.Fatalf("会话空闲后应清掉重试等待：%v", retry)
 	}
-	if next.After(now.Add(time.Second)) {
-		t.Fatalf("会话空闲后应立刻重试：next=%v", next)
+	if want := now.Add(time.Second).Add(5 * time.Minute); !next.Equal(want) {
+		t.Fatalf("会话空闲后应按真人对话重算：next=%v want=%v", next, want)
 	}
 
 	busy = false
