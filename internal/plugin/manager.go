@@ -10,6 +10,7 @@ import (
 	"regexp"
 	"strings"
 	"sync"
+	"time"
 
 	"wen/internal/atomicfile"
 	"wen/internal/i18n"
@@ -35,14 +36,19 @@ func SourceLabel(source string) string {
 
 // Status 是插件在 /api/plugins 中展示的状态。
 type Status struct {
-	Name        string   `json:"name"`
-	Description string   `json:"description"`
-	Source      string   `json:"source"`
-	Category    string   `json:"category"`     // 功能分组的展示名（会随界面语言变）
-	CategoryKey string   `json:"category_key"` // 功能分组的稳定标识（界面按它分组）
-	Enabled     bool     `json:"enabled"`
-	ToolNames   []string `json:"tool_names"`
-	HasPrompt   bool     `json:"has_prompt"`
+	Name        string `json:"name"`
+	Description string `json:"description"`
+	Source      string `json:"source"`
+	Category    string `json:"category"`     // 功能分组的展示名（会随界面语言变）
+	CategoryKey string `json:"category_key"` // 功能分组的稳定标识（界面按它分组）
+	Enabled     bool   `json:"enabled"`
+	Inited      bool   `json:"inited"`
+	// InitError 是最近一次初始化的失败原因。
+	// Enabled=false 且这里非空：不是用户关的，是启动失败；
+	// Enabled=true 且这里非空：最后一次保存的配置没生效，仍在用旧配置。
+	InitError string   `json:"init_error,omitempty"`
+	ToolNames []string `json:"tool_names"`
+	HasPrompt bool     `json:"has_prompt"`
 	// ConfigFields 为空表示该插件没有可配置项（界面不显示配置入口）。
 	ConfigFields []ConfigField  `json:"config_fields,omitempty"`
 	Config       map[string]any `json:"config,omitempty"` // 当前生效值（含默认值）
@@ -63,6 +69,9 @@ type entry struct {
 	cfg     map[string]any // 交给 Init 的那份：baseCfg 叠加 userCfg，再补齐缺省项
 	enabled bool
 	inited  bool
+	// initError 是最近一次初始化的失败原因；成功时清空。它与 enabled 分开：
+	// 关掉插件不等于它坏过，而坏过的插件也不该因为一次失败就被持久化成「用户关的」。
+	initError string
 	// forcedOff 表示「用户想开，但依赖没满足所以被强制关掉」。持久化时按想开来写，
 	// 使依赖恢复后插件能自动回来，见 Resolve 的说明。
 	forcedOff bool
@@ -115,6 +124,12 @@ type Manager struct {
 	stateDir string
 	// suppressed 非 nil 时，命中的插件只登记、不启用，见 WithSuppressed。
 	suppressed func(Plugin) bool
+
+	// diagnostics 是最近一次初始化的失败记录，单独落盘（plugins.diagnostics.json）。
+	// 不写进 plugins.state.json：那份文件表达用户想开还是想关，而一次启动失败
+	// 不该把用户的意图改写成「关」，否则下次启动就不再重试了。
+	diag       map[string]pluginDiagnostic
+	diagLoaded bool
 }
 
 // Option 调整 Manager 的行为。
@@ -228,6 +243,24 @@ func (m *Manager) initCtxFor(name string) InitContext {
 			return base(WithTurnOrigin(ctx, name), sessionID, text)
 		}
 	}
+	// 新建会话时顺手记下是谁建的。NewSession 没有 ctx，发起方只能由 Manager 在
+	// 这里补：插件的 RunTurn 已经有 WithTurnOrigin，而会话的「出生」发生在它之前。
+	if base := m.ictx.NewSession; base != nil {
+		marker, _ := m.ictx.Sessions.(sessionMarker)
+		ictx.NewSession = func() (string, error) {
+			sid, err := base()
+			if err != nil {
+				return "", err
+			}
+			if marker != nil {
+				if err := marker.SetCreatedBy(sid, name); err != nil {
+					i18n.Logf(m.lang(), "log.plugin.mark_session_failed",
+						"插件 %q 新建会话后记录发起方失败: %v", name, err)
+				}
+			}
+			return sid, nil
+		}
+	}
 	return ictx
 }
 
@@ -265,6 +298,10 @@ func (m *Manager) register(p Plugin, cfg PluginConfig, source string) error {
 	}
 
 	e := &entry{plugin: p, source: source, baseCfg: cfg.Config, enabled: cfg.Enabled}
+	// 上一次进程留下的失败原因先挂上，等这次 Init 的结果决定留还是清。
+	if d, ok := m.loadDiagnosticsLocked()[name]; ok {
+		e.initError = d.Error
+	}
 	m.entries[name] = e
 	m.order = append(m.order, name)
 	fields := m.fieldsFor(p, source)
@@ -290,9 +327,17 @@ func (m *Manager) register(p Plugin, cfg PluginConfig, source string) error {
 	if e.enabled && !m.noInit {
 		if err := p.Init(m.initCtxFor(name), e.cfg); err != nil {
 			e.enabled = false
+			e.initError = err.Error()
 			i18n.Logf(m.lang(), "log.plugin.init_failed", "插件 %q 初始化失败，保持禁用: %v", name, err)
+			// 只写诊断，不写 plugins.state.json：失败不能让「想开」被持久化成「关」，
+			// 否则下次启动就不再重试了。
+			m.saveDiagnosticsLocked()
 		} else {
 			e.inited = true
+			if e.initError != "" {
+				e.initError = ""
+				m.saveDiagnosticsLocked()
+			}
 		}
 	}
 	return nil
@@ -318,10 +363,17 @@ func (m *Manager) SetEnabled(name string, on bool) error {
 		}
 		if !e.inited && !m.noInit {
 			if err := e.plugin.Init(m.initCtxFor(name), e.cfg); err != nil {
+				e.enabled = false
+				e.initError = err.Error()
+				m.saveDiagnosticsLocked()
 				m.mu.Unlock()
 				return fmt.Errorf("插件 %q 初始化失败: %w", name, err)
 			}
 			e.inited = true
+			if e.initError != "" {
+				e.initError = ""
+				m.saveDiagnosticsLocked()
+			}
 		}
 	} else {
 		if err := m.checkDisableLocked(name); err != nil {
@@ -332,6 +384,11 @@ func (m *Manager) SetEnabled(name string, on bool) error {
 			// 停止后插件的内部状态已拆除，重新启用时必须重新 Init
 			toStop = s
 			e.inited = false
+		}
+		if e.initError != "" {
+			// 用户显式关掉之后，上一次失败不再是「为什么它是关的」的答案。
+			e.initError = ""
+			m.saveDiagnosticsLocked()
 		}
 	}
 	e.enabled = on
@@ -385,8 +442,15 @@ func (m *Manager) SetConfig(name string, cfg map[string]any) error {
 		if err := e.plugin.Init(ictx, e.cfg); err != nil {
 			e.userCfg, e.cfg = oldUser, oldCfg
 			_ = e.plugin.Init(ictx, oldCfg) // 尽力恢复旧配置下的状态
+			// 旧配置还在跑，但用户刚保存的那份没生效——Status 里要看得见。
+			e.initError = err.Error()
+			m.saveDiagnosticsLocked()
 			m.mu.Unlock()
 			return fmt.Errorf("插件 %q 应用配置失败: %w", name, err)
+		}
+		if e.initError != "" {
+			e.initError = ""
+			m.saveDiagnosticsLocked()
 		}
 	}
 	m.saveStateLocked()
@@ -535,6 +599,7 @@ type entrySnapshot struct {
 	source      string
 	enabled     bool
 	inited      bool
+	initError   string
 	cfg         map[string]any
 	requires    []string
 	unmet       []string
@@ -550,7 +615,7 @@ func (m *Manager) List() []Status {
 		e := m.entries[name]
 		snaps = append(snaps, entrySnapshot{
 			name: name, plugin: e.plugin, source: e.source,
-			enabled: e.enabled, inited: e.inited, cfg: e.cfg,
+			enabled: e.enabled, inited: e.inited, initError: e.initError, cfg: e.cfg,
 			requires:    RequiresOf(e.plugin),
 			unmet:       m.unmetLocked(name),
 			conflicts:   ConflictsOf(e.plugin),
@@ -565,6 +630,8 @@ func (m *Manager) List() []Status {
 			Name:      sn.name,
 			Source:    sn.source,
 			Enabled:   sn.enabled,
+			Inited:    sn.inited,
+			InitError: sn.initError,
 			ToolNames: []string{},
 			Requires:  sn.requires,
 			Unmet:     sn.unmet,
@@ -853,5 +920,74 @@ func (m *Manager) saveStateLocked() {
 	// 0600：插件配置里可能有用户不愿外泄的内容（提示词设定、触发词等），与 models.json 一致
 	if err := atomicfile.WriteFile(m.statePath, raw, 0o600); err != nil {
 		i18n.Logf(m.lang(), "log.plugin.save_state_failed", "保存插件状态失败: %v", err)
+	}
+}
+
+// pluginDiagnostic 是一个插件最近一次初始化的失败记录。
+// At 只在错误原文不变时沿用旧值，免得每次重写都把同一件事的时间刷新成「刚刚」。
+type pluginDiagnostic struct {
+	Error string    `json:"error"`
+	At    time.Time `json:"at"`
+}
+
+// diagnosticsPath 与 plugins.state.json 同级，单独一个文件。
+func (m *Manager) diagnosticsPath() string {
+	if m.statePath == "" {
+		return ""
+	}
+	return filepath.Join(filepath.Dir(m.statePath), "plugins.diagnostics.json")
+}
+
+// loadDiagnosticsLocked 读一次诊断记录并缓存。调用方须持 m.mu。
+func (m *Manager) loadDiagnosticsLocked() map[string]pluginDiagnostic {
+	if m.diagLoaded {
+		return m.diag
+	}
+	m.diagLoaded = true
+	m.diag = map[string]pluginDiagnostic{}
+	path := m.diagnosticsPath()
+	if path == "" {
+		return m.diag
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return m.diag
+	}
+	if err := json.Unmarshal(raw, &m.diag); err != nil || m.diag == nil {
+		m.diag = map[string]pluginDiagnostic{}
+	}
+	return m.diag
+}
+
+// saveDiagnosticsLocked 把当前失败记录落盘。调用方须持 m.mu。
+//
+// 只写失败项：插件成功初始化后它的旧记录就删掉，下一次启动不会再把已经好了的
+// 错误翻出来。文件可能为空对象，保留它比删掉更省事——删掉与「没失败过」是同一种
+// 状态，下次失败会重新创建。
+func (m *Manager) saveDiagnosticsLocked() {
+	path := m.diagnosticsPath()
+	if path == "" {
+		return
+	}
+	if m.diag == nil {
+		m.diag = map[string]pluginDiagnostic{}
+	}
+	out := map[string]pluginDiagnostic{}
+	for name, e := range m.entries {
+		if e.initError == "" {
+			continue
+		}
+		at := time.Now()
+		if prev, ok := m.diag[name]; ok && prev.Error == e.initError && !prev.At.IsZero() {
+			at = prev.At
+		}
+		out[name] = pluginDiagnostic{Error: e.initError, At: at}
+	}
+	m.diag = out
+	m.diagLoaded = true
+	raw, _ := json.MarshalIndent(out, "", "  ")
+	_ = os.MkdirAll(filepath.Dir(path), 0o755)
+	if err := atomicfile.WriteFile(path, raw, 0o600); err != nil {
+		i18n.Logf(m.lang(), "log.plugin.save_diagnostics_failed", "保存插件诊断信息失败: %v", err)
 	}
 }

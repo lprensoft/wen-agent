@@ -102,6 +102,15 @@ func runServe(args []string) {
 	}
 	adoptLang(cfg)
 
+	// 日志落盘：进程内所有 i18n.Logf 都走标准 logger，这里把出口接到终端 + 按天文件。
+	// 放在语言定下之后、加载口令与插件之前——启动期最需要留下痕迹的几步都在后面。
+	if dir, closeLog, err := openLogFile(cfg); err != nil {
+		logf("log.serve.log_file_failed", "无法创建日志文件，日志只输出到终端: %v", err)
+	} else {
+		defer closeLog()
+		logf("log.serve.log_dir", "日志写入 %s（按天轮转，保留 %d 天）", dir, logKeepDays)
+	}
+
 	auth, err := server.NewAuthStore(uiLang, cfg.BaseDir)
 	if err != nil {
 		fatalf("log.serve.auth_failed", "加载访问口令失败: %v", err)

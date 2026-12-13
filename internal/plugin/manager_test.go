@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 type fakeTool struct{ name string }
@@ -97,6 +98,112 @@ func TestInitFailureKeepsDisabled(t *testing.T) {
 	}
 	if err := m.SetEnabled("bad", true); err == nil {
 		t.Error("SetEnabled should surface Init error")
+	}
+}
+
+// 初始化失败的原因要同时满足两件事：界面当场看得到，重启之后也还在。
+// 它不能写进 plugins.state.json —— 那会把用户的「想开」改写成「关」，下次不再重试。
+func TestInitFailureSurvivesRestart(t *testing.T) {
+	dir := t.TempDir()
+	statePath := filepath.Join(dir, "plugins.state.json")
+	m := NewManager(InitContext{}, statePath)
+	if err := m.Register(&fakePlugin{name: "bad", initErr: fmt.Errorf("boom")}, PluginConfig{Enabled: true}); err != nil {
+		t.Fatal(err)
+	}
+	st := m.List()[0]
+	if st.Enabled || st.Inited || st.InitError != "boom" {
+		t.Fatalf("status = %+v，失败后应保持禁用并带上原因", st)
+	}
+	diagPath := filepath.Join(dir, "plugins.diagnostics.json")
+	raw, err := os.ReadFile(diagPath)
+	if err != nil || !strings.Contains(string(raw), "boom") {
+		t.Fatalf("诊断文件没有记下失败原因: %v %s", err, raw)
+	}
+	// 失败不该改写启用意图：状态文件里没有这个插件的一条「关」。
+	if raw, err := os.ReadFile(statePath); err == nil && strings.Contains(string(raw), `"bad"`) {
+		t.Fatalf("失败被持久化成了用户意图: %s", raw)
+	}
+
+	// 重启后（离线只登记不初始化）仍能读到上一次的失败原因。
+	m2 := NewManager(InitContext{}, statePath, WithoutInit())
+	if err := m2.Register(&fakePlugin{name: "bad"}, PluginConfig{Enabled: true}); err != nil {
+		t.Fatal(err)
+	}
+	if got := m2.List()[0].InitError; got != "boom" {
+		t.Errorf("重启后 init_error = %q，want boom", got)
+	}
+
+	// 下一次初始化成功，旧记录清掉。
+	m3 := NewManager(InitContext{}, statePath)
+	if err := m3.Register(&fakePlugin{name: "bad"}, PluginConfig{Enabled: true}); err != nil {
+		t.Fatal(err)
+	}
+	if st := m3.List()[0]; st.InitError != "" || !st.Inited {
+		t.Errorf("成功后 status = %+v，应清空失败原因并标记已初始化", st)
+	}
+	raw, err = os.ReadFile(diagPath)
+	if err != nil || strings.Contains(string(raw), "boom") {
+		t.Errorf("成功后诊断文件仍有旧错误: %v %s", err, raw)
+	}
+}
+
+// SetConfig 失败时插件仍在用旧配置跑，但用户刚保存的那份没生效，状态里要看得见。
+func TestSetConfigFailureSurfacesInStatus(t *testing.T) {
+	dir := t.TempDir()
+	m := NewManager(InitContext{}, filepath.Join(dir, "plugins.state.json"))
+	p := newConfigurable("cfg")
+	if err := m.Register(p, PluginConfig{Enabled: true}); err != nil {
+		t.Fatal(err)
+	}
+	p.initErr = fmt.Errorf("bad config")
+	if err := m.SetConfig("cfg", map[string]any{"size": 200}); err == nil {
+		t.Fatal("SetConfig should surface the Init error")
+	}
+	st := m.List()[0]
+	if !st.Enabled || st.InitError != "bad config" {
+		t.Errorf("status = %+v，应保持启用并带上失败原因", st)
+	}
+	// 修好之后下一次保存成功，标记清掉。
+	p.initErr = nil
+	if err := m.SetConfig("cfg", map[string]any{"size": 300}); err != nil {
+		t.Fatal(err)
+	}
+	if st := m.List()[0]; st.InitError != "" {
+		t.Errorf("成功后 init_error = %q，应为空", st.InitError)
+	}
+}
+
+// markingSessions 同时实现 SessionQuery 与可选的 SetCreatedBy。
+type markingSessions struct{ marked map[string]string }
+
+func (s *markingSessions) LastActive() (string, time.Time, error) { return "", time.Time{}, nil }
+func (s *markingSessions) LastInteraction() (time.Time, error)    { return time.Time{}, nil }
+func (s *markingSessions) Exists(string) bool                     { return true }
+func (s *markingSessions) SetCreatedBy(id, origin string) error {
+	s.marked[id] = origin
+	return nil
+}
+
+// 插件新建的会话要记下发起方，侧栏才知道它是后台冒出来的。
+func TestNewSessionRecordsCreator(t *testing.T) {
+	sessions := &markingSessions{marked: map[string]string{}}
+	m := NewManager(InitContext{
+		Sessions:   sessions,
+		NewSession: func() (string, error) { return "s1", nil },
+	}, "")
+	p := &fakePlugin{name: "creator"}
+	if err := m.Register(p, PluginConfig{Enabled: true}); err != nil {
+		t.Fatal(err)
+	}
+	if p.lastICtx.NewSession == nil {
+		t.Fatal("InitContext.NewSession 没有被包装")
+	}
+	sid, err := p.lastICtx.NewSession()
+	if err != nil || sid != "s1" {
+		t.Fatalf("NewSession = %q, %v", sid, err)
+	}
+	if got := sessions.marked["s1"]; got != "creator" {
+		t.Errorf("created_by = %q，want creator", got)
 	}
 }
 

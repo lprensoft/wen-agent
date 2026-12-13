@@ -937,14 +937,25 @@ func TestResumeUsesLaterOfBeatAndActive(t *testing.T) {
 	}
 }
 
-// 首次启用没有任何先前状态，应等满一个完整间隔，而不是被宽限期规则拽成立刻心跳。
-func TestFreshInstallWaitsFullInterval(t *testing.T) {
+// 首次启用没有任何先前状态，第一拍给一次短延迟，而不是等满一个完整间隔。
+func TestFreshInstallHasShortFirstBeat(t *testing.T) {
 	p := &Plugin{cur: 60 * time.Minute}
 	now := time.Now()
 
 	got := p.resumeLastBeat(time.Time{}, time.Time{}, now)
-	if !got.Equal(now) {
-		t.Errorf("首次启用的起点 = %v，应为当前时刻 %v", got, now)
+	if d := got.Add(p.cur).Sub(now); d != firstBeatDelay {
+		t.Errorf("首次启用后的第一拍在 %v 后，应为 %v", d, firstBeatDelay)
+	}
+}
+
+// 基础间隔比见面礼还短时，第一拍不能反过来把间隔拉长。
+func TestFreshInstallFirstBeatCappedByInterval(t *testing.T) {
+	p := &Plugin{cur: 2 * time.Minute}
+	now := time.Now()
+
+	got := p.resumeLastBeat(time.Time{}, time.Time{}, now)
+	if d := got.Add(p.cur).Sub(now); d != p.cur {
+		t.Errorf("第一拍在 %v 后，应不超过间隔 %v", d, p.cur)
 	}
 }
 

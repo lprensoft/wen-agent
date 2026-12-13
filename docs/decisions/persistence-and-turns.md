@@ -12,6 +12,8 @@
 
 「最近活跃的会话」的判定规则（按 `LastActiveAt` 排序，旧会话缺该字段时回落 `CreatedAt`）归核心，不要在插件里各写一份——心跳与定时任务曾经就是两份逐行相同的复制品。注意 `LastActive` 与 `LastInteraction` 问的不是同一件事：前者挑会话，后者只答「上一次有人来过是什么时候」，把刚创建的空会话当成「有人来过」会让空闲衰减永不触发。
 
+**初始化失败的诊断单独落盘**：`<配置目录>/plugins.diagnostics.json`（0600），与 `plugins.state.json` 分开。后者表达用户想开还是想关；一次启动失败不该把「想开」改写成「关」，否则下次启动就不再重试。成功初始化会清掉该插件的旧记录。`Status.InitError` 与 `Inited` 让设置页与 `wen doctor` 能区分「用户关的」「初始化失败」「依赖未满足」——从前三种都只是 `enabled=false`，界面上的「关着」看不出是哪一种。
+
 `InitContext.Complete` 让插件用当前模型做一次一问一答（不带工具、不启用思考、不写会话），由 `Agent.Complete` 实现。它在 Agent 建好之前就要传进 `buildPlugins`，故 `main.go` 用闭包延迟取值。为 nil 表示当前不可用，插件应降级而不是崩掉；每次调用都是真实开销，只放在低频且信息即将丢失的路径上。「低频」是硬要求：心跳曾用它在**每一轮真人对话结束后**判定聊天热度，只为换回「加快/放缓/保持」三个词，于是用户每发一条消息都要多付一次模型调用——那件事后来改成了给模型一个工具（`set_heartbeat_interval`），模型在对话里自己定下次开口的时机，每轮零额外开销且粒度更细。**能让模型顺手用工具表达的，不要另起一次调用去问它。**
 
 `CompactObserver.OnCompact(ctx, CompactEvent) (note string, err error)` 在 `compact` 用 `store.Replace` 物理删除历史**之前**由 `Manager.NotifyCompact` **广播给所有订阅者**（自动与手动压缩共用一个调用点）：`memory` 借此提炼长期记忆，`session_search` 借此归档原文，`roleplay` 借此保住最后一处场景演绎，各管各的领域。返回的注记由核心追加到摘要消息末尾，因此只落进该会话的历史。插件返回 error 只记日志不阻断压缩：压缩是上下文溢出时的保底手段，不能被插件卡住。历史带可见域标签时按标签分组，每组一次事件，`CompactEvent.Scope` 给出本组的标签。
@@ -27,6 +29,8 @@
 ## 插件发起轮次约定
 
 插件能以编程方式跑一轮完整对话：`InitContext.RunTurn`（写会话、带工具、注入 system 提示词，返回助手最终文本）、`NewSession`、`Compact`，均为闭包延迟绑定（`main.go`），nil 表示不可用应降级。`Manager.initCtxFor` 下发 `RunTurn` 时自动注入发起方标记（`WithTurnOrigin(插件名)`），插件无法伪装成前台；发起方随整轮消息落盘到 `StoredMessage.Origin`。
+
+插件经 `InitContext.NewSession` 新建的会话，`Meta.CreatedBy` 记下发起方插件名（前台新建为空）。它由 `Manager.initCtxFor` 包装 `NewSession` 时写入：`NewSession` 没有 ctx，发起方只能在这里补；只写第一次，后到的路径不会把前台会话改标成后台的。侧栏据此把后台冒出来的会话标成「后台」，`StoredMessage.Origin` 仍负责轮次级的审计。
 
 **per-session 轮次锁**（`Agent.turnLocks`）：前台 `Run` / `Compact` 排队；插件的 `RunTurn` / `CompactTurn` 忙时立即返回 `plugin.ErrSessionBusy` **不排队**——后台任务堆在锁上只会在解锁瞬间连环轰炸会话，跳过等下个周期才是对的。这把锁同时根治并发轮次交错写历史与压缩 `Replace` 覆盖并发 `Append` 的丢消息竞态。
 

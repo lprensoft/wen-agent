@@ -239,6 +239,17 @@ body {
   flex: 1;
 }
 
+/* 后台发起的会话：一个不抢标题的小记号，悬停能看到具体是哪个插件。 */
+.session-item .session-origin {
+  flex: 0 0 auto;
+  font-size: 10px;
+  line-height: 1;
+  padding: 2px 4px;
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  color: var(--text-dim);
+}
+
 .session-item .btn-del {
   border: none; background: none; cursor: pointer;
   color: var(--text-dim); font-size: 13px; padding: 2px 4px;
@@ -1070,6 +1081,18 @@ body {
 
 /* 说明文字撑开剩余高度，等高拉伸后的空白留在卡片底部而不是标签与说明之间 */
 .plugin-card-desc { font-size: 12.5px; color: var(--text-dim); flex: 1; }
+
+/* 初始化失败的原因：插件自己的报错，原样显示，不截成一句看不懂的摘要。 */
+.plugin-card-error {
+  margin-top: 8px;
+  padding: 6px 8px;
+  border-radius: 6px;
+  background: var(--danger-bg);
+  color: var(--danger);
+  font-size: 12px;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
 
 /* 滑动开关 */
 .switch { position: relative; display: inline-block; width: 40px; height: 22px; flex-shrink: 0; }

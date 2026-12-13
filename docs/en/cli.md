@@ -13,6 +13,7 @@ wen export [-o backup file] [-c config]  back up the configuration directory
 wen import <backup file> [-c config]  restore a backup into an empty directory
 wen plugins [subcommand] [-c config]  manage external plugin bundles (install / uninstall / signed updates)
 wen status [-c config]           print the current configuration and runtime state
+wen doctor [-c config]           diagnose the configuration, model, directories, logs, port and plugins
 wen usage [-c config] [--month | --days N] [--by dimension]  this month's (or the last N days') usage and budget
 wen eval <script.json> [-o file] replay a scripted conversation and report on style and consistency
 wen update [--check] [-y]    check for and install a new version
@@ -46,6 +47,25 @@ In offline mode plugins are **registered but not initialized**: reading their co
 The first item on the top-level menu is `Language`. It changes **this run only** and is forgotten on exit — `wen config` is something you open once every few months, with a person sitting right there at the terminal, so two extra keypresses beat one more state file. To change the language for good, edit `lang:` in config.yaml, creating the file with just that line if it does not exist (see [Configuration and models](configuration.md#language)). The word "Language" and the language names themselves are never translated: once the interface is in a language you cannot read, that is the one line you can still recognise.
 
 The form is generated from the config fields the plugins declare themselves, the same source the settings page uses, so a new plugin gets both interfaces at once. Plugin actions are here too: select the WeChat channel and a "bind by QR code" action appears, with the code drawn as text right in the terminal (black and white regardless of your color scheme, so it scans under a dark theme too), the raw link printed underneath as a fallback, and an automatic refresh and redraw when it expires — no need to open the web UI on a remote server just to scan a code.
+
+## wen doctor: a health check
+
+`wen doctor` answers "why won't the service start" and "why is this plugin off" one item at a time. It is read-only: it does not initialise plugins and makes no network requests. Missing directories are created so it can test a write.
+
+What it checks:
+
+| Check | Passes when |
+|---|---|
+| Config file | It can be read; a missing file is fine (all defaults) |
+| Config / session / log directories | They can be created and written |
+| Model | The selected provider exists, and an API key is set when one is required |
+| Access control | A password is set, or none is set and the service listens locally |
+| Listen port | It can be bound, or it is already held by this directory's running instance |
+| Plugins | Every enabled plugin initialised; failures and unmet dependencies are listed with reasons |
+
+It exits non-zero when a check fails and prints the path of the latest log file at the end.
+
+The service writes its runtime log to `<config dir>/logs/wen-YYYY-MM-DD.log`, rotating daily and keeping 14 days; the same lines still go to the terminal. The last initialisation error of each plugin is stored in `<config dir>/plugins.diagnostics.json`, separately from `plugins.state.json` (which records what the user turned on or off), so `wen doctor` and the settings page can still see it after a restart.
 
 ## wen usage: this month's usage
 

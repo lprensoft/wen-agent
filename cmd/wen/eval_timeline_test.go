@@ -3,6 +3,8 @@ package main
 import (
 	"context"
 	"errors"
+	"os"
+	"path/filepath"
 	"sync"
 	"testing"
 	"time"
@@ -275,6 +277,18 @@ func TestTimelineKeepsBusyGraceAfterActivity(t *testing.T) {
 		mu   sync.Mutex
 		runs []time.Time
 	)
+	// 这条测的是忙碌缓冲，不是首启的见面礼。先写一份状态，让心跳从 9:00 按
+	// 30 分钟正常推进，第一拍落在 9:30 的忙窗上，而不是 9:05 先醒一次。
+	stateDir := t.TempDir()
+	hbDir := filepath.Join(stateDir, "heartbeat")
+	if err := os.MkdirAll(hbDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	lastBeat := time.Date(2026, 3, 2, 9, 0, 0, 0, time.Local).Format(time.RFC3339)
+	if err := os.WriteFile(filepath.Join(hbDir, "state.json"),
+		[]byte(`{"last_beat":"`+lastBeat+`"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
 	m := plugin.NewManager(plugin.InitContext{
 		Lang:       "zh",
 		Clock:      clk,
@@ -291,7 +305,7 @@ func TestTimelineKeepsBusyGraceAfterActivity(t *testing.T) {
 			meta, err := store.CreateAt(clk.Now())
 			return meta.ID, err
 		},
-	}, "", plugin.WithStateDir(t.TempDir()))
+	}, "", plugin.WithStateDir(stateDir))
 	if _, err := store.CreateAt(clk.Now()); err != nil {
 		t.Fatal(err)
 	}

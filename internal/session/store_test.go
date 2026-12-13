@@ -408,6 +408,25 @@ func TestTagRoundTrip(t *testing.T) {
 	}
 }
 
+func TestSetCreatedByOnlyFirstWins(t *testing.T) {
+	s := newTestStore(t)
+	m, _ := s.Create()
+	if err := s.SetCreatedBy(m.ID, "heartbeat"); err != nil {
+		t.Fatal(err)
+	}
+	// 第二次不改写：会话一旦有了主人，后到的包装不能把它改标成别人。
+	if err := s.SetCreatedBy(m.ID, "scheduler"); err != nil {
+		t.Fatal(err)
+	}
+	got, _, err := s.Get(m.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.CreatedBy != "heartbeat" {
+		t.Errorf("created_by = %q，want heartbeat", got.CreatedBy)
+	}
+}
+
 func TestSetTitleAndList(t *testing.T) {
 	s := newTestStore(t)
 	m1, _ := s.Create()

@@ -574,6 +574,16 @@ async function loadSessions() {
     title.textContent = label;
     li.appendChild(title);
 
+    // 机器发起的会话在侧栏留一个记号：它可能是心跳或定时任务新建的，
+    // 不标出来就只是一条自己冒出来的「新会话」。悬停可看具体发起方。
+    if (m.created_by) {
+      const badge = document.createElement("span");
+      badge.className = "session-origin";
+      badge.textContent = t("session.background");
+      badge.title = m.created_by;
+      li.appendChild(badge);
+    }
+
     if (unread) {
       const dot = document.createElement("span");
       dot.className = "unread-dot";
@@ -2341,6 +2351,13 @@ function buildPluginCard(p) {
   if (p.enabled && conflicting.length > 0) {
     addTag(t("settings.plugins.conflicts", { names: I18N.list(conflicting) }), "tag-warn");
   }
+  // 初始化失败与「用户关的」看起来都是开关没开；这里把它们分开。
+  // 已启用但仍有错误，说明最后一次保存的配置没生效，旧配置还在跑。
+  if (p.init_error) {
+    addTag(p.enabled
+      ? t("settings.plugins.configNotApplied")
+      : t("settings.plugins.initFailed"), "tag-warn");
+  }
   card.appendChild(tags);
 
   // 工具名不再逐个占一个标签（数量多时会把版面撑乱），改为悬停查看
@@ -2353,6 +2370,13 @@ function buildPluginCard(p) {
   desc.className = "plugin-card-desc";
   desc.textContent = p.description;
   card.appendChild(desc);
+
+  if (p.init_error) {
+    const err = document.createElement("div");
+    err.className = "plugin-card-error";
+    err.textContent = p.init_error;
+    card.appendChild(err);
+  }
 
   input.addEventListener("change", async () => {
     const want = input.checked;

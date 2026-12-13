@@ -403,6 +403,19 @@ func (s *Store) SetTitle(id, title string) error {
 	return s.updateMeta(id, func(m *Meta) { m.Title = title })
 }
 
+// SetCreatedBy 记下新建该会话的插件名。只在为空时写入：会话一旦有了主人，
+// 后续新建路径不会把前台新建的会话改标成后台的。
+//
+// 它不是 SessionQuery 的一部分：那条接口刻意只读，写元数据由 Manager 包装
+// InitContext.NewSession 时调用，插件本身看不到这个方法。
+func (s *Store) SetCreatedBy(id, origin string) error {
+	return s.updateMeta(id, func(m *Meta) {
+		if m.CreatedBy == "" {
+			m.CreatedBy = origin
+		}
+	})
+}
+
 // SetTitleTagged 更新标题并记下它所属的可见域标签。
 // 标题取自首条用户消息，不带归属的话它会成为绕过可见域的旁路。
 func (s *Store) SetTitleTagged(id, title, tag string) error {

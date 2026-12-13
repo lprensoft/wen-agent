@@ -650,6 +650,14 @@ func (st state) resolve(base time.Duration, dynamic bool, normalize func(time.Du
 // 的那一秒就开口：那时人多半正打算自己说话，调试期间反复重启尤其明显。
 const startupGrace = 2 * time.Minute
 
+// firstBeatDelay 是首次启用后的第一拍延迟。
+//
+// 此前首次启用会等满一个完整间隔（默认半小时），而这一拍很可能新建一个会话：
+// 用户看到的是一个没有任何标题的新会话自己冒出来，既不知道为什么，也不知道该
+// 等多久。给一次「见面礼」——先短一点醒来一次，让侧栏那条会话有内容、有来历；
+// 间隔本身仍按配置走，这里只影响第一拍。
+const firstBeatDelay = 5 * time.Minute
+
 // resumeLastBeat 定出重启后的倒计时起点。
 //
 // 取「上次心跳」与「上次真人对话」中较晚的一个：真人聊完会重置心跳时钟
@@ -661,7 +669,13 @@ func (p *Plugin) resumeLastBeat(lastBeat, lastActive, now time.Time) time.Time {
 		last = lastActive
 	}
 	if last.IsZero() {
-		return now // 没有先前状态（首次启用）：等满一个完整间隔，而不是立刻心跳
+		// 没有先前状态（首次启用）：先短一点醒来一次，但不超过一个完整间隔。
+		// 返回值是倒计时起点而不是下一拍时刻，所以这里预先减去整个间隔：
+		// last + cur = now + first。起点落在过去是正常的，nextBeatAt 只认这个和。
+		if p.cur <= 0 {
+			return now
+		}
+		return now.Add(min(firstBeatDelay, p.cur) - p.cur)
 	}
 	if earliest := now.Add(startupGrace - p.cur); last.Before(earliest) {
 		return earliest // 已经过期，补一次，但至少等到宽限期之后

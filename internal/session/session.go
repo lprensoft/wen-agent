@@ -36,6 +36,10 @@ type Meta struct {
 	// 标题取自首条用户消息，因此它和消息一样需要归属，否则会话检索会把不可读域的
 	// 内容通过标题漏出去。
 	Tag string `json:"tag,omitempty"`
+	// CreatedBy 是新建该会话的插件名；空串表示前台界面新建。
+	// 与 StoredMessage.Origin 同源：后台轮次以「角色独白」进入历史，侧栏也要能
+	// 看出这个会话不是人点出来的，否则它看起来就像自己冒出来的。
+	CreatedBy string `json:"created_by,omitempty"`
 }
 
 // activeAt 是「最近活跃」的排序键：最近一次真人交互的时间，旧会话没有该字段时
