@@ -178,50 +178,44 @@ func (emptySessions) LastInteraction() (time.Time, error)    { return time.Time{
 func (emptySessions) Exists(string) bool                     { return true }
 
 // 取消之后不再新建会话：任务回滚了，但空会话会留下。
+// 父上下文先取消、子上下文尚未传播关闭是并发停止时的窗口，必须单独覆盖。
 func TestPickSessionSkipsNewSessionAfterCancel(t *testing.T) {
-	p, _ := newInited(t, noTurn)
-	created := 0
-	p.mu.Lock()
-	p.sessions = emptySessions{}
-	p.newSession = func() (string, error) {
-		created++
-		return "sess-1", nil
+	cases := []struct {
+		name         string
+		cancelParent bool
+		cancelTask   bool
+	}{
+		{"父上下文先取消", true, false},
+		{"两个上下文都取消", true, true},
 	}
-	p.mu.Unlock()
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			p, _ := newInited(t, noTurn)
+			created := 0
+			p.mu.Lock()
+			p.sessions = emptySessions{}
+			p.newSession = func() (string, error) {
+				created++
+				return "sess-1", nil
+			}
+			p.mu.Unlock()
 
-	ctx, cancel := context.WithCancel(context.Background())
-	cancel()
-	tctx, tcancel := context.WithCancel(context.Background())
-	defer tcancel()
-	if _, err := p.pickSession(ctx, tctx); err == nil {
-		t.Fatal("已取消时不该返回会话")
-	}
-	if created != 0 {
-		t.Errorf("已取消时仍新建了 %d 个会话", created)
-	}
-}
-
-// 父上下文先取消、子上下文尚未传播关闭：新建会话前必须看父上下文。
-func TestPickSessionSkipsNewSessionWhenParentCanceled(t *testing.T) {
-	p, _ := newInited(t, noTurn)
-	created := 0
-	p.mu.Lock()
-	p.sessions = emptySessions{}
-	p.newSession = func() (string, error) {
-		created++
-		return "sess-1", nil
-	}
-	p.mu.Unlock()
-
-	ctx, cancel := context.WithCancel(context.Background())
-	cancel()
-	tctx, tcancel := context.WithCancel(context.Background())
-	defer tcancel()
-	if _, err := p.pickSession(ctx, tctx); err == nil {
-		t.Fatal("父上下文已取消时不该返回会话")
-	}
-	if created != 0 {
-		t.Errorf("父上下文已取消时仍新建了 %d 个会话", created)
+			ctx, cancel := context.WithCancel(context.Background())
+			if tc.cancelParent {
+				cancel()
+			}
+			tctx, tcancel := context.WithCancel(context.Background())
+			defer tcancel()
+			if tc.cancelTask {
+				tcancel()
+			}
+			if _, err := p.pickSession(ctx, tctx); err == nil {
+				t.Fatal("已取消时不该返回会话")
+			}
+			if created != 0 {
+				t.Errorf("已取消时仍新建了 %d 个会话", created)
+			}
+		})
 	}
 }
 
