@@ -12,7 +12,7 @@
 
 - 核心（agent / session / server / llm）不含具体工具。能力一律经 `internal/plugin` 的 `Plugin` 接口以插件提供，内置插件放 `internal/plugin/builtin/<name>/`，在 `cmd/wen/main.go` 的 `buildPlugins` 注册。插件名限小写字母、数字与下划线（`Register` 强制校验，它会用来拼持久化目录）。`Register` 来源为 `builtin`，`RegisterExternal` 为 `external`。
 - `SystemPrompt()` 可返回空串。注入位置在环境块之后、用户配置提示词之前。契约是**廉价、无副作用、整轮逐字节一致**（见「上下文分层约定」）。
-- `Configurable`（`ConfigFields()`）声明配置项，字段类型为 `int` / `bool` / `string` / `select` / `text`。保存经 `Manager.SetConfig` 校验并重新 `Init`。
+- `Configurable`（`ConfigFields()`）声明配置项，字段类型为 `int` / `bool` / `string` / `select` / `text`。保存经 `Manager.SetConfig` 校验并重新 `Init`。需要锁外 `Stop` 的插件在 Stop 前移出可调用范围并暂停同一插件的启用与改配置，旧配置保持为生效值；回滚失败时标记禁用未初始化并沿依赖链强制关闭依赖方，并发禁用过的插件不会被恢复重启。
 - **插件的开关与配置只有一个来源**：`<配置目录>/plugins.state.json`（0600，设置页维护）。config.yaml 不再支持 `plugins:` 段，残留的由 `config.warnLegacyPlugins` 提示一句后忽略。`buildPlugins` 只给状态文件**不存在时**的初值（默认启用，`defaultOffPlugins` 除外）。初值的 `Config` 一律留空，插件自己声明的默认值就是初值。没存过值时生效的是哪一份，由 `Manager.applyCfg` 按进程语言解析（见「国际化约定」）。`defaultOffPlugins` 的四类理由与角色演绎组为何不在表里，见 [插件核心边界与配置](docs/decisions/plugin-core.md)。
 - `NormalizeConfig` 的空串语义按类型区分：数值 / 开关 / 单选的空输入表示「用默认值」；`string` / `text` 的空串是合法取值，否则清空文本框后默认值会长回来。
 - `Categorized`（`Category()`）只影响设置页分节展示。组序与组内顺序仍由注册顺序决定，不为展示而改。

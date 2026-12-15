@@ -139,6 +139,40 @@ func (m *Manager) cyclesLocked() []string {
 	return out
 }
 
+// forceOffUnmetLocked 反复强制关闭依赖未满足的已启用插件：保留 wanted（下次启动
+// 仍按用户想开重试）、记 forcedOff，并沿依赖链传递到间接依赖方；返回需要在锁外
+// Stop 的实例。调用方须持 m.mu。
+func (m *Manager) forceOffUnmetLocked() ([]named[Stoppable], bool) {
+	var toStop []named[Stoppable]
+	changed := false
+	for {
+		round := false
+		for _, name := range m.order {
+			e := m.entries[name]
+			if !e.enabled {
+				continue
+			}
+			if unmet := m.unmetLocked(name); len(unmet) > 0 {
+				e.enabled = false
+				e.forcedOff = true
+				if e.inited {
+					if s, ok := e.plugin.(Stoppable); ok {
+						toStop = append(toStop, named[Stoppable]{name: name, impl: s})
+						e.inited = false
+					}
+				}
+				i18n.Logf(m.lang(), "log.plugin.dep_unmet", "插件 %q 的依赖未满足（%s），保持禁用", name, joinNames(m.lang(), unmet))
+				changed = true
+				round = true
+			}
+		}
+		if !round {
+			break
+		}
+	}
+	return toStop, changed
+}
+
 // Resolve 在全部插件注册完成后统一校验依赖，必须在 Register 全部调用完之后调用一次：
 // register 是逐个进行的，依赖方完全可能先于被依赖方注册，因此那时既无法校验依赖，
 // 也无法安全地 Init 依赖方。
@@ -161,23 +195,9 @@ func (m *Manager) Resolve() {
 		changed := false
 
 		// 强制关闭必须在 Init 之前：依赖不满足的插件不该产生任何副作用。
-		for _, name := range m.order {
-			e := m.entries[name]
-			if !e.enabled {
-				continue
-			}
-			if unmet := m.unmetLocked(name); len(unmet) > 0 {
-				e.enabled = false
-				e.forcedOff = true
-				if e.inited {
-					if s, ok := e.plugin.(Stoppable); ok {
-						toStop = append(toStop, named[Stoppable]{name: name, impl: s})
-						e.inited = false
-					}
-				}
-				i18n.Logf(m.lang(), "log.plugin.dep_unmet", "插件 %q 的依赖未满足（%s），保持禁用", name, joinNames(m.lang(), unmet))
-				changed = true
-			}
+		if stops, off := m.forceOffUnmetLocked(); off {
+			toStop = append(toStop, stops...)
+			changed = true
 		}
 		// 再初始化依赖已就绪的插件。只处理「依赖都已在跑」的那些，注册顺序因此
 		// 不再重要：依赖方排在前面时这一轮跳过，等依赖 Init 完再补上。

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"strings"
 	"testing"
+	"time"
 )
 
 // rollbackPlugin806 在配置重载时先产出重名工具再按模式回滚，用于验证回滚的停止与失败处理。
@@ -136,5 +137,118 @@ func TestToolNamePanicFailsInitWithoutLeakingLock(t *testing.T) {
 	st := m.List()[0]
 	if st.Enabled || st.Inited || st.InitError == "" {
 		t.Errorf("panic plugin should stay disabled with diagnostics: %+v", st)
+	}
+}
+
+// rollbackBarrier906 在冲突实例的 Stop 中途停住，用于制造回滚期间的操作窗口。
+type rollbackBarrier906 struct {
+	*rollbackPlugin806
+	started chan struct{}
+	resume  chan struct{}
+}
+
+func (p *rollbackBarrier906) Stop() {
+	if p.phase == "shared" && p.started != nil {
+		c := p.started
+		p.started = nil
+		close(c)
+		select {
+		case <-p.resume:
+		case <-time.After(3 * time.Second):
+			panic("timeout")
+		}
+	}
+	p.rollbackPlugin806.Stop()
+}
+
+func TestSetConfigRollbackWindowIsolation(t *testing.T) {
+	for _, mode := range []string{"other_save", "disable_self"} {
+		t.Run(mode, func(t *testing.T) {
+			state := t.TempDir() + "/plugins.state.json"
+			m := NewManager(InitContext{}, state)
+			start := make(chan struct{})
+			p := &rollbackBarrier906{
+				rollbackPlugin806: &rollbackPlugin806{fakePlugin: fakePlugin{name: "changer"}, mode: "restore_ok"},
+				started:           start,
+				resume:            make(chan struct{}),
+			}
+			for _, s := range []Plugin{p, &fakePlugin{name: "other", tools: []Tool{fakeTool{"shared"}}}, &fakePlugin{name: "unrelated"}} {
+				if err := m.Register(s, PluginConfig{Enabled: true}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			ctx := m.WithTurnScope(context.Background())
+			done := make(chan error, 1)
+			go func() { done <- m.SetConfig("changer", map[string]any{"n": 2}) }()
+			select {
+			case err := <-done:
+				if err == nil {
+					t.Fatal("expected conflict")
+				}
+				return
+			case <-start:
+			case <-time.After(3 * time.Second):
+				t.Fatal("timeout")
+			}
+			if mode == "other_save" {
+				shared := 0
+				for _, tool := range m.EnabledTools() {
+					if tool.Name() == "shared" {
+						shared++
+					}
+				}
+				if shared != 1 {
+					t.Errorf("visible tools named shared during rollback = %d, want 1", shared)
+				}
+				m.NotifyTurnEnd(ctx, TurnEndEvent{})
+				if p.seen != 0 {
+					t.Error("rejected instance received old turn")
+				}
+				if err := m.SetEnabled("unrelated", false); err != nil {
+					t.Error(err)
+				}
+			} else if err := m.SetEnabled("changer", false); err != nil {
+				t.Error(err)
+			}
+			close(p.resume)
+			if err := <-done; err == nil {
+				t.Fatal("expected conflict")
+			}
+			st := statusOf(m, "changer")
+			if n := CfgInt(m.loadState()["changer"].Config, "n", 1); n != 1 {
+				t.Errorf("rejected config persisted: n=%d", n)
+			}
+			if mode == "disable_self" && (p.phase != "" || st.Enabled || st.Inited) {
+				t.Errorf("disabled plugin restarted: phase=%q enabled=%v inited=%v", p.phase, st.Enabled, st.Inited)
+			}
+		})
+	}
+}
+
+func TestSetConfigRollbackFailureDisablesDependents(t *testing.T) {
+	m := NewManager(InitContext{}, "")
+	p := &rollbackPlugin806{fakePlugin: fakePlugin{name: "changer"}, mode: "restore_error"}
+	mid := &stoppableDep{name: "mid", requires: []string{"changer"}}
+	top := &stoppableDep{name: "top", requires: []string{"mid"}}
+	for _, s := range []Plugin{p, &fakePlugin{name: "other", tools: []Tool{fakeTool{"shared"}}}, mid, top} {
+		if err := m.Register(s, PluginConfig{Enabled: true}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	m.Resolve()
+	if err := m.SetConfig("changer", map[string]any{"n": 2}); err == nil {
+		t.Fatal("expected error")
+	}
+	if statusOf(m, "changer").Enabled {
+		t.Fatal("base plugin should be disabled")
+	}
+	for _, d := range []*stoppableDep{mid, top} {
+		st := statusOf(m, d.name)
+		if st.Enabled || st.Inited || d.stops != 1 {
+			t.Errorf("%s still running without dependency: enabled=%v inited=%v stops=%d", d.name, st.Enabled, st.Inited, d.stops)
+		}
+		if !st.Wanted {
+			t.Errorf("%s lost user enable intent", d.name)
+		}
 	}
 }

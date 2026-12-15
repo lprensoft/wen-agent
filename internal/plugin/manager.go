@@ -85,6 +85,9 @@ type entry struct {
 	// gen 是生命周期代数：每次 Init 成功进入新的运行实例时递增。收尾观察者名单在
 	// 广播前按它复核，停止后重新初始化的实例不会再收到旧轮次的回调。
 	gen uint64
+	// suspended 为真表示插件正在锁外 Stop、准备重载或回滚：实例已移出可调用范围，
+	// 期间只允许禁用，不允许同一插件再次启用或改配置。
+	suspended bool
 }
 
 // applyCfg 重算交给 Init 的那份配置：配置文件的初值叠上界面存过的值，再按字段
@@ -421,6 +424,10 @@ func (m *Manager) SetEnabled(name string, on bool) error {
 		m.mu.Unlock()
 		return fmt.Errorf("插件 %q 不存在", name)
 	}
+	if on && e.suspended {
+		m.mu.Unlock()
+		return fmt.Errorf("插件 %q 正在重载配置，请稍后再试", name)
+	}
 	if on {
 		if err := m.checkEnableLocked(name); err != nil {
 			m.mu.Unlock()
@@ -469,11 +476,12 @@ func (m *Manager) SetEnabled(name string, on bool) error {
 // SetConfig 保存插件配置并持久化。已初始化的插件会以新配置重新 Init，
 // 失败时回滚到旧配置。配置中未声明的键被忽略，缺失的键取默认值。
 //
-// 重新 Init 后工具名冲突时同样按失败处理：回滚前先在锁外 Stop 新配置启动的实例，
-// 再恢复旧配置并重新校验；恢复失败或校验仍失败时把插件标记为禁用且未初始化，保留
-// 诊断信息。有后台活动的插件在重新 Init 前先在锁外 Stop（锁内调用可能与插件 goroutine
-// 持有的读锁死锁）。解锁窗口内其它请求可能穿插进来，代价是短暂读到「已停止但未重配」
-// 的状态，可容忍；有状态插件本就要求 Init 可重入、自行加锁。
+// 重新 Init 后工具名冲突时同样按失败处理。需要锁外 Stop 的插件在停前先把实例移出
+// 可调用范围、暂停同一插件的启用与改配置操作，并保持旧配置为当前生效值；回滚前恢复
+// 旧配置，停掉冲突实例后重新校验。恢复失败或校验仍失败时把插件标记为禁用且未初始化，
+// 保留诊断，并沿依赖链强制关闭依赖方、在锁外停掉受影响的实例；并发禁用过的插件不会
+// 被恢复重新启动。锁外 Stop 可能与其它操作穿插（锁内调用会与插件 goroutine 持有的读锁
+// 死锁），不变量是窗口内写下的状态仍指向旧配置与真实可调用的实例。
 func (m *Manager) SetConfig(name string, cfg map[string]any) error {
 	m.mu.Lock()
 
@@ -481,6 +489,10 @@ func (m *Manager) SetConfig(name string, cfg map[string]any) error {
 	if !ok {
 		m.mu.Unlock()
 		return fmt.Errorf("插件 %q 不存在", name)
+	}
+	if e.suspended {
+		m.mu.Unlock()
+		return fmt.Errorf("插件 %q 正在重载配置，请稍后再试", name)
 	}
 	fields := m.fieldsFor(e.plugin, e.source)
 	if len(fields) == 0 {
@@ -493,98 +505,138 @@ func (m *Manager) SetConfig(name string, cfg map[string]any) error {
 		return err
 	}
 
-	stopped := false
-	if s, ok := e.plugin.(Stoppable); ok && e.inited {
+	// 未运行的插件只保存配置，不调用 Init（保持原语义）。
+	if !e.inited {
+		e.userCfg = next
+		e.applyCfg(fields)
+		m.saveStateLocked()
 		m.mu.Unlock()
-		s.Stop()
-		m.mu.Lock()
-		stopped = true
+		return nil
 	}
 
 	oldUser, oldCfg := e.userCfg, e.cfg
+	stopped := false
+	if s, ok := e.plugin.(Stoppable); ok {
+		// 锁外 Stop 前先把实例移出可调用范围、暂停同一插件的生命周期操作，
+		// 并让生效配置保持旧值：期间其它操作全量保存状态时写下的仍是旧配置。
+		e.suspended = true
+		e.enabled = false
+		e.inited = false
+		e.gen++
+		stopped = true
+		m.mu.Unlock()
+		s.Stop()
+		m.mu.Lock()
+		if !e.wanted {
+			// Stop 期间被用户显式禁用：不要重新启动，新配置也不应用。
+			e.suspended = false
+			e.enabled = false
+			e.inited = false
+			m.mu.Unlock()
+			return fmt.Errorf("插件 %q 已禁用，配置未应用", name)
+		}
+	}
+
 	e.userCfg = next
 	e.applyCfg(fields)
-	if e.inited {
-		ictx := m.initCtxFor(name)
-		ictx.Reload = true // 运行中的配置热重载，插件没有真正被停用
-		initErr := e.plugin.Init(ictx, e.cfg)
-		reloadErr := initErr
-		if reloadErr == nil {
-			reloadErr = m.refreshToolsLocked(name, e.plugin)
-		}
-		if reloadErr != nil {
-			// 回滚前先停掉新配置已经启动的实例（必须在锁外），再恢复旧配置。
-			rolledBackStopped := false
-			if initErr == nil {
-				if s, ok := e.plugin.(Stoppable); ok {
-					m.mu.Unlock()
-					s.Stop()
-					m.mu.Lock()
-					rolledBackStopped = true
-				}
-			}
-			e.userCfg, e.cfg = oldUser, oldCfg
-			restoreInitErr := e.plugin.Init(ictx, oldCfg)
-			restoreErr := restoreInitErr
-			if restoreErr == nil {
-				restoreErr = m.refreshToolsLocked(name, e.plugin)
-			}
-			if restoreErr != nil {
-				// 恢复失败或恢复后仍有问题：若恢复实例已经启动，同样先停掉。
-				if restoreInitErr == nil {
-					if s, ok := e.plugin.(Stoppable); ok {
-						m.mu.Unlock()
-						s.Stop()
-						m.mu.Lock()
-						rolledBackStopped = true
-					}
-				}
-				// 新配置已启动过（冲突后回滚）、或插件确实被 Stop 过时，回滚失败
-				// 意味着没有一个可用的运行实例：标记为禁用且未初始化并保留诊断。
-				// 普通 Init 报错（未停止过、也未启动过新实例）沿用旧语义：旧配置
-				// 仍在跑，只把这次保存失败的原因挂到状态上。
-				mustDisable := initErr == nil || stopped || rolledBackStopped || restoreInitErr == nil
-				if mustDisable {
-					e.enabled = false
-					e.inited = false
-					if stopped || rolledBackStopped {
-						e.gen++
-					}
-					if restoreInitErr != nil {
-						e.initError = fmt.Sprintf("%s; 恢复旧配置失败: %v", reloadErr, restoreInitErr)
-					} else {
-						e.initError = fmt.Sprintf("%s; 恢复旧配置后校验失败: %v", reloadErr, restoreErr)
-					}
-				} else {
-					e.initError = reloadErr.Error()
-				}
-				m.saveDiagnosticsLocked()
-				m.mu.Unlock()
-				return fmt.Errorf("插件 %q 应用配置失败: %w", name, reloadErr)
-			}
-			if stopped || rolledBackStopped {
-				// 真正停止后重建的实例换了一代，旧轮次不再回调它。
-				e.gen++
-			}
-			// 旧配置还在跑，但用户刚保存的那份没生效——Status 里要看得见。
-			e.initError = reloadErr.Error()
-			m.saveDiagnosticsLocked()
-			m.mu.Unlock()
-			return fmt.Errorf("插件 %q 应用配置失败: %w", name, reloadErr)
-		}
+	ictx := m.initCtxFor(name)
+	ictx.Reload = true // 运行中的配置热重载，插件没有真正被停用
+	initErr := e.plugin.Init(ictx, e.cfg)
+	reloadErr := initErr
+	if reloadErr == nil {
+		reloadErr = m.refreshToolsLocked(name, e.plugin)
+	}
+	if reloadErr == nil {
 		if stopped {
-			// 只有执行过 Stop 的插件才是停止后重建的新实例；未停止的热重载
-			// 保留运行状态，正在进行的轮次仍要收到收尾回调完成结算。
-			e.gen++
+			e.enabled = true
+			e.inited = true
+			e.suspended = false
 		}
 		if e.initError != "" {
 			e.initError = ""
 			m.saveDiagnosticsLocked()
 		}
+		m.saveStateLocked()
+		m.mu.Unlock()
+		return nil
 	}
-	m.saveStateLocked()
+
+	// 回滚：先恢复旧配置的生效值，后续锁外 Stop 窗口里其它操作写状态文件时
+	// 不会把被拒绝的新配置持久化。
+	e.userCfg, e.cfg = oldUser, oldCfg
+	if initErr == nil {
+		// 新配置已经启动过实例但校验失败：先停掉它（锁外）再恢复旧配置。
+		if s, ok := e.plugin.(Stoppable); ok {
+			m.mu.Unlock()
+			s.Stop()
+			m.mu.Lock()
+			if !e.wanted {
+				// 停止期间被用户显式禁用：不恢复旧配置重新启动。
+				e.suspended = false
+				e.enabled = false
+				e.inited = false
+				m.mu.Unlock()
+				return fmt.Errorf("插件 %q 应用配置失败: %w", name, reloadErr)
+			}
+		}
+	}
+
+	restoreInitErr := e.plugin.Init(ictx, oldCfg)
+	restoreErr := restoreInitErr
+	if restoreErr == nil {
+		restoreErr = m.refreshToolsLocked(name, e.plugin)
+	}
+	if restoreErr == nil {
+		if stopped {
+			e.enabled = true
+			e.inited = true
+			e.suspended = false
+		}
+		// 旧配置还在跑，但用户刚保存的那份没生效——Status 里要看得见。
+		e.initError = reloadErr.Error()
+		m.saveDiagnosticsLocked()
+		m.mu.Unlock()
+		return fmt.Errorf("插件 %q 应用配置失败: %w", name, reloadErr)
+	}
+
+	// 恢复失败或恢复后校验仍失败：若恢复实例已经启动，先停掉（锁外）。
+	if restoreInitErr == nil {
+		if s, ok := e.plugin.(Stoppable); ok {
+			m.mu.Unlock()
+			s.Stop()
+			m.mu.Lock()
+		}
+	}
+	// 新配置已启动过、或插件确实被 Stop 过/恢复实例已启动时，回滚失败
+	// 意味着没有一个可用的运行实例：标记为禁用且未初始化并保留诊断。
+	// 普通 Init 报错（未停止过、也未启动过新实例）沿用旧语义：旧配置仍在跑。
+	mustDisable := initErr == nil || stopped || restoreInitErr == nil
+	if mustDisable {
+		e.enabled = false
+		e.inited = false
+		e.suspended = false
+		if restoreInitErr != nil {
+			e.initError = fmt.Sprintf("%s; 恢复旧配置失败: %v", reloadErr, restoreInitErr)
+		} else {
+			e.initError = fmt.Sprintf("%s; 恢复旧配置后校验失败: %v", reloadErr, restoreErr)
+		}
+	} else {
+		e.initError = reloadErr.Error()
+	}
+	m.saveDiagnosticsLocked()
+	var depStops []named[Stoppable]
+	if mustDisable {
+		// 依赖它的插件同样失去依赖：复用依赖失效处理，保留用户启用意图并
+		// 在锁外停止受影响的实例。
+		depStops, _ = m.forceOffUnmetLocked()
+		m.mu.Unlock()
+		for _, s := range depStops {
+			safely(m.lang(), s.name, "Stop", s.impl.Stop)
+		}
+		return fmt.Errorf("插件 %q 应用配置失败: %w", name, reloadErr)
+	}
 	m.mu.Unlock()
-	return nil
+	return fmt.Errorf("插件 %q 应用配置失败: %w", name, reloadErr)
 }
 
 // actionableFor 解析出可执行操作的插件：必须存在、启用、已初始化且实现 Actionable。
