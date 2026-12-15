@@ -36,7 +36,7 @@ func TestDefaultsShowWhatThisProjectIs(t *testing.T) {
 	// 角色演绎组 + 它依赖的记忆与检索，一个都不能少
 	for _, name := range []string{
 		"roleplay", "scene", "belongings", "body_sense", "health", "mood",
-		"people", "agenda", "relationship", "unspoken", "presence", "style_watch",
+		"people", "agenda", "relationship", "unspoken", "life_event", "presence", "style_watch",
 		"memory", "session_search", "heartbeat",
 	} {
 		st, ok := states[name]

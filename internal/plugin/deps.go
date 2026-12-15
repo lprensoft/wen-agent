@@ -57,11 +57,15 @@ func (m *Manager) unmetLocked(name string) []string {
 }
 
 // dependentsLocked 返回直接依赖该插件的已启用插件（按注册顺序）。
+// 正在重载而被暂停的插件仍按启用意图计入依赖方：停掉它的依赖会让重载恢复后
+// 落在依赖未满足的状态，因此必须一并阻止。被级联强制关闭而等待 Stop 的插件
+// （forcedOff）不再阻止关闭依赖：它本身正要被停掉。
 func (m *Manager) dependentsLocked(name string) []string {
 	var out []string
 	for _, other := range m.order {
 		e := m.entries[other]
-		if !e.enabled || other == name {
+		pendingReload := e.suspended && e.reloading && e.wanted && !e.forcedOff
+		if (!e.enabled && !pendingReload) || other == name {
 			continue
 		}
 		if slices.Contains(RequiresOf(e.plugin), name) {
@@ -139,6 +143,96 @@ func (m *Manager) cyclesLocked() []string {
 	return out
 }
 
+// forceOffLocked 把一个插件标记为依赖失效：保留 wanted（下次启动仍按用户想开
+// 重试）、记 forcedOff，并把已初始化的 Stoppable 实例移出可调用范围。protect 为真
+// 表示运行时停止：同时标记 suspended 并递增生命周期代数，直到调用方在锁外停止完成。
+// 调用方须持 m.mu。
+func (m *Manager) forceOffLocked(name string, e *entry, protect bool) (named[Stoppable], bool) {
+	e.enabled = false
+	e.forcedOff = true
+	if !e.inited {
+		return named[Stoppable]{}, false
+	}
+	s, ok := e.plugin.(Stoppable)
+	if !ok {
+		return named[Stoppable]{}, false
+	}
+	e.inited = false
+	if protect {
+		e.suspended = true
+		e.gen++
+	}
+	return named[Stoppable]{name: name, gen: e.gen, impl: s}, true
+}
+
+// forceOffUnmetLocked 反复强制关闭依赖未满足的已启用插件：保留 wanted、记 forcedOff，
+// 并沿依赖链传递到间接依赖方；返回需要在锁外 Stop 的实例。调用方须持 m.mu。
+func (m *Manager) forceOffUnmetLocked() ([]named[Stoppable], bool) {
+	var toStop []named[Stoppable]
+	changed := false
+	for {
+		round := false
+		for _, name := range m.order {
+			e := m.entries[name]
+			if !e.enabled {
+				continue
+			}
+			if unmet := m.unmetLocked(name); len(unmet) > 0 {
+				if stop, ok := m.forceOffLocked(name, e, false); ok {
+					toStop = append(toStop, stop)
+				}
+				i18n.Logf(m.lang(), "log.plugin.dep_unmet", "插件 %q 的依赖未满足（%s），保持禁用", name, joinNames(m.lang(), unmet))
+				changed = true
+				round = true
+			}
+		}
+		if !round {
+			break
+		}
+	}
+	return toStop, changed
+}
+
+// forceOffDependentsLocked 只沿 root 的直接与间接依赖方强制关闭，不扫描其它依赖
+// 暂时未满足的插件：运行时另一个插件可能只是正在重载而被暂停，全局扫描会误关
+// 与本次失败无关的插件。依赖链上需要停止的实例已移出可调用范围并标记 suspended，
+// 调用方须在锁外受保护停止并清理暂停状态。调用方须持 m.mu。
+func (m *Manager) forceOffDependentsLocked(root string) []named[Stoppable] {
+	affected := map[string]bool{root: true}
+	var toStop []named[Stoppable]
+	for {
+		round := false
+		for _, name := range m.order {
+			if affected[name] {
+				continue
+			}
+			e := m.entries[name]
+			var broken []string
+			for _, dep := range RequiresOf(e.plugin) {
+				if affected[dep] {
+					broken = append(broken, dep)
+				}
+			}
+			if len(broken) == 0 {
+				continue
+			}
+			affected[name] = true
+			round = true
+			if !e.enabled {
+				continue // 已禁用，或在另一条路径中暂停等待自行复核依赖
+			}
+			if stop, ok := m.forceOffLocked(name, e, true); ok {
+				toStop = append(toStop, stop)
+			}
+			i18n.Logf(m.lang(), "log.plugin.dep_unmet", "插件 %q 的依赖未满足（%s），保持禁用", name, joinNames(m.lang(), broken))
+		}
+		if !round {
+			break
+		}
+	}
+	return toStop
+}
+
 // Resolve 在全部插件注册完成后统一校验依赖，必须在 Register 全部调用完之后调用一次：
 // register 是逐个进行的，依赖方完全可能先于被依赖方注册，因此那时既无法校验依赖，
 // 也无法安全地 Init 依赖方。
@@ -161,23 +255,9 @@ func (m *Manager) Resolve() {
 		changed := false
 
 		// 强制关闭必须在 Init 之前：依赖不满足的插件不该产生任何副作用。
-		for _, name := range m.order {
-			e := m.entries[name]
-			if !e.enabled {
-				continue
-			}
-			if unmet := m.unmetLocked(name); len(unmet) > 0 {
-				e.enabled = false
-				e.forcedOff = true
-				if e.inited {
-					if s, ok := e.plugin.(Stoppable); ok {
-						toStop = append(toStop, named[Stoppable]{name: name, impl: s})
-						e.inited = false
-					}
-				}
-				i18n.Logf(m.lang(), "log.plugin.dep_unmet", "插件 %q 的依赖未满足（%s），保持禁用", name, joinNames(m.lang(), unmet))
-				changed = true
-			}
+		if stops, off := m.forceOffUnmetLocked(); off {
+			toStop = append(toStop, stops...)
+			changed = true
 		}
 		// 再初始化依赖已就绪的插件。只处理「依赖都已在跑」的那些，注册顺序因此
 		// 不再重要：依赖方排在前面时这一轮跳过，等依赖 Init 完再补上。
@@ -188,8 +268,11 @@ func (m *Manager) Resolve() {
 				if !e.enabled || e.inited || !m.depsReadyLocked(name) {
 					continue
 				}
-				if err := m.initLocked(name, e); err != nil {
+				if stop, err := m.initLocked(name, e); err != nil {
 					i18n.Logf(m.lang(), "log.plugin.init_failed", "插件 %q 初始化失败，保持禁用: %v", name, err)
+					if stop != nil {
+						toStop = append(toStop, named[Stoppable]{name: name, impl: stop})
+					}
 					changed = true
 					continue
 				}
@@ -214,6 +297,39 @@ func (m *Manager) Resolve() {
 	for _, s := range toStop {
 		safely(m.lang(), s.name, "Stop", s.impl.Stop)
 	}
+}
+
+// checkReloadEnableLocked 复核配置重载时当前插件的依赖是否仍然可用。
+// 与 checkEnableLocked 的区别只在处于配置热重载中的依赖：它已被移出可调用范围，
+// 但旧实例随后会恢复，属于暂时不可用而不是依赖失效，不能因此把正在保存配置的
+// 依赖方强制关闭。真正被禁用、被级联关闭或正在注册初始化的依赖仍按未就绪处理。
+func (m *Manager) checkReloadEnableLocked(name string) error {
+	e, ok := m.entries[name]
+	if !ok {
+		return fmt.Errorf("插件 %q 不存在", name)
+	}
+	var unavailable []string
+	for _, dep := range RequiresOf(e.plugin) {
+		d, ok := m.entries[dep]
+		if !ok {
+			unavailable = append(unavailable, dep)
+			continue
+		}
+		if d.enabled {
+			if !m.noInit && !d.inited {
+				unavailable = append(unavailable, dep)
+			}
+			continue
+		}
+		if d.suspended && d.reloading && d.wanted && !d.forcedOff {
+			continue
+		}
+		unavailable = append(unavailable, dep)
+	}
+	if len(unavailable) > 0 {
+		return fmt.Errorf("插件 %q 需要先启用: %s", name, strings.Join(unavailable, "、"))
+	}
+	return nil
 }
 
 // depsReadyLocked 报告依赖是否都已注册、启用，并在会真正初始化的模式下完成初始化。

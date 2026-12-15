@@ -10,9 +10,9 @@
 
 ## 插件架构约定
 
-核心（agent / session / server / llm）不包含具体工具；工具能力一律通过 `internal/plugin` 的 `Plugin` 接口以插件形式提供，内置插件放 `internal/plugin/builtin/<name>/`，在 `cmd/wen/main.go` 的 `buildPlugins` 注册。插件名限小写字母、数字与下划线（`Register` 强制校验，因为它会被用来拼持久化目录）。`Register` 注册的插件来源为 `builtin`，`RegisterExternal` 为 `external`，界面上以「内置 / 外源」标签区分。插件可通过 `SystemPrompt()` 注入提示词片段（可返回空串不注入），注入位置在环境块之后、用户配置提示词之前。插件可选实现 `Configurable`（`ConfigFields() []ConfigField`）声明可配置项，Web UI 设置页据此在插件卡片上显示齿轮按钮并生成配置表单；字段类型有 `int` / `bool` / `string` / `select` / `text`（多行，渲染成 textarea）；保存时由 `Manager.SetConfig` 校验、重新 `Init` 使其立即生效。
+核心（agent / session / server / llm）不包含具体工具；工具能力一律通过 `internal/plugin` 的 `Plugin` 接口以插件形式提供，内置插件放 `internal/plugin/builtin/<name>/`，在 `cmd/wen/main.go` 的 `buildPlugins` 注册。插件名限小写字母、数字与下划线（`Register` 强制校验，因为它会被用来拼持久化目录）。`Register` 注册的插件来源为 `builtin`，`RegisterExternal` 为 `external`，界面上以「内置 / 外源」标签区分。插件可通过 `SystemPrompt()` 注入提示词片段（可返回空串不注入），注入位置在环境块之后、用户配置提示词之前。插件可选实现 `Configurable`（`ConfigFields() []ConfigField`）声明可配置项，Web UI 设置页据此在插件卡片上显示齿轮按钮并生成配置表单；字段类型有 `int` / `bool` / `string` / `select` / `text`（多行，渲染成 textarea）；保存时由 `Manager.SetConfig` 校验、重新 `Init` 使其立即生效；需要锁外 `Stop` 的插件在停前移出可调用范围并暂停同一插件的启用与改配置，旧配置保持为当前生效值；暂停中的插件仍计入依赖方的禁用检查；运行时依赖复核只对仍处于启用状态的插件执行，已停用插件保存配置不受依赖状态阻塞，重新启用时应用最新配置；依赖复核区分配置重载的暂时暂停与真正失效，正在配置重载的依赖仍被视为暂时可用，不会导致依赖方被强制关闭，重新初始化前仍复核依赖；回滚失败时标记禁用未初始化并只沿本次失败的依赖链强制关闭依赖方（依赖方在 Stop 完成前同样暂停，避免旧名单里的 Stop 停掉期间重新启用的实例），并发禁用过的插件不会被恢复重启；所有锁外 `Stop` 统一经受保护流程隔离 panic、清理暂停状态并记录诊断。
 
-**插件的开关与配置只有一个来源**：`<配置目录>/plugins.state.json`（0600，因为里面含插件配置），由设置页维护。config.yaml **不再**支持 `plugins:` 段——两处都能配的时候，哪一份在生效需要记住一条优先级规则，而界面的改动又不回写配置文件，于是文件里的内容会慢慢变成误导；残留的该段由 `config.warnLegacyPlugins` 提示一句后忽略，不报错。`main.go` 的 `buildPlugins` 只给出「状态文件还不存在时」的初值：默认启用，`defaultOffPlugins` 里的除外。那张表现在有三类理由，各自成立——**不配置就没法工作**（dual_persona 没触发词、weather 没城市、phone 没订阅源、九个 IM 通道没凭据、skills 的目录与 bookshelf 的书架是空的），默认打开只会让人以为功能坏了；**无人值守花钱**；**权限过大**（`read_file` 能读任意文件、`exec_command` 能执行任意命令，这两样是「拿它当干活的 Agent」时才要的东西，且能绕过可见域直接读到会话文件与记忆目录，dual_persona 正是为此把它们声明为冲突）。整个角色演绎组**不在**表里：它们从前全在，理由是「依赖默认关闭的 roleplay」，而 roleplay 关着的理由是「没有角色设定就不成其为角色扮演」——那条理由成立，但结论下反了，该做的是给一个默认角色设定，而不是把功能关掉。初值的 `Config` 一律留空，插件自己声明的默认值就是初值，不在注册处重复一遍；**没存过值时生效的是哪一份由 `Manager.applyCfg` 按进程语言解析**，不是插件里的中文常量（见「国际化约定」）。
+**插件的开关与配置只有一个来源**：`<配置目录>/plugins.state.json`（0600，因为里面含插件配置），由设置页维护。config.yaml **不再**支持 `plugins:` 段——两处都能配的时候，哪一份在生效需要记住一条优先级规则，而界面的改动又不回写配置文件，于是文件里的内容会慢慢变成误导；残留的该段由 `config.warnLegacyPlugins` 提示一句后忽略，不报错。`main.go` 的 `buildPlugins` 只给出「状态文件还不存在时」的初值：默认启用，`defaultOffPlugins` 里的除外。那张表现在列着四类理由，各自成立——**不配置就没法工作**（dual_persona 没触发词、weather 没城市、phone 没订阅源、九个 IM 通道没凭据），默认打开只会让人以为功能坏了；**空目录**（skills 的目录与 bookshelf 的书架是空的）；**出站**（web_search 会把从对话里推出来的查询发给第三方）；**权限过大**（`read_file` 能读任意文件、`exec_command` 能执行任意命令，这两样是「拿它当干活的 Agent」时才要的东西，且能绕过可见域直接读到会话文件与记忆目录，dual_persona 正是为此把它们声明为冲突）。整个角色演绎组**不在**表里：它们从前全在，理由是「依赖默认关闭的 roleplay」，而 roleplay 关着的理由是「没有角色设定就不成其为角色扮演」——那条理由成立，但结论下反了，该做的是给一个默认角色设定，而不是把功能关掉。初值的 `Config` 一律留空，插件自己声明的默认值就是初值，不在注册处重复一遍；**没存过值时生效的是哪一份由 `Manager.applyCfg` 按进程语言解析**，不是插件里的中文常量（见「国际化约定」）。
 
 `NormalizeConfig` 的空串语义按类型区分：数值/开关/单选的空输入表示「用默认值」（界面对清空的 number input 提交的就是空串），而 `string` / `text` 的空串是合法取值——否则用户清空文本框后保存会看到默认值又长回来，字段永远清不掉。
 
@@ -22,7 +22,7 @@
 
 **依赖方向同时约束提示词：插件的提示词只能引用它所依赖的插件的块名。** roleplay 引用 `[长期记忆]`、`[想起来的事]` 是安全的（它 `Requires` memory），反过来 relationship 依赖 roleplay，roleplay 就不能引用 `[关系]`——那句话会在 relationship 被关掉时指向一段不存在的内容，而模型不会报错，只会照着一个空指代往下演。两个插件要互相划清地盘时，**把话写在依赖方那一侧，单向即可**：`relationship` 的判据里说「一次明确表达过的不愿意归记忆的『边界』类」，memory 那边不必回指。同理，需要「谁归谁管」的分工说明时，先问哪一侧的插件一定在场。
 
-给核心加东西时守住一条界线：加进核心的必须是**通用机制**而非具体功能。已有三十一处按此标准放行：
+给核心加东西时守住一条界线：加进核心的必须是**通用机制**而非具体功能。已有三十三处按此标准放行：
 
 1. `InitContext.StateDir` —— 插件专属持久化目录；
 2. `InitContext.Sessions` —— 会话的只读窄查询（最近活跃的会话、某会话是否还在）；`InitContext.SessionDir` —— 会话目录，只给要读会话**正文**的插件；
@@ -33,7 +33,7 @@
 7. **操作确认**（`ConfirmFunc` / `WithConfirmer` / `ConfirmerFrom`，见下节）；
 8. **插件发起轮次**（`InitContext.RunTurn` / `NewSession` / `Compact`，见「插件发起轮次约定」）；
 9. `Stoppable` —— 插件停止钩子（禁用、重配、依赖强制关闭、进程退出四处由 Manager 在**锁外**调用）；
-10. `TurnObserver` —— 轮次结束观察（`Manager.NotifyTurnEnd` 逐个 recover 广播）；`SessionIdleObserver` —— 轮次锁**真正释放**后的观察（`Manager.NotifySessionIdle` 在 `Unlock` 之后广播；`OnTurnEnd` 仍在锁内，等会话空出来再重试的后台工作靠它接上）；
+10. `TurnObserver` —— 轮次结束观察（`Manager.NotifyTurnEnd` 逐个 recover 广播）；`SessionIdleObserver` —— 轮次锁**真正释放**后的观察（`Manager.NotifySessionIdle` 在 `Unlock` 之后广播；`OnTurnEnd` 仍在锁内，等会话空出来再重试的后台工作靠它接上）；轮次开始时由 `WithTurnScope` 抓下实现 `TurnObserver` / `TurnAbortObserver` 的启用插件快照，收集 `TurnPrompts` 时同步登记实际征询过的插件；收尾时按注册顺序合并此刻启用、开始时快照与参与者中仍处于初始化状态（非 `Stoppable` 未被 `Stop`）的插件——它们已经参与过这一轮，不能因为开关在收尾前变化就丢失已经执行的工作；轮次开始与实际征询 `TurnPrompt` 时记录当时代数，每个回调执行前按当时代数重新核验，已被 `Stop`、停止后重新初始化或执行过 `Stop` 的配置重载重建出的新实例不再回调；未停止的热重载保留运行状态，当前轮次继续收到收尾。
 11. **交互标记与会话活跃时间**（`WithInteractive` / `Meta.LastActiveAt`，见「插件发起轮次约定」）；
 12. `InitContext.Status` —— 模型配置与会话用量快照，与 Web UI 的状态命令同源，远端界面（如 QQ 的 /status）据此保持一致输出。快照带着自动压缩的触发点（`CompactAt`），`CompactLoad()` 按与核心自动压缩相同的判据给出「用量占触发点的比例」——`body_sense` 的困意与心跳睡着时的整理都按它判断，别在插件里再抄一份阈值。
 13. **轮次过程通知**（`WithTurnNotes` / `TurnNotesFrom`，`internal/plugin/turn.go`）—— 发起方按需安装回调，核心在每轮模型响应后送出完整思考链与工具名批次（**只有名字**：参数与结果可能载有隐私，转发与否不由核心替接收方决定）；不安装零开销。IM 插件的「展示思考过程 / 展示工具调用」开关（默认都关）据此把过程转发到远端，措辞与 Web UI 对齐（🧠 思考过程 / 🔧 调用工具）。
@@ -69,6 +69,10 @@
 30. **本轮否决**（`TurnVeto` / `WithTurnVeto` / `TurnVetoFrom` / `ErrTurnVetoed`，`internal/plugin/turnveto.go`）—— 发起方为本轮装一个否决回调，核心在可见域裁决之后、落任何东西之前问一次；判据由发起方自己定（要送的东西还对不对得上这一轮的可见域、这一轮该不该让开），核心不知道「生活事件」「投递范围」这些概念。按请求注入而不是放进 `InitContext`：否决只对这一轮成立，插件是进程级单实例，放进初始化环境就成了「所有轮次都归它管」。回调返回 true 时轮次返回 `ErrTurnVetoed`；回调自身 panic 时经 `safelyErr` 转成一条普通错误，同样叫停（不能因为发起方代码出错就绕过它声明的条件），但调用方不能用 `errors.Is(err, ErrTurnVetoed)` 把它当成「主动让开」。两种路径都没有模型调用、没有消息落盘、也没有轮次结束通知；发起方据此回滚为执行而做的状态变更、待办保持待处理。它与 `ErrTurnNotStarted` 分工不同：后者是「外部把这一轮拦下了」（预算、限额），处置由发起方决定；前者是「这一轮本来就不该发生」，发起方自己知道原因。核心在问完（或轮次入口）之后立刻把回调从 ctx 摘掉，空闲通知与后续回调另起的轮次不会继承上一轮的投递条件。
 
 31. **运行时就绪**（`InitContext.Ready`，`cmd/wen/runtime.go`）—— 一个在装配完成时关闭的 channel：依赖裁决与插件初始化都已完成、Agent 已发布。插件如果在 `Init` 里就开始消费外部输入（IM 长连接、定时器），应先等它再调用 `RunTurn` / `NewSession`，否则启动窗口里的消息会在插件状态尚未恢复、Agent 尚未就绪时被处理掉；确实无法等待的路径必须把 `ErrTurnNotStarted` 当作「这一轮没有发生」回滚，不能把失败记成完成。为 nil 表示没有这个信号（测试或独立使用），按已就绪处理；可用 `plugin.WaitReady` 等待。它是在「注册顺序不等于依赖顺序」之后暴露出来的：IM 通道没有依赖，在 `Register` 阶段就启动；`agenda` 依赖 `roleplay`，恢复忙碌状态要等 `Resolve`。没有这个信号，重启时扣留的消息会被提前放行并从 `held.json` 删除，而 Agent 还没就绪，那一轮失败后不会重新入队。
+
+32. **工具历史脱敏**（`ToolHistoryRedactor`，`internal/plugin/plugin.go`）—— 工具的参数在助手消息落盘前、回执在工具消息落盘前各被问一次，返回写进会话历史的那一份；当轮发给模型的仍是原文（执行工具与同一轮的下一请求都依赖原文）。含只应在当轮出现的内容的工具实现它，避免正文绕过可见域过滤、从历史里进入后续每一轮。一旦参数被改写，核心连同 `ResponsesItems` 一起清掉（里面同样存着 `function_call.arguments`），否则 Responses 协议原样回放会绕过脱敏。改的只能是落盘副本，不得改动当轮内存里的消息。脱敏能力在 `Register` 校验工具名时同步登记并由 Manager 持有，在初始化成功与配置重载后刷新，只增改不删除，保留停止前已登记的能力；工具名在注册、初始化与配置重载时都校验唯一，禁止跨插件覆盖已登记的脱敏能力；工具名读取经 `safelyErr` 隔离 panic 并复用已读名称，避免持有写锁时 panic 泄漏锁；独立于插件此刻是否启用与 `Tools()` 的运行时返回：工具声明与执行仍受开关控制，但主模型失败切换备用模型、请求发出前关闭插件、工具循环中途开关变化都不能让已经发出的提示调用的工具绕过脱敏。调用回调前克隆原始参数：`json.RawMessage` 是字节切片，原地改写不能污染实际执行参数，也不能影响「参数是否被改写」的判断。回调经 Manager 统一隔离 panic，失败时参数落成合法的空对象、回执落成通用脱敏占位，绝不回退到原文。
+
+33. **轮次失败观察**（`TurnAbortObserver` / `TurnAbortEvent`，`internal/plugin/turn.go`）—— 与 `TurnObserver` 分开：`OnTurnEnd` 只给真正走完的轮次；失败轮次在用户输入落盘之后、失败返回的同步路径上广播，带 `Err` 与 `ToolsRan`（失败前是否已经执行过工具）。入口预算拦截与可见域否决还没有开始过一轮，不广播。观察者据此区分「还没执行工具的失败」（保持未完成、可以重试）与「已经执行过工具、可能改过外部世界的失败」（不能当作没发生，否则重试会把同一件事再做一遍）；实现必须快速返回。与 `TurnObserver` 相同，按合并后的收尾名单（当前启用、开始时快照、`TurnPrompts` 实际参与者）补送中途被禁用但尚未停止的插件；每个回调执行前按轮次开始或实际参与时记录的生命周期代数重新核验，已 `Stop`、停止后重新初始化或执行过 `Stop` 的配置重载重建出的新实例不再回调；未停止的热重载保留运行状态，当前轮次继续结算。
 
 任何插件都能用，核心不知道「记忆」「检索」「召回」「人格」「场景」「现场」「持有物」「人物」「日程」「关系」「心里话」「天气」「身体」「健康」「心情」「文风」「危险命令」「心跳」「定时」「技能」「QQ」「微信」「飞书」「Lark」「Telegram」或「更新」这回事。
 

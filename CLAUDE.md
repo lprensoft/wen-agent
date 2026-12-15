@@ -12,15 +12,15 @@
 
 - 核心（agent / session / server / llm）不含具体工具。能力一律经 `internal/plugin` 的 `Plugin` 接口以插件提供，内置插件放 `internal/plugin/builtin/<name>/`，在 `cmd/wen/main.go` 的 `buildPlugins` 注册。插件名限小写字母、数字与下划线（`Register` 强制校验，它会用来拼持久化目录）。`Register` 来源为 `builtin`，`RegisterExternal` 为 `external`。
 - `SystemPrompt()` 可返回空串。注入位置在环境块之后、用户配置提示词之前。契约是**廉价、无副作用、整轮逐字节一致**（见「上下文分层约定」）。
-- `Configurable`（`ConfigFields()`）声明配置项，字段类型为 `int` / `bool` / `string` / `select` / `text`。保存经 `Manager.SetConfig` 校验并重新 `Init`。
-- **插件的开关与配置只有一个来源**：`<配置目录>/plugins.state.json`（0600，设置页维护）。config.yaml 不再支持 `plugins:` 段，残留的由 `config.warnLegacyPlugins` 提示一句后忽略。`buildPlugins` 只给状态文件**不存在时**的初值（默认启用，`defaultOffPlugins` 除外）。初值的 `Config` 一律留空，插件自己声明的默认值就是初值。没存过值时生效的是哪一份，由 `Manager.applyCfg` 按进程语言解析（见「国际化约定」）。`defaultOffPlugins` 的三类理由与角色演绎组为何不在表里，见 [插件核心边界与配置](docs/decisions/plugin-core.md)。
+- `Configurable`（`ConfigFields()`）声明配置项，字段类型为 `int` / `bool` / `string` / `select` / `text`。保存经 `Manager.SetConfig` 校验并重新 `Init`。需要锁外 `Stop` 的插件在 Stop 前移出可调用范围并暂停同一插件的启用与改配置，旧配置保持为生效值；暂停中的插件仍计入依赖方的禁用检查；运行时依赖复核只对仍处于启用状态的插件执行，已停用插件保存配置不受依赖状态阻塞；依赖复核区分配置重载的暂时暂停与真正失效，重载中的依赖不会导致依赖方被强制关闭，重新初始化前仍复核依赖；回滚失败时标记禁用未初始化并只沿本次失败的依赖链强制关闭依赖方（依赖方在 Stop 完成前同样暂停），并发禁用过的插件不会被恢复重启；所有锁外 `Stop` 经统一受保护流程隔离 panic、清理暂停状态并记录诊断。
+- **插件的开关与配置只有一个来源**：`<配置目录>/plugins.state.json`（0600，设置页维护）。config.yaml 不再支持 `plugins:` 段，残留的由 `config.warnLegacyPlugins` 提示一句后忽略。`buildPlugins` 只给状态文件**不存在时**的初值（默认启用，`defaultOffPlugins` 除外）。初值的 `Config` 一律留空，插件自己声明的默认值就是初值。没存过值时生效的是哪一份，由 `Manager.applyCfg` 按进程语言解析（见「国际化约定」）。`defaultOffPlugins` 的四类理由与角色演绎组为何不在表里，见 [插件核心边界与配置](docs/decisions/plugin-core.md)。
 - `NormalizeConfig` 的空串语义按类型区分：数值 / 开关 / 单选的空输入表示「用默认值」；`string` / `text` 的空串是合法取值，否则清空文本框后默认值会长回来。
 - `Categorized`（`Category()`）只影响设置页分节展示。组序与组内顺序仍由注册顺序决定，不为展示而改。
 - **依赖方向同时约束提示词**：插件的提示词只能引用它所依赖的插件的块名。需要划清两个插件的地盘时，把话写在依赖方那一侧，单向即可。
 - 依赖（`Requires`）是硬性的：依赖未满足时拒绝启用（校验在 `Init` **之前**）；被依赖者无法在依赖方仍启用时关闭。`Register` 只登记，依赖未就绪的插件不会当场 `Init`；`Manager.Resolve()` 在**全部 `Register` 之后**统一校验，先强制关闭依赖未满足者（已初始化过的先 `Stop`），再按依赖顺序补 `Init`，并检出依赖环。强制关闭记在 `entry.forcedOff`，不直接改 `enabled`。冲突（`Conflicts`）只告警不阻止。
 - **插件之间的直接 Go 依赖只在三条同时满足时允许**：只读、接口窄到只答一个问题、双方用 `Requires` 绑定启用状态。先例是 `people.Lookup`。超出这三条的需求回到共享基础设施或核心通用机制。
 - **核心对插件的回调一律在锁外进行**，每次调用过 `safely` 兜住 panic。例外只有 `Init` 与依赖/冲突推算，两者留在锁内：因此 `Init` 内不得反向调用 `Manager`，`Requires` / `Conflicts` 必须是静态声明。
-- **加进核心的必须是通用机制，不是具体功能。** 已有的 31 处扩展点与各自的约束见 [插件核心边界与配置](docs/decisions/plugin-core.md)；新增一处要过同一判据。核心代码里不得出现下列概念：「记忆」「检索」「召回」「人格」「场景」「现场」「持有物」「人物」「日程」「关系」「心里话」「天气」「身体」「健康」「心情」「文风」「危险命令」「心跳」「定时」「技能」「QQ」「微信」「飞书」「Lark」「Telegram」或「更新」。
+- **加进核心的必须是通用机制，不是具体功能。** 已有的 33 处扩展点与各自的约束见 [插件核心边界与配置](docs/decisions/plugin-core.md)；新增一处要过同一判据。核心代码里不得出现下列概念：「记忆」「检索」「召回」「人格」「场景」「现场」「持有物」「人物」「日程」「关系」「心里话」「天气」「身体」「健康」「心情」「文风」「危险命令」「心跳」「定时」「技能」「QQ」「微信」「飞书」「Lark」「Telegram」或「更新」。
 - 核心扩展点的硬约束（序号与 [插件核心边界与配置](docs/decisions/plugin-core.md) 一致；判据与理由在那一篇）：
   1. `StateDir`：为空则 `Init` 拒绝启用，不退化到进程目录。
   2. `Sessions` / `SessionDir`：按最窄的一档取。
@@ -31,7 +31,7 @@
   7. 操作确认：见「操作确认约定」。
   8. 插件发起轮次：见「插件发起轮次约定」。
   9. `Stoppable`：锁外调用；只做取消与有界等待，不等整轮对话。
-  10. `TurnObserver` / `SessionIdleObserver`：收尾的同步路径，必须快速返回；`OnTurnEnd` 仍在锁内。
+  10. `TurnObserver` / `SessionIdleObserver`：收尾的同步路径，必须快速返回；`OnTurnEnd` 仍在锁内。轮次开始时抓取实现 `TurnObserver` / `TurnAbortObserver` 的启用插件快照，收集 `TurnPrompts` 时同步登记实际征询过的插件：收尾名单按注册顺序合并此刻启用、开始时快照与参与者中仍处于初始化状态的插件，中途被禁用但未被 `Stop` 的仍收到本轮收尾（已执行的工作要结算）；轮次开始与实际征询 `TurnPrompt` 时记录当时代数，每个回调执行前按当时代数重新核验，已被 `Stop`、停止后重新初始化或执行过 `Stop` 的配置重载重建出的新实例不再回调；未停止的热重载保留运行状态，当前轮次继续收到收尾。
   11. `WithInteractive` / `Meta.LastActiveAt`：只有真人在对面的轮次标记。
   12. `InitContext.Status` / `CompactLoad()`：压缩触发比例直接用它，不在插件里另抄阈值。
   13. `WithTurnNotes`：两类通知。`NoteThinking` 携带思考文本；`NoteToolCalls` 只携带工具名，不送参数与结果。
@@ -53,6 +53,8 @@
   29. `StateEditor`：域与行身份只认磁盘上真有的；`pinned` 查询裁掉编辑描述；写入一律走插件自己的 store。
   30. `TurnVeto`：只对本轮生效、按请求注入；在可见域裁决之后、落任何东西之前问一次；返回 true 返回 `ErrTurnVetoed`，回调 panic 转成普通错误，两者都叫停；与 `ErrTurnNotStarted` 分工不同。
   31. `InitContext.Ready`：装配完成（依赖裁决与插件初始化完成、Agent 已发布）后关闭；`Init` 里就消费外部输入的插件应先等它，等不了的必须把 `ErrTurnNotStarted` 当「这一轮没发生」回滚；nil 视为已就绪。
+  32. `ToolHistoryRedactor`：只改写落进会话历史的那一份，当轮发给模型的保持原文；参数一改就清掉 `ResponsesItems`（里面同样存着 `function_call.arguments`，否则原样回放会绕过脱敏）。脱敏能力在 `Register` 校验工具名时同步登记并由 Manager 持有，在初始化成功与配置重载后刷新，只增改不删除（保留停止前已登记的能力），初始化与重载后同样校验工具名唯一、禁止跨插件覆盖已登记的脱敏能力，工具名读取经 `safelyErr` 隔离 panic 并复用已读名称，独立于插件此刻是否启用与 `Tools()` 的运行时返回（工具声明与执行仍受开关控制，主模型切换与开关时序变化都不影响脱敏）；调用回调前克隆原始参数，防止原地改写污染执行参数；回调经 Manager 统一隔离 panic，失败落安全占位，不回退原文。
+  33. `TurnAbortObserver`：只在轮次开始（用户消息落盘）之后失败时广播，带 `Err` 与 `ToolsRan`；入口拦截与可见域否决不广播；收尾同步路径，必须快速返回；与 `TurnObserver` 相同按合并后的收尾名单（当前启用、开始时快照、`TurnPrompts` 实际参与者）补送中途被禁用但未停止的插件；每个回调执行前按轮次开始或实际参与时记录的生命周期代数重新核验，已 `Stop`、停止后重新初始化或执行过 `Stop` 的配置重载重建出的新实例不再回调；未停止的热重载保留运行状态，当前轮次继续结算。
 - 同一协议的不同租户域做成两个插件（`feishu_bot` / `lark_bot`），判据是「凭证不通用且要能同时连」。域**不做成配置项**。
 - 角色成长（`growth`）与程序自更新（`self_update`）的规矩，见 [角色成长与程序自更新](docs/decisions/growth-and-selfupdate.md)。要点：
   - `growth`：角色设定是用户写的配置，成长只叠在上面一层，批准后的大变化**不写回设定**。两个改动工具只在反思轮次（`plugin.TurnOriginFrom(ctx) == "growth"`）放行。批准只在设置页，不做成模型判断对方答应了。反思落在哪个人格上由那一轮自己认领。

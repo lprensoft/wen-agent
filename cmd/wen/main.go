@@ -321,7 +321,7 @@ func authSummary(auth *server.AuthStore, exposed, trustLoopback bool) string {
 	}
 }
 
-// defaultOffPlugins 是默认不启用的插件。三类理由，各自成立：
+// defaultOffPlugins 是默认不启用的插件。四类理由，各自成立：
 //
 //  1. 不配置就没法工作：不填触发词、城市、凭据，插件就是个空壳，默认打开只会让人
 //     以为功能坏了。
@@ -332,8 +332,6 @@ func authSummary(auth *server.AuthStore, exposed, trustLoopback bool) string {
 //  3. 空目录：skills 的技能目录与 bookshelf 的书架是空的，开着只多几个用不上的工具。
 //  4. 出站：web_search 会把从对话里推出来的查询发给第三方。web_fetch 发出去的只是
 //     明摆着的地址，搜索发出去的是你们刚说的话里改写出来的词——这一步得让人自己点。
-//  5. 无人值守花钱：life_event 每发生一件事就要醒模型一次（一次辅助调用，外加角色
-//     应对它的那一轮）。那是每天几笔看不见的账单，开不开该由用户自己决定。
 //
 // 其余插件用声明的默认参数就能直接工作，因此默认启用——**包括整个角色演绎组**。
 // 它们从前全在这张表里，理由是「依赖默认关闭的 roleplay」，而 roleplay 关着的理由
@@ -351,7 +349,6 @@ var defaultOffPlugins = map[string]bool{
 	"weather":      true, // 不填城市就查不了天气，且开箱即联网
 	"web_search":   true, // 会把从对话里推出来的查询发给第三方，开不开得让人自己决定
 	"phone":        true, // 不填订阅源就没得刷，且开箱即联网
-	"life_event":   true, // 每件事都要醒模型一次，是无人值守的开销
 	"skills":       true, // 技能目录是空的，开着只会多两个用不上的工具
 	"bookshelf":    true, // 书架是空的，不放书就没有可读的
 
@@ -442,7 +439,7 @@ func builtinPlugins(lang string, cfg *config.Config, restart selfupdate.RestartF
 		// 它的 [当下状态] 排在本轮状态块的最后，离生成位置最近；
 		// style_watch 跟在 presence 之后：它不注入任何提示词，只观察轮次结束，放在
 		// 角色演绎这组的末尾是为了设置页上与 mood、presence 同节展示
-		roleplay.New(), dualpersona.New(), growth.New(), scene.New(), weather.New(), festival.New(), belongings.New(), bodysense.New(), health.New(), mood.New(), pp, agenda.New(pp), relationship.New(), unspoken.New(), bookshelf.New(), phone.New(), lifeevent.New(pp), presence.New(),
+		roleplay.New(), dualpersona.New(), growth.New(), scene.New(), weather.New(), festival.New(), belongings.New(), bodysense.New(), health.New(), mood.New(), pp, agenda.New(pp), relationship.New(), unspoken.New(), bookshelf.New(), phone.New(), lifeevent.New(), presence.New(),
 		stylewatch.New(),
 		// memory 与 session_search 排在角色演绎那组之后。它们注入的是「什么该记下来」
 		// 这类能力判据，与 scene / mood / weather 的判据同一类，挨在一起模型才会同等对待。

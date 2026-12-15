@@ -82,6 +82,15 @@ type entry struct {
 	// forcedOff 表示「用户想开，但依赖没满足所以被强制关掉」。持久化时按想开来写，
 	// 使依赖恢复后插件能自动回来，见 Resolve 的说明。
 	forcedOff bool
+	// gen 是生命周期代数：每次 Init 成功进入新的运行实例时递增。收尾观察者名单在
+	// 广播前按它复核，停止后重新初始化的实例不会再收到旧轮次的回调。
+	gen uint64
+	// suspended 为真表示插件正在锁外 Stop、准备重载或回滚：实例已移出可调用范围，
+	// 期间只允许禁用，不允许同一插件再次启用或改配置。
+	suspended bool
+	// reloading 为真表示 suspended 来自配置热重载（旧实例还会恢复）：依赖复核时
+	// 它只是暂时不可用，不算真正失效；禁用、级联停止与初始化失败清理都不置此位。
+	reloading bool
 }
 
 // applyCfg 重算交给 Init 的那份配置：配置文件的初值叠上界面存过的值，再按字段
@@ -119,11 +128,13 @@ func (e *entry) applyCfg(fields []ConfigField) {
 
 // Manager 管理系统插件：注册、开关、状态持久化、工具与提示词聚合。
 type Manager struct {
-	mu        sync.RWMutex
-	ictx      InitContext
-	statePath string // 运行时开关状态文件（覆盖配置的初始值）
-	entries   map[string]*entry
-	order     []string // 注册顺序（提示词按此序拼接）
+	mu         sync.RWMutex
+	ictx       InitContext
+	statePath  string // 运行时开关状态文件（覆盖配置的初始值）
+	entries    map[string]*entry
+	order      []string                   // 注册顺序（提示词按此序拼接）
+	toolOwners map[string]string          // 工具名 -> 所属插件（注册与初始化后登记，禁止跨插件同名）
+	redactors  map[string]HistoryRedactor // 已登记的工具历史脱敏能力（按工具名）
 
 	// noInit 表示只登记插件、不初始化它们，见 WithoutInit。
 	noInit bool
@@ -178,7 +189,13 @@ type PluginConfig struct {
 }
 
 func NewManager(ictx InitContext, statePath string, opts ...Option) *Manager {
-	m := &Manager{ictx: ictx, statePath: statePath, entries: map[string]*entry{}}
+	m := &Manager{
+		ictx:       ictx,
+		statePath:  statePath,
+		entries:    map[string]*entry{},
+		toolOwners: map[string]string{},
+		redactors:  map[string]HistoryRedactor{},
+	}
 	for _, opt := range opts {
 		opt(m)
 	}
@@ -285,7 +302,13 @@ func (m *Manager) RegisterExternal(p Plugin, cfg PluginConfig) error {
 // 工具名与已注册插件冲突时拒绝注册。
 func (m *Manager) register(p Plugin, cfg PluginConfig, source string) error {
 	m.mu.Lock()
-	defer m.mu.Unlock()
+	var toStop []named[Stoppable]
+	defer func() {
+		m.mu.Unlock()
+		for _, s := range toStop {
+			safely(m.lang(), s.name, "Stop", s.impl.Stop)
+		}
+	}()
 
 	name := p.Name()
 	if !validName.MatchString(name) {
@@ -294,15 +317,23 @@ func (m *Manager) register(p Plugin, cfg PluginConfig, source string) error {
 	if _, exists := m.entries[name]; exists {
 		return fmt.Errorf("插件 %q 重复注册", name)
 	}
-	for _, t := range p.Tools() {
-		for otherName, other := range m.entries {
-			for _, ot := range other.plugin.Tools() {
-				if ot.Name() == t.Name() {
-					return fmt.Errorf("插件 %q 的工具 %q 与插件 %q 冲突", name, t.Name(), otherName)
-				}
-			}
-		}
+	var tools []Tool
+	if err := safelyErr(m.lang(), name, "Tools", func() error { tools = p.Tools(); return nil }); err != nil {
+		return err
 	}
+	namedTools, err := m.namedTools(name, tools)
+	if err != nil {
+		return err
+	}
+	if err := m.validateToolsLocked(name, namedTools); err != nil {
+		return err
+	}
+	m.claimToolsLocked(name, namedTools)
+
+	// 脱敏能力在注册时随工具名一起登记，由 Manager 持有：插件 Stop 后释放工具清单
+	// 也不影响已经声明给模型的工具继续脱敏。初始化与配置重载后还会再刷新一次，
+	// 覆盖初始化后才提供工具或脱敏依赖配置的情况。工具声明与执行仍按启用状态实时取。
+	m.registerRedactorsLocked(name, namedTools)
 
 	e := &entry{plugin: p, source: source, baseCfg: cfg.Config, wanted: cfg.Enabled, enabled: cfg.Enabled}
 	// 上一次进程留下的失败原因先挂上，等这次 Init 的结果决定留还是清。
@@ -335,10 +366,13 @@ func (m *Manager) register(p Plugin, cfg PluginConfig, source string) error {
 	// 初始化会产生副作用（连平台、起后台循环），而 register 是按顺序逐个进行的，
 	// 依赖方先于被依赖方注册是常态。这类插件留给 Resolve 在全部注册完成后统一裁决。
 	if e.enabled && !m.noInit && m.depsReadyLocked(name) {
-		if err := m.initLocked(name, e); err != nil {
+		if stop, err := m.initLocked(name, e); err != nil {
 			// 只写诊断，不写 plugins.state.json：失败不能让「想开」被持久化成「关」，
 			// 否则下次启动就不再重试了。
 			i18n.Logf(m.lang(), "log.plugin.init_failed", "插件 %q 初始化失败，保持禁用: %v", name, err)
+			if stop != nil {
+				toStop = append(toStop, named[Stoppable]{name: name, impl: stop})
+			}
 		}
 	}
 	return nil
@@ -348,19 +382,36 @@ func (m *Manager) register(p Plugin, cfg PluginConfig, source string) error {
 //
 // 失败时把 enabled 置 false，但保留 wanted：这一次没起来不等于用户关了它，
 // 下一次启动还要重试。依赖造成的强制关闭不走这里（见 Resolve）。
-func (m *Manager) initLocked(name string, e *entry) error {
+//
+// 初始化后才发现工具名与别的插件冲突时也按初始化失败处理：插件保持禁用，不登记
+// 工具归属与脱敏能力；若它实现了 Stoppable，返回给调用方在锁外 Stop。
+func (m *Manager) initLocked(name string, e *entry) (Stoppable, error) {
 	if err := e.plugin.Init(m.initCtxFor(name), e.cfg); err != nil {
 		e.enabled = false
 		e.initError = err.Error()
 		m.saveDiagnosticsLocked()
-		return err
+		return nil, err
+	}
+	// Init 之后插件才可能提供工具，或按刚读到的配置构造脱敏实现；先校验工具名
+	// 归属，避免跨插件覆盖已登记的脱敏能力，再登记。
+	if err := m.refreshToolsLocked(name, e.plugin); err != nil {
+		e.enabled = false
+		e.inited = false
+		e.initError = err.Error()
+		m.saveDiagnosticsLocked()
+		var stop Stoppable
+		if s, ok := e.plugin.(Stoppable); ok {
+			stop = s
+		}
+		return stop, err
 	}
 	e.inited = true
+	e.gen++
 	if e.initError != "" {
 		e.initError = ""
 		m.saveDiagnosticsLocked()
 	}
-	return nil
+	return nil, nil
 }
 
 // SetEnabled 运行时启用/禁用插件并持久化状态。启用时执行 Init，失败保持禁用。
@@ -369,12 +420,15 @@ func (m *Manager) initLocked(name string, e *entry) error {
 // Manager 的读锁上（如 SystemPrompts），锁内等待会死锁。
 func (m *Manager) SetEnabled(name string, on bool) error {
 	m.mu.Lock()
-	var toStop Stoppable
 
 	e, ok := m.entries[name]
 	if !ok {
 		m.mu.Unlock()
 		return fmt.Errorf("插件 %q 不存在", name)
+	}
+	if on && e.suspended {
+		m.mu.Unlock()
+		return fmt.Errorf("插件 %q 正在重载配置，请稍后再试", name)
 	}
 	if on {
 		if err := m.checkEnableLocked(name); err != nil {
@@ -384,9 +438,28 @@ func (m *Manager) SetEnabled(name string, on bool) error {
 		// 用户明确点了开：先记下意图，初始化失败也要留着，下一次启动继续试。
 		e.wanted = true
 		if !e.inited && !m.noInit {
-			if err := m.initLocked(name, e); err != nil {
-				m.saveStateLocked()
-				m.mu.Unlock()
+			if stop, err := m.initLocked(name, e); err != nil {
+				if stop != nil {
+					// 半初始化的实例要在锁外停止：先暂停同一插件的生命周期操作，
+					// 避免这份待停止名单里的 Stop 停掉期间重新启用的新实例。
+					e.suspended = true
+					e.gen++
+					m.saveStateLocked()
+					m.mu.Unlock()
+					stopErr := m.stopPlugin(name, stop)
+					m.mu.Lock()
+					e.suspended = false
+					e.enabled = false
+					e.inited = false
+					if stopErr != nil {
+						e.initError = fmt.Sprintf("%v; 停止失败: %v", err, stopErr)
+						m.saveDiagnosticsLocked()
+					}
+					m.mu.Unlock()
+				} else {
+					m.saveStateLocked()
+					m.mu.Unlock()
+				}
 				return fmt.Errorf("插件 %q 初始化失败: %w", name, err)
 			}
 		}
@@ -395,9 +468,13 @@ func (m *Manager) SetEnabled(name string, on bool) error {
 			m.mu.Unlock()
 			return err
 		}
+		var stop Stoppable
 		if s, ok := e.plugin.(Stoppable); ok && e.inited {
-			// 停止后插件的内部状态已拆除，重新启用时必须重新 Init
-			toStop = s
+			// 停止后插件的内部状态已拆除，重新启用时必须重新 Init。在下一次锁外
+			// Stop 完成前暂停生命周期操作，防止旧的 Stop 停掉期间重新启用的实例。
+			stop = s
+			e.suspended = true
+			e.gen++
 			e.inited = false
 		}
 		if e.initError != "" {
@@ -406,24 +483,89 @@ func (m *Manager) SetEnabled(name string, on bool) error {
 			m.saveDiagnosticsLocked()
 		}
 		e.wanted = false
+		e.enabled = false
+		e.forcedOff = false // 用户显式操作过，此后以他的意图为准
+		m.saveStateLocked()
+		m.mu.Unlock()
+		if stop != nil {
+			stopErr := m.stopPlugin(name, stop)
+			m.mu.Lock()
+			e.suspended = false
+			e.enabled = false
+			e.inited = false
+			if stopErr != nil {
+				e.initError = stopErr.Error()
+				m.saveDiagnosticsLocked()
+			}
+			m.mu.Unlock()
+			if stopErr != nil {
+				return fmt.Errorf("插件 %q 已禁用，但停止失败: %w", name, stopErr)
+			}
+		}
+		return nil
 	}
 	e.enabled = on
 	e.forcedOff = false // 用户显式操作过，此后以他的意图为准
 	m.saveStateLocked()
 	m.mu.Unlock()
-
-	if toStop != nil {
-		toStop.Stop()
-	}
 	return nil
+}
+
+// stopPlugin 在锁外调用插件 Stop 并隔离 panic：panic 转成面向操作方的错误并记日志，
+// 由调用方清理 suspended 状态、写入诊断。调用方不得持 m.mu。
+func (m *Manager) stopPlugin(name string, s Stoppable) error {
+	return safelyErr(m.lang(), name, "Stop", func() error {
+		s.Stop()
+		return nil
+	})
+}
+
+// stopSuspended 在锁外逐个停止已经移出可调用范围并标记 suspended 的实例。
+// 每个实例停止后重新加锁清理暂停状态；Stop panic 时记录诊断，确保异常路径
+// 不会把插件永久留在「正在重载配置」的状态。
+func (m *Manager) stopSuspended(stops []named[Stoppable]) {
+	for _, s := range stops {
+		err := m.stopPlugin(s.name, s.impl)
+		m.mu.Lock()
+		if e, ok := m.entries[s.name]; ok && e.suspended {
+			e.suspended = false
+			e.reloading = false
+			e.enabled = false
+			e.inited = false
+			if err != nil {
+				e.initError = err.Error()
+				m.saveDiagnosticsLocked()
+			}
+		}
+		m.mu.Unlock()
+	}
+}
+
+// disableAfterConfigFailureLocked 在配置回滚失败时把插件标记为禁用且未初始化、
+// 保留诊断，并沿依赖链强制关闭依赖方。调用方须持 m.mu；返回的实例须在解锁后
+// 交给 stopSuspended 在锁外停止并清理暂停状态。
+func (m *Manager) disableAfterConfigFailureLocked(name string, e *entry, diag string) []named[Stoppable] {
+	e.enabled = false
+	e.inited = false
+	e.suspended = false
+	e.reloading = false
+	e.initError = diag
+	m.saveDiagnosticsLocked()
+	return m.forceOffDependentsLocked(name)
 }
 
 // SetConfig 保存插件配置并持久化。已初始化的插件会以新配置重新 Init，
 // 失败时回滚到旧配置。配置中未声明的键被忽略，缺失的键取默认值。
 //
-// 有后台活动的插件在重新 Init 前先在锁外 Stop（锁内调用可能与插件 goroutine 持有的
-// 读锁死锁）。解锁窗口内其它请求可能穿插进来，代价是短暂读到「已停止但未重配」的状态，
-// 可容忍；有状态插件本就要求 Init 可重入、自行加锁。
+// 重新 Init 后工具名冲突时同样按失败处理。需要锁外 Stop 的插件在停前先把实例移出
+// 可调用范围、暂停同一插件的启用与改配置操作，并保持旧配置为当前生效值；暂停中的
+// 插件仍计入依赖方的禁用检查，重新初始化前也会复核依赖。回滚前恢复旧配置，停掉
+// 冲突实例后重新校验。恢复失败或校验仍失败时把插件标记为禁用且未初始化，保留诊断，
+// 并只沿本次失败插件的依赖链强制关闭依赖方、在锁外停掉受影响的实例（依赖方在停止
+// 完成前同样暂停生命周期操作）；并发禁用过的插件不会被恢复重新启动。所有锁外 Stop
+// 都经受保护流程隔离 panic 并清理暂停状态。锁外 Stop 可能与其它操作穿插（锁内调用
+// 会与插件 goroutine 持有的读锁死锁），不变量是窗口内写下的状态仍指向旧配置与真实
+// 可调用的实例。
 func (m *Manager) SetConfig(name string, cfg map[string]any) error {
 	m.mu.Lock()
 
@@ -431,6 +573,10 @@ func (m *Manager) SetConfig(name string, cfg map[string]any) error {
 	if !ok {
 		m.mu.Unlock()
 		return fmt.Errorf("插件 %q 不存在", name)
+	}
+	if e.suspended {
+		m.mu.Unlock()
+		return fmt.Errorf("插件 %q 正在重载配置，请稍后再试", name)
 	}
 	fields := m.fieldsFor(e.plugin, e.source)
 	if len(fields) == 0 {
@@ -443,35 +589,201 @@ func (m *Manager) SetConfig(name string, cfg map[string]any) error {
 		return err
 	}
 
-	if s, ok := e.plugin.(Stoppable); ok && e.inited {
+	// 未运行的插件只保存配置，不调用 Init（保持原语义）。
+	if !e.inited {
+		e.userCfg = next
+		e.applyCfg(fields)
+		m.saveStateLocked()
 		m.mu.Unlock()
-		s.Stop()
-		m.mu.Lock()
+		return nil
 	}
 
 	oldUser, oldCfg := e.userCfg, e.cfg
+	// 未实现 Stoppable 的插件停用后仍保留 inited，保存配置时只更新其配置，
+	// 不做运行时依赖复核：已停用插件的配置保存不应受当前依赖状态阻塞。
+	wasEnabled := e.enabled
+	stopped := false
+	if s, ok := e.plugin.(Stoppable); ok {
+		// 锁外 Stop 前先把实例移出可调用范围、暂停同一插件的生命周期操作，
+		// 并让生效配置保持旧值：期间其它操作全量保存状态时写下的仍是旧配置。
+		// reloading 标明这是配置热重载：依赖方同时保存配置时可把它视为暂时暂停，
+		// 不能当作依赖真正失效而强制关闭。
+		e.suspended = true
+		e.reloading = true
+		e.enabled = false
+		e.inited = false
+		e.gen++
+		stopped = true
+		m.mu.Unlock()
+		stopErr := m.stopPlugin(name, s)
+		m.mu.Lock()
+		if !e.wanted {
+			// Stop 期间被用户显式禁用：不要重新启动，新配置也不应用。
+			e.suspended = false
+			e.reloading = false
+			e.enabled = false
+			e.inited = false
+			if stopErr != nil {
+				e.initError = stopErr.Error()
+				m.saveDiagnosticsLocked()
+			}
+			m.mu.Unlock()
+			return fmt.Errorf("插件 %q 已禁用，配置未应用", name)
+		}
+		if stopErr != nil {
+			// Stop 异常：没有可信任的运行实例，禁用并连带关闭依赖方。
+			depStops := m.disableAfterConfigFailureLocked(name, e, stopErr.Error())
+			m.mu.Unlock()
+			m.stopSuspended(depStops)
+			return fmt.Errorf("插件 %q 应用配置失败: 停止插件失败: %w", name, stopErr)
+		}
+		// Stop 窗口里依赖可能已失效，重新初始化前复核依赖（其它依赖的配置
+		// 重载只是暂时暂停，不算失效）。只在插件仍处于启用状态时做运行时复核。
+		if wasEnabled {
+			if depErr := m.checkReloadEnableLocked(name); depErr != nil {
+				e.enabled = false
+				e.inited = false
+				e.suspended = false
+				e.reloading = false
+				e.forcedOff = true
+				e.initError = depErr.Error()
+				m.saveDiagnosticsLocked()
+				depStops := m.forceOffDependentsLocked(name)
+				m.mu.Unlock()
+				m.stopSuspended(depStops)
+				return fmt.Errorf("插件 %q 应用配置失败: %w", name, depErr)
+			}
+		}
+	} else if wasEnabled {
+		// 未停止过的启用插件旧实例仍在运行：依赖真正失效时不应用新配置。
+		if depErr := m.checkReloadEnableLocked(name); depErr != nil {
+			m.mu.Unlock()
+			return fmt.Errorf("插件 %q 应用配置失败: %w", name, depErr)
+		}
+	}
+
 	e.userCfg = next
 	e.applyCfg(fields)
-	if e.inited {
-		ictx := m.initCtxFor(name)
-		ictx.Reload = true // 运行中的配置热重载，插件没有真正被停用
-		if err := e.plugin.Init(ictx, e.cfg); err != nil {
-			e.userCfg, e.cfg = oldUser, oldCfg
-			_ = e.plugin.Init(ictx, oldCfg) // 尽力恢复旧配置下的状态
-			// 旧配置还在跑，但用户刚保存的那份没生效——Status 里要看得见。
-			e.initError = err.Error()
-			m.saveDiagnosticsLocked()
-			m.mu.Unlock()
-			return fmt.Errorf("插件 %q 应用配置失败: %w", name, err)
+	ictx := m.initCtxFor(name)
+	ictx.Reload = true // 运行中的配置热重载，插件没有真正被停用
+	initErr := e.plugin.Init(ictx, e.cfg)
+	reloadErr := initErr
+	if reloadErr == nil {
+		reloadErr = m.refreshToolsLocked(name, e.plugin)
+	}
+	if reloadErr == nil {
+		if stopped {
+			e.enabled = true
+			e.inited = true
+			e.suspended = false
+			e.reloading = false
 		}
 		if e.initError != "" {
 			e.initError = ""
 			m.saveDiagnosticsLocked()
 		}
+		m.saveStateLocked()
+		m.mu.Unlock()
+		return nil
 	}
-	m.saveStateLocked()
-	m.mu.Unlock()
-	return nil
+
+	// 回滚：先恢复旧配置的生效值，后续锁外 Stop 窗口里其它操作写状态文件时
+	// 不会把被拒绝的新配置持久化。
+	e.userCfg, e.cfg = oldUser, oldCfg
+	var conflictStopErr error
+	if initErr == nil {
+		// 新配置已经启动过实例但校验失败：先停掉它（锁外）再恢复旧配置。
+		if s, ok := e.plugin.(Stoppable); ok {
+			m.mu.Unlock()
+			conflictStopErr = m.stopPlugin(name, s)
+			m.mu.Lock()
+			if !e.wanted {
+				// 停止期间被用户显式禁用：不恢复旧配置重新启动。
+				e.suspended = false
+				e.reloading = false
+				e.enabled = false
+				e.inited = false
+				if conflictStopErr != nil {
+					e.initError = conflictStopErr.Error()
+					m.saveDiagnosticsLocked()
+				}
+				m.mu.Unlock()
+				return fmt.Errorf("插件 %q 应用配置失败: %w", name, reloadErr)
+			}
+		}
+	}
+	if conflictStopErr != nil {
+		diag := fmt.Sprintf("%s; 停止新配置实例失败: %v", reloadErr, conflictStopErr)
+		depStops := m.disableAfterConfigFailureLocked(name, e, diag)
+		m.mu.Unlock()
+		m.stopSuspended(depStops)
+		return fmt.Errorf("插件 %q 应用配置失败: %w", name, reloadErr)
+	}
+	if stopped && wasEnabled {
+		// 冲突实例的 Stop 窗口里依赖也可能失效：恢复旧配置前复核（其它依赖的
+		// 配置重载只是暂时暂停，不算失效）。
+		if depErr := m.checkReloadEnableLocked(name); depErr != nil {
+			diag := fmt.Sprintf("%s; 恢复旧配置前依赖未满足: %v", reloadErr, depErr)
+			depStops := m.disableAfterConfigFailureLocked(name, e, diag)
+			m.mu.Unlock()
+			m.stopSuspended(depStops)
+			return fmt.Errorf("插件 %q 应用配置失败: %w", name, reloadErr)
+		}
+	}
+
+	restoreInitErr := e.plugin.Init(ictx, oldCfg)
+	restoreErr := restoreInitErr
+	if restoreErr == nil {
+		restoreErr = m.refreshToolsLocked(name, e.plugin)
+	}
+	if restoreErr == nil {
+		if stopped {
+			e.enabled = true
+			e.inited = true
+			e.suspended = false
+			e.reloading = false
+		}
+		// 旧配置还在跑，但用户刚保存的那份没生效——Status 里要看得见。
+		e.initError = reloadErr.Error()
+		m.saveDiagnosticsLocked()
+		m.mu.Unlock()
+		return fmt.Errorf("插件 %q 应用配置失败: %w", name, reloadErr)
+	}
+
+	// 恢复失败或恢复后校验仍失败：若恢复实例已经启动，先停掉（锁外）。
+	var restoreStopErr error
+	if restoreInitErr == nil {
+		if s, ok := e.plugin.(Stoppable); ok {
+			m.mu.Unlock()
+			restoreStopErr = m.stopPlugin(name, s)
+			m.mu.Lock()
+		}
+	}
+	// 新配置已启动过、或插件确实被 Stop 过/恢复实例已启动时，回滚失败
+	// 意味着没有一个可用的运行实例：标记为禁用且未初始化并保留诊断。
+	// 普通 Init 报错（未停止过、也未启动过新实例）沿用旧语义：旧配置仍在跑。
+	mustDisable := initErr == nil || stopped || restoreInitErr == nil
+	if mustDisable {
+		var diag string
+		if restoreInitErr != nil {
+			diag = fmt.Sprintf("%s; 恢复旧配置失败: %v", reloadErr, restoreInitErr)
+		} else {
+			diag = fmt.Sprintf("%s; 恢复旧配置后校验失败: %v", reloadErr, restoreErr)
+		}
+		if restoreStopErr != nil {
+			diag = fmt.Sprintf("%s; 停止恢复实例失败: %v", diag, restoreStopErr)
+		}
+		// 依赖它的插件同样失去依赖：只沿本插件的依赖链强制关闭，保留用户启用
+		// 意图并在锁外停止受影响的实例。
+		depStops := m.disableAfterConfigFailureLocked(name, e, diag)
+		m.mu.Unlock()
+		m.stopSuspended(depStops)
+	} else {
+		e.initError = reloadErr.Error()
+		m.saveDiagnosticsLocked()
+		m.mu.Unlock()
+	}
+	return fmt.Errorf("插件 %q 应用配置失败: %w", name, reloadErr)
 }
 
 // actionableFor 解析出可执行操作的插件：必须存在、启用、已初始化且实现 Actionable。
@@ -515,27 +827,28 @@ func (m *Manager) ActionState(name, key string) (ActionState, error) {
 // 与 SetEnabled 相同的理由，Stop 在锁外进行。
 func (m *Manager) StopAll() {
 	m.mu.RLock()
-	var stops []Stoppable
+	var stops []named[Stoppable]
 	for _, name := range m.order {
 		e := m.entries[name]
 		if !e.inited {
 			continue
 		}
 		if s, ok := e.plugin.(Stoppable); ok {
-			stops = append(stops, s)
+			stops = append(stops, named[Stoppable]{name: name, impl: s})
 		}
 	}
 	m.mu.RUnlock()
 	for _, s := range stops {
-		s.Stop()
+		_ = m.stopPlugin(s.name, s.impl)
 	}
 }
 
 // ---------- 对插件的回调（一律在锁外进行） ----------
 
-// named 是一次快照里的一个插件：名字，加它实现的某个可选能力。
+// named 是一次快照里的一个插件：名字、快照时的生命周期代数，加它实现的某个可选能力。
 type named[T any] struct {
 	name string
+	gen  uint64
 	impl T
 }
 
@@ -559,7 +872,7 @@ func enabledAs[T any](m *Manager) []named[T] {
 			continue
 		}
 		if impl, ok := any(e.plugin).(T); ok {
-			out = append(out, named[T]{name: name, impl: impl})
+			out = append(out, named[T]{name: name, gen: e.gen, impl: impl})
 		}
 	}
 	return out
@@ -678,6 +991,113 @@ func (m *Manager) List() []Status {
 		})
 		out = append(out, st)
 	}
+	return out
+}
+
+// namedTool 是读取过一次名字的工具快照：名称校验、归属登记与脱敏登记都复用
+// 这份名称，不再重复回调 Tool.Name()。
+type namedTool struct {
+	name string
+	tool Tool
+}
+
+// namedTools 读取工具名并把 Name() 的 panic 统一转成错误：调用方通常正持有
+// Manager 的写锁，panic 若直接向外传播会让锁无法释放。
+func (m *Manager) namedTools(pluginName string, tools []Tool) ([]namedTool, error) {
+	out := make([]namedTool, 0, len(tools))
+	lang := m.lang()
+	for _, t := range tools {
+		var tn string
+		if err := safelyErr(lang, pluginName, "ToolName", func() error {
+			tn = t.Name()
+			return nil
+		}); err != nil {
+			return nil, err
+		}
+		out = append(out, namedTool{name: tn, tool: t})
+	}
+	return out, nil
+}
+
+// registerRedactorsLocked 把插件当前提供的工具中实现 ToolHistoryRedactor 的能力
+// 按工具名登记到 Manager。只增改不删除：插件停止后释放工具清单时，先前登记的脱敏
+// 能力仍须保留。调用方须持 m.mu。
+func (m *Manager) registerRedactorsLocked(name string, tools []namedTool) {
+	lang := m.lang()
+	for _, t := range tools {
+		r, ok := t.tool.(ToolHistoryRedactor)
+		if !ok {
+			continue
+		}
+		tn := t.name
+		// 双保险：工具归属校验已经挡住跨插件重名，这里也不允许覆盖别的插件
+		// 已登记的脱敏能力。
+		if prev, exists := m.redactors[tn]; exists && prev.plugin != name {
+			continue
+		}
+		m.redactors[tn] = HistoryRedactor{plugin: name, lang: lang, impl: r}
+	}
+}
+
+// validateToolsLocked 校验工具名在插件之间唯一：同一插件可更新自己的工具，但
+// 不能占用别的插件已登记的工具名（否则 FindTool 与脱敏能力会指向不同插件）。
+func (m *Manager) validateToolsLocked(name string, tools []namedTool) error {
+	seen := make(map[string]bool, len(tools))
+	for _, t := range tools {
+		tn := t.name
+		if seen[tn] {
+			return fmt.Errorf("插件 %q 重复提供工具 %q", name, tn)
+		}
+		seen[tn] = true
+		if owner, ok := m.toolOwners[tn]; ok && owner != name {
+			return fmt.Errorf("插件 %q 的工具 %q 与插件 %q 冲突", name, tn, owner)
+		}
+	}
+	return nil
+}
+
+// claimToolsLocked 记录工具名归属。调用方须先通过 validateToolsLocked。
+func (m *Manager) claimToolsLocked(name string, tools []namedTool) {
+	for _, t := range tools {
+		m.toolOwners[t.name] = name
+	}
+}
+
+// refreshToolsLocked 在 Init 成功后重新读取工具清单：先校验工具名唯一性，再登记
+// 归属与脱敏能力。冲突或工具名读取 panic 时不做任何改动，既有登记保留。
+// 调用方须持 m.mu。
+func (m *Manager) refreshToolsLocked(name string, p Plugin) error {
+	var tools []Tool
+	if err := safelyErr(m.lang(), name, "Tools", func() error {
+		tools = p.Tools()
+		return nil
+	}); err != nil {
+		return err
+	}
+	namedTools, err := m.namedTools(name, tools)
+	if err != nil {
+		return err
+	}
+	if err := m.validateToolsLocked(name, namedTools); err != nil {
+		return err
+	}
+	m.claimToolsLocked(name, namedTools)
+	m.registerRedactorsLocked(name, namedTools)
+	return nil
+}
+
+// ToolRedactors 返回由 Manager 登记的全部工具历史脱敏能力（注册时登记，初始化与
+// 配置重载后更新，独立于插件此刻是否启用，也不依赖运行时 Tools() 的返回），工具名
+// 在注册、初始化与配置重载时都校验唯一。能力包成 HistoryRedactor：绑定插件名与
+// 语言并统一隔离 panic。
+//
+// 工具声明与执行仍受启用开关控制，但模型可能按已注入的提示调用一个刚被关掉的工具，
+// 或请求发出前插件已被关闭：落盘脱敏按已注册工具维护，不随开关时序变化。
+func (m *Manager) ToolRedactors() map[string]HistoryRedactor {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	out := make(map[string]HistoryRedactor, len(m.redactors))
+	maps.Copy(out, m.redactors)
 	return out
 }
 
@@ -810,6 +1230,9 @@ func (m *Manager) TranslateFailure(ctx context.Context, ev TurnFailure) (string,
 func (m *Manager) TurnPrompts(ctx context.Context, ev TurnEvent) []string {
 	var out []string
 	for _, e := range enabledAs[TurnPrompter](m) {
+		// 实际征询过的插件登记为参与者及其生命周期代数：即便它在收尾前被禁用，
+		// 也要按参与本轮的那个实例结算；停止后重新初始化的新实例不接收旧轮次。
+		m.recordTurnParticipant(ctx, e.name, e.gen)
 		var (
 			frag string
 			err  error
@@ -863,11 +1286,30 @@ func (m *Manager) NotifyCompact(ctx context.Context, ev CompactEvent) []string {
 	return notes
 }
 
-// NotifyTurnEnd 在一轮对话成功结束后广播给所有实现 TurnObserver 的启用插件。
+// NotifyTurnEnd 在一轮对话成功结束后广播给实现了 TurnObserver 的插件。
+// 除了此刻启用的插件，轮次开始时抓下的观察者快照里、中途被禁用但仍处于初始化状态
+// 的插件也会收到：它们已经参与过这一轮，禁用在收尾前发生不能让已执行的工作丢失结算。
 // 广播发生在轮次收尾的同步路径上，实现须快速返回。
 func (m *Manager) NotifyTurnEnd(ctx context.Context, ev TurnEndEvent) {
-	for _, e := range enabledAs[TurnObserver](m) {
+	for _, e := range m.turnObservers(ctx) {
+		// 前面的回调可能停用了后面的插件；每个回调前重新核验生命周期，已 Stop 的
+		// 实例不再回调，停止后重新初始化的实例也因代数不同被跳过。
+		if !m.turnCandidateAlive(e.name, e.gen) {
+			continue
+		}
 		safely(m.lang(), e.name, "OnTurnEnd", func() { e.impl.OnTurnEnd(ctx, ev) })
+	}
+}
+
+// NotifyTurnAbort 在一轮对话失败结束后广播给实现了 TurnAbortObserver 的插件。
+// 与 NotifyTurnEnd 相同，轮次开始时抓下的观察者快照里中途被禁用但尚未停止的插件
+// 也会收到失败的收尾。广播发生在轮次失败的同步路径上，实现须快速返回。
+func (m *Manager) NotifyTurnAbort(ctx context.Context, ev TurnAbortEvent) {
+	for _, e := range m.turnAbortObservers(ctx) {
+		if !m.turnCandidateAlive(e.name, e.gen) {
+			continue
+		}
+		safely(m.lang(), e.name, "OnTurnAbort", func() { e.impl.OnTurnAbort(ctx, ev) })
 	}
 }
 

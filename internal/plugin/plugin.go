@@ -20,6 +20,24 @@ type Tool interface {
 	Execute(ctx context.Context, args json.RawMessage) (string, error)
 }
 
+// ToolHistoryRedactor 是工具的可选能力：工具的调用参数与回执会随会话历史进入后续
+// 轮次的模型上下文。含只应在当轮出现的内容的工具可以实现它，在消息写进会话历史
+// 之前把那一份换成不含正文的替身；当轮发给模型的仍然是原文。
+//
+// 参数在助手消息落盘前问，回执在工具消息落盘前问。ctx 带本轮可见域，供按域决定。
+// 一旦参数被改写过，助手消息里的原始 ResponsesItems 不能再原样回放（里面同样
+// 存着 function_call.arguments），由核心一并清掉，按改写后的 ToolCalls 重建。
+//
+// 核心在 Register 校验工具名时同步登记这份能力并由 Manager 持有，初始化成功与配置
+// 重载后刷新（只增改不删除，保留停止前已登记的能力；初始化与重载后同样校验工具名
+// 唯一，禁止跨插件覆盖），独立于插件此刻是否启用与 Tools() 的运行时返回（工具声明
+// 与执行仍受开关控制）；回调经 Manager 统一隔离 panic；回调失败时使用安全占位，
+// 不回退到原文。
+type ToolHistoryRedactor interface {
+	RedactHistoryArgs(ctx context.Context, args json.RawMessage) json.RawMessage
+	RedactHistoryResult(ctx context.Context, args json.RawMessage, result string) string
+}
+
 // InitContext 是核心传给插件的运行环境。
 type InitContext struct {
 	Workdir string // agent 工作目录

@@ -1,15 +1,13 @@
 package lifeevent
 
 import (
-	"context"
-	"strings"
 	"time"
 
 	"wen/internal/plugin"
 	"wen/internal/prompt"
 )
 
-// 四段块名与判据各按语言取一次。
+// 块名与判据各按语言取一次。
 func guideFor(lang string) string { return prompt.T(lang, "prompt.life_event.guide", guidePromptZH) }
 func stateHeaderFor(lang string) string {
 	return prompt.T(lang, "prompt.life_event.state_header", stateHeaderZH)
@@ -18,7 +16,7 @@ func stateHeaderFor(lang string) string {
 // stateHeaderZH 领起「最近发生的事」这一块注入。
 const stateHeaderZH = "[最近发生的事]"
 
-// justHeaderFor 领起「刚刚发生的事」这一块：正是在投递的那一轮才给。
+// justHeaderFor 领起「刚刚发生的事」这一块：心跳轮次里定下一件事时才给。
 func justHeaderFor(lang string) string {
 	return prompt.T(lang, "prompt.life_event.just_header", justHeaderZH)
 }
@@ -40,78 +38,39 @@ const guidePromptZH = `[生活里会发生的事]
   下，人在哪、在做什么就用现场工具改。
 - 别把它演成大戏：多数时候它就是一件普通的小事。`
 
-// auxPromptZH 是辅助调用的输入：模型据此决定「到底发生了什么」。
-//
-// 这条提示词是**唯一**的上下文——辅助调用不带系统提示词，也不带工具，所以角色
-// 是谁、她正在做什么，模型一概不知道。它只负责写出一件寻常的小事，具体的应对
-// 留给后面那次带人设的轮次。
-const auxPromptZH = `你在替一个人安排她一天里的一件小事。现在是 %s，%s。
-这件事的性质是：%s。她认识的人：%s。
-用两句话写清：谁找上门、说了什么、想要什么。只写发生了什么，别写她该怎么反应。
-要寻常、克制，像真会碰上的一件小事；别写戏剧性的场面，也别牵扯她没提过的人。
-只输出这两句话，不要解释。`
-
-// deliveryInputZH 是事件轮次的输入：一句话，指去本轮状态里那块正文。
-//
-// 人格对不上时本轮状态里没有 [刚刚发生的事]，模型据此什么都不做——空回复、不调工具。
-const deliveryInputZH = `（若本轮状态里有 [刚刚发生的事]，按那里写的应对；若没有，就输出空回复，不要调用任何工具，也不用对对方说话。）`
-
-// eventBlockZH 是「刚刚发生的事」这一块的正文与应对判据。
-const eventBlockZH = `刚才落到你身上的是：%s
-%s
-按你此刻的处境与性格决定怎么办：要不要回应、要不要把手头的事挪开。
-- 值得记的就记下来：牵涉到谁就用 upsert_person 记一笔近况（她认识的人见 [人物清单]），要安排什么就用日程工具记下，人在哪、在做什么就用现场工具改。各更新一次就够，更新完不要再调用别的工具。
+// eventBlockZH 是「刚刚发生的事」这一块的正文与应对判据：只给性质，不先替模型
+// 写定具体经过。经过由模型在自己这一轮里想定，再用 record_life_event 记下来。
+const eventBlockZH = `此刻有一件外部的事找上了你，性质是：%s。
+先在心里想定具体发生了什么——谁找上门、说了什么、想要什么；它是一件寻常、克制的小事，只涉及你认识的人（见 [人物清单]），不要牵扯没提过的人，也不要写戏剧性的场面。
+然后用 record_life_event 把这件事记成两句话（只写发生了什么，不写你怎么反应），再按你此刻的处境与性格决定怎么办：要不要回应、要不要把手头的事挪开。
+- 值得记的就记下来：牵涉到谁就用 upsert_person 记一笔近况，要安排什么就用日程工具记下，人在哪、在做什么就用现场工具改。各更新一次就够，更新完不要再调用别的工具。
 - 要不要告诉对方由你定；不打算说就输出空回复。
 - 这就是一件普通的小事，别把它演成大戏。`
 
-// weekdaysZH 是七个星期名，一行一个，从周日排起。整表一个键：七个键要靠拼串
-// 取用，而拼出来的键静态扫不到，覆盖检查就看不见它们。
-const weekdaysZH = "周日\n周一\n周二\n周三\n周四\n周五\n周六"
+// 工具文本：record_life_event 的描述、参数 Schema 与返回。
+const toolDescZH = "把刚刚发生在你身上的那件外部小事记成一两句话：谁找上门、说了什么、想要什么。" +
+	"只写发生了什么，不写你怎么反应。只在带 [刚刚发生的事] 的那一轮里调用一次。"
 
-// weekdayName 取星期几的说法。
-func weekdayName(lang string, t time.Time) string {
-	names := strings.Split(prompt.T(lang, "prompt.life_event.weekdays", weekdaysZH), "\n")
-	if len(names) != 7 {
-		names = strings.Split(weekdaysZH, "\n") // 译文行数不对就退回中文，别越界
-	}
-	return names[int(t.Weekday())]
-}
+const toolSchemaZH = `{
+	"type": "object",
+	"properties": {
+		"text": {"type": "string", "description": "这件事本身：谁找上门、说了什么、想要什么；一两句话，只写发生了什么，不写你怎么反应"}
+	},
+	"required": ["text"]
+}`
 
-// auxPrompt 填好辅助调用的输入：时刻、星期、性质与人物清单。
-func (p *Plugin) auxPrompt(ctx context.Context, lang string, now time.Time, kind string) string {
-	names := ""
-	if p.lookup != nil {
-		list := p.lookup.Names(ctx)
-		if len(list) > maxNames {
-			list = list[:maxNames]
-		}
-		if len(list) > 0 {
-			names = strings.Join(list, prompt.T(lang, "prompt.life_event.aux.names_sep", "、"))
-		}
-	}
-	if names == "" {
-		names = prompt.T(lang, "prompt.life_event.aux.no_people", "（她还没登记过什么人）")
-	}
-	return prompt.Tf(lang, "prompt.life_event.aux_prompt", auxPromptZH,
-		now.Format("15:04"), weekdayName(lang, now), kinds.For(lang, kind), names)
-}
+const toolResultZH = "已记下：%s。接下来按你的性格与处境决定怎么办；各更新一次就够，更新完不要再调用别的工具。"
+const toolRedactedArgZH = "（已记下）"
+const toolRedactedResultZH = "已记下这件事。接下来按你的性格与处境决定怎么办；各更新一次就够，更新完不要再调用别的工具。"
+const toolErrOnlyHeartbeatZH = "只有心跳轮次里才能记下刚刚发生的事"
+const toolErrEmptyZH = "没写清发生了什么：请用一两句话写出这件事"
+const toolErrNoEventZH = "这一轮没有刚刚发生的事可记"
+const toolErrAlreadyZH = "这件事已经记过了，不要再记一次"
 
-// deliveryInput 是事件轮次的输入：一句话，指去本轮状态里那块正文。
-//
-// 正文本身不在这里：这一轮的人格是开跑之后才裁决出来的，输入里带上正文就等于在
-// 裁决之前把别人的事递了出去。人格对不上时本轮状态里没有那块正文，模型据此不动作。
-func deliveryInput(lang string) string {
-	return prompt.T(lang, "prompt.life_event.delivery_input", deliveryInputZH)
-}
-
-// eventBlock 渲染「刚刚发生的事」这一块：正文与应对判据都在这里。
+// eventBlock 渲染「刚刚发生的事」这一块：给模型的只有事情的性质与应对判据。
 func eventBlock(lang string, ev Event) string {
-	body := ev.Text
-	if body == "" {
-		body = prompt.T(lang, "prompt.life_event.turn.no_detail", "（细节没写出来。）")
-	}
 	return justHeaderFor(lang) + "\n" + prompt.Tf(lang, "prompt.life_event.event_block", eventBlockZH,
-		kinds.For(lang, ev.Kind), body)
+		kinds.For(lang, ev.Kind))
 }
 
 // recentLines 渲染「最近发生的事」：往回看 recentWindow，只报本轮**可读**域里的，
