@@ -33,7 +33,7 @@
 7. **操作确认**（`ConfirmFunc` / `WithConfirmer` / `ConfirmerFrom`，见下节）；
 8. **插件发起轮次**（`InitContext.RunTurn` / `NewSession` / `Compact`，见「插件发起轮次约定」）；
 9. `Stoppable` —— 插件停止钩子（禁用、重配、依赖强制关闭、进程退出四处由 Manager 在**锁外**调用）；
-10. `TurnObserver` —— 轮次结束观察（`Manager.NotifyTurnEnd` 逐个 recover 广播）；`SessionIdleObserver` —— 轮次锁**真正释放**后的观察（`Manager.NotifySessionIdle` 在 `Unlock` 之后广播；`OnTurnEnd` 仍在锁内，等会话空出来再重试的后台工作靠它接上）；
+10. `TurnObserver` —— 轮次结束观察（`Manager.NotifyTurnEnd` 逐个 recover 广播）；`SessionIdleObserver` —— 轮次锁**真正释放**后的观察（`Manager.NotifySessionIdle` 在 `Unlock` 之后广播；`OnTurnEnd` 仍在锁内，等会话空出来再重试的后台工作靠它接上）；轮次开始时由 `WithTurnScope` 抓下实现 `TurnObserver` / `TurnAbortObserver` 的启用插件快照，收尾时把其中中途被禁用但仍处于初始化状态（非 `Stoppable` 未被 `Stop`）的插件一并送达——它们已经参与过这一轮，不能因为开关在收尾前变化就丢失已经执行的工作；已被 `Stop` 的不再回调。
 11. **交互标记与会话活跃时间**（`WithInteractive` / `Meta.LastActiveAt`，见「插件发起轮次约定」）；
 12. `InitContext.Status` —— 模型配置与会话用量快照，与 Web UI 的状态命令同源，远端界面（如 QQ 的 /status）据此保持一致输出。快照带着自动压缩的触发点（`CompactAt`），`CompactLoad()` 按与核心自动压缩相同的判据给出「用量占触发点的比例」——`body_sense` 的困意与心跳睡着时的整理都按它判断，别在插件里再抄一份阈值。
 13. **轮次过程通知**（`WithTurnNotes` / `TurnNotesFrom`，`internal/plugin/turn.go`）—— 发起方按需安装回调，核心在每轮模型响应后送出完整思考链与工具名批次（**只有名字**：参数与结果可能载有隐私，转发与否不由核心替接收方决定）；不安装零开销。IM 插件的「展示思考过程 / 展示工具调用」开关（默认都关）据此把过程转发到远端，措辞与 Web UI 对齐（🧠 思考过程 / 🔧 调用工具）。
@@ -70,9 +70,9 @@
 
 31. **运行时就绪**（`InitContext.Ready`，`cmd/wen/runtime.go`）—— 一个在装配完成时关闭的 channel：依赖裁决与插件初始化都已完成、Agent 已发布。插件如果在 `Init` 里就开始消费外部输入（IM 长连接、定时器），应先等它再调用 `RunTurn` / `NewSession`，否则启动窗口里的消息会在插件状态尚未恢复、Agent 尚未就绪时被处理掉；确实无法等待的路径必须把 `ErrTurnNotStarted` 当作「这一轮没有发生」回滚，不能把失败记成完成。为 nil 表示没有这个信号（测试或独立使用），按已就绪处理；可用 `plugin.WaitReady` 等待。它是在「注册顺序不等于依赖顺序」之后暴露出来的：IM 通道没有依赖，在 `Register` 阶段就启动；`agenda` 依赖 `roleplay`，恢复忙碌状态要等 `Resolve`。没有这个信号，重启时扣留的消息会被提前放行并从 `held.json` 删除，而 Agent 还没就绪，那一轮失败后不会重新入队。
 
-32. **工具历史脱敏**（`ToolHistoryRedactor`，`internal/plugin/plugin.go`）—— 工具的参数在助手消息落盘前、回执在工具消息落盘前各被问一次，返回写进会话历史的那一份；当轮发给模型的仍是原文（执行工具与同一轮的下一请求都依赖原文）。含只应在当轮出现的内容的工具实现它，避免正文绕过可见域过滤、从历史里进入后续每一轮。一旦参数被改写，核心连同 `ResponsesItems` 一起清掉（里面同样存着 `function_call.arguments`），否则 Responses 协议原样回放会绕过脱敏。改的只能是落盘副本，不得改动当轮内存里的消息。能力在构造模型请求时抓成快照、随这次响应保留：模型响应期间用户关掉插件，落盘脱敏仍按请求发出时的能力执行（工具执行仍查实时启用状态）。回调经 Manager 统一隔离 panic，失败时参数落成合法的空对象、回执落成通用脱敏占位，绝不回退到原文。
+32. **工具历史脱敏**（`ToolHistoryRedactor`，`internal/plugin/plugin.go`）—— 工具的参数在助手消息落盘前、回执在工具消息落盘前各被问一次，返回写进会话历史的那一份；当轮发给模型的仍是原文（执行工具与同一轮的下一请求都依赖原文）。含只应在当轮出现的内容的工具实现它，避免正文绕过可见域过滤、从历史里进入后续每一轮。一旦参数被改写，核心连同 `ResponsesItems` 一起清掉（里面同样存着 `function_call.arguments`），否则 Responses 协议原样回放会绕过脱敏。改的只能是落盘副本，不得改动当轮内存里的消息。能力在整轮内累积保留：每次请求发出的快照与本轮实际执行工具时按实时启用状态补上的能力合并到同一张表，模型响应期间或工具循环中途开关变化都不丢已获得的脱敏能力（工具执行仍查实时启用状态）。调用回调前克隆原始参数：`json.RawMessage` 是字节切片，原地改写不能污染实际执行参数，也不能影响「参数是否被改写」的判断。回调经 Manager 统一隔离 panic，失败时参数落成合法的空对象、回执落成通用脱敏占位，绝不回退到原文。
 
-33. **轮次失败观察**（`TurnAbortObserver` / `TurnAbortEvent`，`internal/plugin/turn.go`）—— 与 `TurnObserver` 分开：`OnTurnEnd` 只给真正走完的轮次；失败轮次在用户输入落盘之后、失败返回的同步路径上广播，带 `Err` 与 `ToolsRan`（失败前是否已经执行过工具）。入口预算拦截与可见域否决还没有开始过一轮，不广播。观察者据此区分「还没执行工具的失败」（保持未完成、可以重试）与「已经执行过工具、可能改过外部世界的失败」（不能当作没发生，否则重试会把同一件事再做一遍）；实现必须快速返回。
+33. **轮次失败观察**（`TurnAbortObserver` / `TurnAbortEvent`，`internal/plugin/turn.go`）—— 与 `TurnObserver` 分开：`OnTurnEnd` 只给真正走完的轮次；失败轮次在用户输入落盘之后、失败返回的同步路径上广播，带 `Err` 与 `ToolsRan`（失败前是否已经执行过工具）。入口预算拦截与可见域否决还没有开始过一轮，不广播。观察者据此区分「还没执行工具的失败」（保持未完成、可以重试）与「已经执行过工具、可能改过外部世界的失败」（不能当作没发生，否则重试会把同一件事再做一遍）；实现必须快速返回。与 `TurnObserver` 相同，轮次开始时的观察者快照里中途被禁用但尚未停止的插件也会收到失败的收尾。
 
 任何插件都能用，核心不知道「记忆」「检索」「召回」「人格」「场景」「现场」「持有物」「人物」「日程」「关系」「心里话」「天气」「身体」「健康」「心情」「文风」「危险命令」「心跳」「定时」「技能」「QQ」「微信」「飞书」「Lark」「Telegram」或「更新」这回事。
 

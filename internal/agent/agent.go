@@ -540,6 +540,9 @@ func (a *Agent) run(ctx context.Context, sessionID, userInput string, images []l
 	}
 
 	origin := plugin.TurnOriginFrom(ctx)
+	// 轮次从这里开始：抓下此刻启用的收尾观察者。中途被禁用但尚未停止的插件仍要
+	// 收到这一轮的收尾，否则已经执行过的工具无法结算。
+	ctx = a.plugins.WithTurnScope(ctx)
 	// 图片先落盘，消息里只留引用；本轮请求用的副本仍带原始字节。
 	refs := make([]llm.ImagePart, 0, len(images))
 	for _, img := range images {
@@ -666,6 +669,9 @@ func (a *Agent) run(ctx context.Context, sessionID, userInput string, images []l
 
 	var guard toolGuard
 	toolsRan := false
+	// turnRedactors 是整轮累积的工具历史脱敏能力：每次请求的快照与工具实际执行时
+	// 的能力都合并在这里，模型响应期间或下一轮请求时插件开关变化都不丢。
+	turnRedactors := map[string]plugin.HistoryRedactor{}
 	// 轮次从这里起已经落盘了本轮用户输入并注入过程序侧的状态块：失败时由插件观察
 	// 者决定怎样处置。ToolsRan 标明失败前是否已经执行过工具（可能改过外部世界），
 	// 入口被预算拦下与可见域否决都发生在此之前，不会走到这里。
@@ -716,6 +722,10 @@ func (a *Agent) run(ctx context.Context, sessionID, userInput string, images []l
 			})
 			return text, nil
 		}
+		// 脱敏能力整轮保留：先并入这次请求发出的快照，再为响应里的工具调用向
+		// 实时启用状态补一份（插件可能在响应期间重新启用）。
+		mergeRedactors(turnRedactors, r.redactors)
+		a.addLiveRedactors(turnRedactors, r.toolCalls)
 		// 拿到响应了：这一轮从这里开始可能已经做过事（工具紧接着执行）。
 		started = true
 		if r.usage != nil {
@@ -746,7 +756,7 @@ func (a *Agent) run(ctx context.Context, sessionID, userInput string, images []l
 		pendingMedia = nil
 		// 落盘用脱敏后的副本：含只应在当轮出现的内容的工具只在当轮把原文给模型，
 		// 后续轮次从历史里读到的是替身。当轮内存里的 assistant 保持原文。
-		storedAssistant := a.redactStoredAssistantWith(ctx, assistant, r.redactors)
+		storedAssistant := a.redactStoredAssistantWith(ctx, assistant, turnRedactors)
 		if err := a.appendMedia(ctx, sessionID, storedAssistant, scope.Write, origin, media); err != nil {
 			return "", err
 		}
@@ -798,6 +808,9 @@ func (a *Agent) run(ctx context.Context, sessionID, userInput string, images []l
 				// 不代表外部世界被改过，失败的轮次据此决定能否安全重试。
 				if ran {
 					toolsRan = true
+					// 实际执行的工具可能是在请求发出后才重新启用的，请求快照里
+					// 没有它：按实时启用状态补一份脱敏能力。
+					a.addLiveRedactors(turnRedactors, []llm.ToolCall{call})
 				}
 				if done {
 					guard.done(call)
@@ -810,7 +823,7 @@ func (a *Agent) run(ctx context.Context, sessionID, userInput string, images []l
 			// 当轮给模型的是原文；写进会话历史的那一份按工具的历史脱敏能力处理。
 			toolMsg := llm.Message{Role: llm.RoleTool, Content: result, ToolCallID: call.ID}
 			storedToolMsg := toolMsg
-			storedToolMsg.Content = a.redactToolResultWith(ctx, call, result, r.redactors)
+			storedToolMsg.Content = a.redactToolResultWith(ctx, call, result, turnRedactors)
 			if err := a.append(ctx, sessionID, storedToolMsg, scope.Write, origin); err != nil {
 				return "", err
 			}
@@ -1272,6 +1285,25 @@ func (a *Agent) execute(ctx context.Context, call llm.ToolCall) (string, bool, b
 		result = "(empty output)"
 	}
 	return result, true, true
+}
+
+// mergeRedactors 把一份脱敏快照合并进本轮的表：已经获得的工具能力保留到整轮结束。
+func mergeRedactors(dst, src map[string]plugin.HistoryRedactor) {
+	for name, red := range src {
+		dst[name] = red
+	}
+}
+
+// addLiveRedactors 为还没在本轮表里的工具调用向当前启用插件补一份脱敏能力。
+func (a *Agent) addLiveRedactors(dst map[string]plugin.HistoryRedactor, calls []llm.ToolCall) {
+	for _, call := range calls {
+		if _, ok := dst[call.Name]; ok {
+			continue
+		}
+		if red, ok := a.plugins.HistoryRedactorFor(call.Name); ok {
+			dst[call.Name] = red
+		}
+	}
 }
 
 // redactStoredAssistant 返回写进会话历史的助手消息副本：实现了 ToolHistoryRedactor

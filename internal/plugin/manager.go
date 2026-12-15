@@ -891,18 +891,47 @@ func (m *Manager) NotifyCompact(ctx context.Context, ev CompactEvent) []string {
 	return notes
 }
 
-// NotifyTurnEnd 在一轮对话成功结束后广播给所有实现 TurnObserver 的启用插件。
+// NotifyTurnEnd 在一轮对话成功结束后广播给实现了 TurnObserver 的插件。
+// 除了此刻启用的插件，轮次开始时抓下的观察者快照里、中途被禁用但仍处于初始化状态
+// 的插件也会收到：它们已经参与过这一轮，禁用在收尾前发生不能让已执行的工作丢失结算。
 // 广播发生在轮次收尾的同步路径上，实现须快速返回。
 func (m *Manager) NotifyTurnEnd(ctx context.Context, ev TurnEndEvent) {
+	delivered := map[string]bool{}
+	if sc, ok := turnScopeFrom(ctx, m); ok {
+		for _, e := range sc.observers {
+			if !m.inited(e.name) {
+				continue
+			}
+			delivered[e.name] = true
+			safely(m.lang(), e.name, "OnTurnEnd", func() { e.impl.OnTurnEnd(ctx, ev) })
+		}
+	}
 	for _, e := range enabledAs[TurnObserver](m) {
+		if delivered[e.name] {
+			continue
+		}
 		safely(m.lang(), e.name, "OnTurnEnd", func() { e.impl.OnTurnEnd(ctx, ev) })
 	}
 }
 
-// NotifyTurnAbort 在一轮对话失败结束后广播给所有实现 TurnAbortObserver 的启用插件。
-// 广播发生在轮次失败的同步路径上，实现须快速返回。
+// NotifyTurnAbort 在一轮对话失败结束后广播给实现了 TurnAbortObserver 的插件。
+// 与 NotifyTurnEnd 相同，轮次开始时抓下的观察者快照里中途被禁用但尚未停止的插件
+// 也会收到失败的收尾。广播发生在轮次失败的同步路径上，实现须快速返回。
 func (m *Manager) NotifyTurnAbort(ctx context.Context, ev TurnAbortEvent) {
+	delivered := map[string]bool{}
+	if sc, ok := turnScopeFrom(ctx, m); ok {
+		for _, e := range sc.aborts {
+			if !m.inited(e.name) {
+				continue
+			}
+			delivered[e.name] = true
+			safely(m.lang(), e.name, "OnTurnAbort", func() { e.impl.OnTurnAbort(ctx, ev) })
+		}
+	}
 	for _, e := range enabledAs[TurnAbortObserver](m) {
+		if delivered[e.name] {
+			continue
+		}
 		safely(m.lang(), e.name, "OnTurnAbort", func() { e.impl.OnTurnAbort(ctx, ev) })
 	}
 }
