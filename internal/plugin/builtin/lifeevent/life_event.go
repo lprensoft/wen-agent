@@ -118,6 +118,9 @@ type inflightEvent struct {
 	// active 表示本轮 TurnPrompt 确实把它注入给了模型。只有 active 的事件才在
 	// 轮次收尾时提交——一轮没带上事件的心跳不该把上一轮失败留下的记录顺手收尾。
 	active bool
+	// activeAt 是激活的时刻，用来把激活状态绑定到具体轮次：收尾时的轮次开始时刻
+	// 必须不晚于它，否则说明是上一轮残留的激活（如插件被禁用后重新启用），不能提交。
+	activeAt time.Time
 }
 
 // New 建一个生活事件插件。
@@ -252,6 +255,7 @@ func (p *Plugin) heartbeatBlock(ev plugin.TurnEvent, now time.Time, sessions plu
 	// 事件的心跳把上次失败留下的记录顺手收尾。下面所有不注入的分支都保持 false。
 	if inf := p.inflight[ev.SessionID]; inf != nil {
 		inf.active = false
+		inf.activeAt = time.Time{}
 	}
 	changed := p.recoverCapLocked(now)
 	waiting := now.Before(p.st.NextAt)
@@ -288,6 +292,7 @@ func (p *Plugin) heartbeatBlock(ev plugin.TurnEvent, now time.Time, sessions plu
 	if inf := p.inflight[ev.SessionID]; inf != nil {
 		if inf.ev.Domain == ev.Scope.Write && ev.Scope.CoversRead(inf.ev.Read) {
 			inf.active = true
+			inf.activeAt = now
 			// 上一轮模型可能已经记下经过，却在别的环节失败了：这一轮重新给出一整块
 			// 判据，记过的文本留着，也允许它再记一次（工具按「这一轮还没记」判断）。
 			inf.recorded = false
@@ -318,7 +323,7 @@ func (p *Plugin) heartbeatBlock(ev plugin.TurnEvent, now time.Time, sessions plu
 	if p.inflight == nil {
 		p.inflight = map[string]*inflightEvent{}
 	}
-	p.inflight[ev.SessionID] = &inflightEvent{ev: e, active: true}
+	p.inflight[ev.SessionID] = &inflightEvent{ev: e, active: true, activeAt: now}
 	lang := p.lang
 	p.mu.Unlock()
 	return eventBlock(lang, e), true
@@ -337,21 +342,32 @@ func (p *Plugin) OnTurnEnd(ctx context.Context, ev plugin.TurnEndEvent) {
 	if now.IsZero() {
 		now = clock.NowOr(ctx, p.nowTime)
 	}
-	p.finishEvent(ev.SessionID, now, ev.FinalText, ev.HasMedia)
+	p.finishEvent(ev.SessionID, now, ev.FinalText, ev.HasMedia, ev.StartedAt)
 }
 
 // OnTurnAbort 处理心跳轮次中途失败：只有已经执行过工具的失败才算这件事已经发生。
 // 工具可能已经更新过人物、日程，重试会把同一件事再做一遍；记下这一件并推进排期，
 // 不再让下一拍重新要求模型记录和应对。还没执行过工具的失败保持未收尾，下一拍接着试。
 func (p *Plugin) OnTurnAbort(ctx context.Context, ev plugin.TurnAbortEvent) {
-	if ev.Origin != heartbeatOrigin || !ev.ToolsRan {
+	if ev.Origin != heartbeatOrigin {
+		return
+	}
+	if !ev.ToolsRan {
+		// 这一轮已经结束了，激活标记必须当场清掉：不清的话插件中途被禁用再启用时，
+		// 残留的激活会让另一轮根本没有注入事件的心跳在收尾时把它提交掉。
+		p.mu.Lock()
+		if inf := p.inflight[ev.SessionID]; inf != nil {
+			inf.active = false
+			inf.activeAt = time.Time{}
+		}
+		p.mu.Unlock()
 		return
 	}
 	now := ev.EndedAt
 	if now.IsZero() {
 		now = clock.NowOr(ctx, p.nowTime)
 	}
-	p.finishEvent(ev.SessionID, now, "", ev.HasMedia)
+	p.finishEvent(ev.SessionID, now, "", ev.HasMedia, ev.StartedAt)
 }
 
 // finishEvent 收尾这一轮确实注入过的未收尾事件：落盘、占掉当天的名额并推进下一次
@@ -359,10 +375,16 @@ func (p *Plugin) OnTurnAbort(ctx context.Context, ev plugin.TurnAbortEvent) {
 // 提它。
 //
 // 本方法在轮次收尾的同步路径上被调用，必须快速返回。
-func (p *Plugin) finishEvent(sessionID string, now time.Time, finalText string, hasMedia bool) {
+func (p *Plugin) finishEvent(sessionID string, now time.Time, finalText string, hasMedia bool, turnStarted time.Time) {
 	p.mu.Lock()
 	inf := p.inflight[sessionID]
 	if inf == nil || !inf.active {
+		p.mu.Unlock()
+		return
+	}
+	if !activatedForTurn(inf, turnStarted, now) {
+		// 激活不属于这一轮（插件被禁用后重新启用留下的旧激活）：丢掉，避免跨轮误提交。
+		delete(p.inflight, sessionID)
 		p.mu.Unlock()
 		return
 	}
@@ -395,6 +417,18 @@ func (p *Plugin) finishEvent(sessionID string, now time.Time, finalText string, 
 	if strings.TrimSpace(finalText) == "" && !hasMedia {
 		p.postCue(now, e)
 	}
+}
+
+// activatedForTurn 判断 inflight 的激活是否属于这一轮：轮次开始时刻已知时，
+// 激活必须发生在这轮开始之后；没带轮次时刻的调用退回按时效判断。
+func activatedForTurn(inf *inflightEvent, turnStarted, now time.Time) bool {
+	if inf == nil || !inf.active {
+		return false
+	}
+	if turnStarted.IsZero() {
+		return !inf.activeAt.IsZero() && now.Sub(inf.activeAt) <= inflightTTL
+	}
+	return !inf.activeAt.Before(turnStarted)
 }
 
 // StatusLines 报一行今天有几件事。没有事件就不报——「一切如常」不值得占一行。

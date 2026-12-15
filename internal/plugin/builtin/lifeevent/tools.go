@@ -49,7 +49,7 @@ func (t *recordTool) Execute(ctx context.Context, args json.RawMessage) (string,
 	p := t.p
 	p.mu.Lock()
 	inf := p.inflight[sid]
-	if inf == nil {
+	if inf == nil || !inf.active {
 		p.mu.Unlock()
 		return "", errorf(prompt.T(lang, "prompt.life_event.tool.err.no_event", toolErrNoEventZH))
 	}

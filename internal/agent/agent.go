@@ -746,7 +746,7 @@ func (a *Agent) run(ctx context.Context, sessionID, userInput string, images []l
 		pendingMedia = nil
 		// 落盘用脱敏后的副本：含只应在当轮出现的内容的工具只在当轮把原文给模型，
 		// 后续轮次从历史里读到的是替身。当轮内存里的 assistant 保持原文。
-		storedAssistant := a.redactStoredAssistant(ctx, assistant)
+		storedAssistant := a.redactStoredAssistantWith(ctx, assistant, r.redactors)
 		if err := a.appendMedia(ctx, sessionID, storedAssistant, scope.Write, origin, media); err != nil {
 			return "", err
 		}
@@ -789,9 +789,16 @@ func (a *Agent) run(ctx context.Context, sessionID, userInput string, images []l
 			// 护栏先看一眼：重复的调用不执行，把「不要再提交」当场告诉模型
 			result := guard.check(a.opts.Lang, call)
 			if result == "" {
-				toolsRan = true
-				var done bool
-				result, done = a.execute(ctx, call)
+				var (
+					done bool
+					ran  bool
+				)
+				result, done, ran = a.execute(ctx, call)
+				// 只有真的找到并执行了工具才算「已经做过事」：不存在的工具被拒
+				// 不代表外部世界被改过，失败的轮次据此决定能否安全重试。
+				if ran {
+					toolsRan = true
+				}
 				if done {
 					guard.done(call)
 				}
@@ -803,7 +810,7 @@ func (a *Agent) run(ctx context.Context, sessionID, userInput string, images []l
 			// 当轮给模型的是原文；写进会话历史的那一份按工具的历史脱敏能力处理。
 			toolMsg := llm.Message{Role: llm.RoleTool, Content: result, ToolCallID: call.ID}
 			storedToolMsg := toolMsg
-			storedToolMsg.Content = a.redactToolResult(ctx, call, result)
+			storedToolMsg.Content = a.redactToolResultWith(ctx, call, result, r.redactors)
 			if err := a.append(ctx, sessionID, storedToolMsg, scope.Write, origin); err != nil {
 				return "", err
 			}
@@ -840,6 +847,9 @@ type turnResult struct {
 	// emitted 表示界面上已经看到过正文或思考增量。此时失败不能再换模型，
 	// 否则两家的输出会拼在一轮里。
 	emitted bool
+	// redactors 是构造这次请求时抓下的工具历史脱敏快照：模型响应期间插件开关
+	// 变化不影响这一份响应的落盘脱敏。
+	redactors map[string]plugin.HistoryRedactor
 }
 
 // stream 按模型链发起一次 LLM 调用。只在尚未输出任何内容、且错误属于瞬态故障时
@@ -924,10 +934,12 @@ func targetLabel(t ModelTarget, i int) string {
 // streamOne 是单次模型调用；fallback 的选择由 stream 负责。
 func (a *Agent) streamOne(ctx context.Context, provider llm.Provider, opts Options, msgs []llm.Message, pinned []bool, emit func(Event)) (turnResult, error) {
 	var r turnResult
+	specs, redactors := a.toolSpecs()
+	r.redactors = redactors
 	req := llm.ChatRequest{
 		Model:       opts.Model,
 		Messages:    trimToBudget(opts, msgs, pinned),
-		Tools:       a.toolSpecs(),
+		Tools:       specs,
 		Temperature: opts.Temperature,
 		MaxTokens:   opts.MaxTokens,
 		Thinking:    opts.Thinking,
@@ -1218,9 +1230,10 @@ func turnStarts(msgs []llm.Message) []int {
 	return append(starts, len(msgs))
 }
 
-// toolSpecs 每次请求时从启用插件动态生成工具声明（运行时开关天然生效）。
-func (a *Agent) toolSpecs() []llm.ToolSpec {
-	enabled := a.plugins.EnabledTools()
+// toolSpecs 每次请求时从启用插件动态生成工具声明（运行时开关天然生效），
+// 同时返回这一批工具的历史脱敏快照，供这次响应落盘时使用。
+func (a *Agent) toolSpecs() ([]llm.ToolSpec, map[string]plugin.HistoryRedactor) {
+	enabled, redactors := a.plugins.ToolSnapshot()
 	specs := make([]llm.ToolSpec, 0, len(enabled))
 	for _, t := range enabled {
 		specs = append(specs, llm.ToolSpec{
@@ -1229,16 +1242,17 @@ func (a *Agent) toolSpecs() []llm.ToolSpec {
 			Schema:      t.Schema(),
 		})
 	}
-	return specs
+	return specs, redactors
 }
 
 // execute 跑一个工具。第二个返回值报告这次调用是否已经「用掉了」：成功，或者失败
 // 但明确不可重试（可能已送达、被用户拒绝、参数错误）都为真，同名同参的重试会被
 // 护栏拦下；可安全重试的失败（超时、临时连接失败）为假，模型可以用原参数再试。
-func (a *Agent) execute(ctx context.Context, call llm.ToolCall) (string, bool) {
+// 第三个返回值报告是否真的找到了工具并开始执行：不存在的工具不算已执行。
+func (a *Agent) execute(ctx context.Context, call llm.ToolCall) (string, bool, bool) {
 	tool, ok := a.plugins.FindTool(call.Name)
 	if !ok {
-		return fmt.Sprintf("error: unknown tool %q", call.Name), true
+		return fmt.Sprintf("error: unknown tool %q", call.Name), true, false
 	}
 	result, err := tool.Execute(ctx, call.Arguments)
 	if err != nil {
@@ -1252,33 +1266,37 @@ func (a *Agent) execute(ctx context.Context, call llm.ToolCall) (string, bool) {
 			// 模型受系统提示约束，不会主动重试同一个调用；可重试的失败必须明说。
 			msg += prompt.T(a.opts.Lang, "prompt.core.tool_guard.retryable", guardRetryableZH)
 		}
-		return msg, !retryable
+		return msg, !retryable, true
 	}
 	if result == "" {
 		result = "(empty output)"
 	}
-	return result, true
+	return result, true, true
 }
 
 // redactStoredAssistant 返回写进会话历史的助手消息副本：实现了 ToolHistoryRedactor
 // 的工具调用参数会被换成不含正文的替身。参数一旦改写过，原始 ResponsesItems 就不能
 // 再原样回放——里面同样存着 function_call.arguments，会绕过这里的改写——因此连同
 // 来源一起清掉，后续由改写后的 ToolCalls 重建。没有工具需要脱敏时原样返回。
+//
+// 这里按当前启用状态取快照，供不经过请求快照的调用方使用；正常轮次走
+// redactStoredAssistantWith，用请求发出时抓下的那一份。
 func (a *Agent) redactStoredAssistant(ctx context.Context, m llm.Message) llm.Message {
-	if len(m.ToolCalls) == 0 {
+	return a.redactStoredAssistantWith(ctx, m, a.plugins.ToolRedactors())
+}
+
+// redactStoredAssistantWith 用给定的脱敏快照改写助手消息。
+func (a *Agent) redactStoredAssistantWith(ctx context.Context, m llm.Message, redactors map[string]plugin.HistoryRedactor) llm.Message {
+	if len(m.ToolCalls) == 0 || len(redactors) == 0 {
 		return m
 	}
 	var masked []llm.ToolCall
 	for i, call := range m.ToolCalls {
-		tool, ok := a.plugins.FindTool(call.Name)
+		red, ok := redactors[call.Name]
 		if !ok {
 			continue
 		}
-		red, ok := tool.(plugin.ToolHistoryRedactor)
-		if !ok {
-			continue
-		}
-		args := red.RedactHistoryArgs(ctx, call.Arguments)
+		args := red.RedactArgs(ctx, call.Arguments)
 		if bytes.Equal(args, call.Arguments) {
 			continue
 		}
@@ -1297,18 +1315,19 @@ func (a *Agent) redactStoredAssistant(ctx context.Context, m llm.Message) llm.Me
 	return m
 }
 
-// redactToolResult 返回写进会话历史的工具回执：实现了 ToolHistoryRedactor 的工具
-// 可以把其中的正文换成替身。当轮内存里的结果保持原文。
+// redactToolResult 按当前启用状态取快照，供不经过请求快照的调用方使用。
 func (a *Agent) redactToolResult(ctx context.Context, call llm.ToolCall, result string) string {
-	tool, ok := a.plugins.FindTool(call.Name)
+	return a.redactToolResultWith(ctx, call, result, a.plugins.ToolRedactors())
+}
+
+// redactToolResultWith 用给定的脱敏快照改写工具回执：实现了 ToolHistoryRedactor
+// 的工具可以把其中的正文换成替身。当轮内存里的结果保持原文。
+func (a *Agent) redactToolResultWith(ctx context.Context, call llm.ToolCall, result string, redactors map[string]plugin.HistoryRedactor) string {
+	red, ok := redactors[call.Name]
 	if !ok {
 		return result
 	}
-	red, ok := tool.(plugin.ToolHistoryRedactor)
-	if !ok {
-		return result
-	}
-	return red.RedactHistoryResult(ctx, call.Arguments, result)
+	return red.RedactResult(ctx, call.Arguments, result)
 }
 
 // append 落盘一条消息。tag 是本轮的可见域标签，一轮内的 user / assistant / tool

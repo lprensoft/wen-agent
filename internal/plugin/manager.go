@@ -681,6 +681,34 @@ func (m *Manager) List() []Status {
 	return out
 }
 
+// ToolSnapshot 在一次启用快照上同时取工具与它们的历史脱敏能力（按注册顺序）。
+// 脱敏能力包成 HistoryRedactor：绑定插件名与语言并统一隔离 panic。
+//
+// 调用方（Agent）在组装模型请求时取一次、随本次响应保留：模型响应期间插件被
+// 禁用，落盘脱敏仍按请求发出时的能力执行。工具执行仍走实时的 FindTool。
+func (m *Manager) ToolSnapshot() ([]Tool, map[string]HistoryRedactor) {
+	var tools []Tool
+	redactors := map[string]HistoryRedactor{}
+	lang := m.lang()
+	for _, e := range enabledAs[Plugin](m) {
+		var ts []Tool
+		safely(lang, e.name, "Tools", func() { ts = e.impl.Tools() })
+		for _, t := range ts {
+			tools = append(tools, t)
+			if r, ok := t.(ToolHistoryRedactor); ok {
+				redactors[t.Name()] = HistoryRedactor{plugin: e.name, lang: lang, impl: r}
+			}
+		}
+	}
+	return tools, redactors
+}
+
+// ToolRedactors 返回当前启用工具的历史脱敏快照。
+func (m *Manager) ToolRedactors() map[string]HistoryRedactor {
+	_, redactors := m.ToolSnapshot()
+	return redactors
+}
+
 // EnabledTools 返回所有启用插件的工具（按注册顺序）。
 func (m *Manager) EnabledTools() []Tool {
 	var out []Tool

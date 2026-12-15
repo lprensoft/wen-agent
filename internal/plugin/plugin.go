@@ -27,6 +27,9 @@ type Tool interface {
 // 参数在助手消息落盘前问，回执在工具消息落盘前问。ctx 带本轮可见域，供按域决定。
 // 一旦参数被改写过，助手消息里的原始 ResponsesItems 不能再原样回放（里面同样
 // 存着 function_call.arguments），由核心一并清掉，按改写后的 ToolCalls 重建。
+//
+// 核心在组装模型请求时抓取能力的快照并随这次响应保留，回调经 Manager 统一隔离
+// panic；回调失败时使用安全占位，不回退到原文。
 type ToolHistoryRedactor interface {
 	RedactHistoryArgs(ctx context.Context, args json.RawMessage) json.RawMessage
 	RedactHistoryResult(ctx context.Context, args json.RawMessage, result string) string
