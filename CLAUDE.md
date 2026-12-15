@@ -31,7 +31,7 @@
   7. 操作确认：见「操作确认约定」。
   8. 插件发起轮次：见「插件发起轮次约定」。
   9. `Stoppable`：锁外调用；只做取消与有界等待，不等整轮对话。
-  10. `TurnObserver` / `SessionIdleObserver`：收尾的同步路径，必须快速返回；`OnTurnEnd` 仍在锁内。轮次开始时抓取实现 `TurnObserver` / `TurnAbortObserver` 的启用插件快照：中途被禁用但未被 `Stop`（仍处于初始化状态）的插件仍收到本轮收尾，已执行的工作要结算；已被 `Stop` 的不再回调。
+  10. `TurnObserver` / `SessionIdleObserver`：收尾的同步路径，必须快速返回；`OnTurnEnd` 仍在锁内。轮次开始时抓取实现 `TurnObserver` / `TurnAbortObserver` 的启用插件快照，收集 `TurnPrompts` 时同步登记实际征询过的插件：收尾名单按注册顺序合并此刻启用、开始时快照与参与者中仍处于初始化状态的插件，中途被禁用但未被 `Stop` 的仍收到本轮收尾（已执行的工作要结算）；已被 `Stop` 的不再回调。
   11. `WithInteractive` / `Meta.LastActiveAt`：只有真人在对面的轮次标记。
   12. `InitContext.Status` / `CompactLoad()`：压缩触发比例直接用它，不在插件里另抄阈值。
   13. `WithTurnNotes`：两类通知。`NoteThinking` 携带思考文本；`NoteToolCalls` 只携带工具名，不送参数与结果。
@@ -53,8 +53,8 @@
   29. `StateEditor`：域与行身份只认磁盘上真有的；`pinned` 查询裁掉编辑描述；写入一律走插件自己的 store。
   30. `TurnVeto`：只对本轮生效、按请求注入；在可见域裁决之后、落任何东西之前问一次；返回 true 返回 `ErrTurnVetoed`，回调 panic 转成普通错误，两者都叫停；与 `ErrTurnNotStarted` 分工不同。
   31. `InitContext.Ready`：装配完成（依赖裁决与插件初始化完成、Agent 已发布）后关闭；`Init` 里就消费外部输入的插件应先等它，等不了的必须把 `ErrTurnNotStarted` 当「这一轮没发生」回滚；nil 视为已就绪。
-  32. `ToolHistoryRedactor`：只改写落进会话历史的那一份，当轮发给模型的保持原文；参数一改就清掉 `ResponsesItems`（里面同样存着 `function_call.arguments`，否则原样回放会绕过脱敏）。能力在整轮内累积保留：每次请求的快照与本轮实际执行工具的实时能力合并（模型响应期间或工具循环中途开关变化仍按已获得的能力脱敏）；调用回调前克隆原始参数，防止原地改写污染执行参数；回调经 Manager 统一隔离 panic，失败落安全占位，不回退原文。
-  33. `TurnAbortObserver`：只在轮次开始（用户消息落盘）之后失败时广播，带 `Err` 与 `ToolsRan`；入口拦截与可见域否决不广播；收尾同步路径，必须快速返回；与 `TurnObserver` 相同按轮次开始时的快照补送中途被禁用但未停止的插件。
+  32. `ToolHistoryRedactor`：只改写落进会话历史的那一份，当轮发给模型的保持原文；参数一改就清掉 `ResponsesItems`（里面同样存着 `function_call.arguments`，否则原样回放会绕过脱敏）。脱敏能力按全部已注册工具维护，独立于插件此刻是否启用（工具声明与执行仍受开关控制，主模型切换与开关时序变化都不影响脱敏）；调用回调前克隆原始参数，防止原地改写污染执行参数；回调经 Manager 统一隔离 panic，失败落安全占位，不回退原文。
+  33. `TurnAbortObserver`：只在轮次开始（用户消息落盘）之后失败时广播，带 `Err` 与 `ToolsRan`；入口拦截与可见域否决不广播；收尾同步路径，必须快速返回；与 `TurnObserver` 相同按合并后的收尾名单（当前启用、开始时快照、`TurnPrompts` 实际参与者）补送中途被禁用但未停止的插件。
 - 同一协议的不同租户域做成两个插件（`feishu_bot` / `lark_bot`），判据是「凭证不通用且要能同时连」。域**不做成配置项**。
 - 角色成长（`growth`）与程序自更新（`self_update`）的规矩，见 [角色成长与程序自更新](docs/decisions/growth-and-selfupdate.md)。要点：
   - `growth`：角色设定是用户写的配置，成长只叠在上面一层，批准后的大变化**不写回设定**。两个改动工具只在反思轮次（`plugin.TurnOriginFrom(ctx) == "growth"`）放行。批准只在设置页，不做成模型判断对方答应了。反思落在哪个人格上由那一轮自己认领。

@@ -28,8 +28,8 @@ type Tool interface {
 // 一旦参数被改写过，助手消息里的原始 ResponsesItems 不能再原样回放（里面同样
 // 存着 function_call.arguments），由核心一并清掉，按改写后的 ToolCalls 重建。
 //
-// 核心在组装模型请求时抓取能力的快照并随这次响应保留，回调经 Manager 统一隔离
-// panic；回调失败时使用安全占位，不回退到原文。
+// 核心按全部已注册工具维护这份能力，独立于插件此刻是否启用（工具声明与执行仍受
+// 开关控制）；回调经 Manager 统一隔离 panic；回调失败时使用安全占位，不回退到原文。
 type ToolHistoryRedactor interface {
 	RedactHistoryArgs(ctx context.Context, args json.RawMessage) json.RawMessage
 	RedactHistoryResult(ctx context.Context, args json.RawMessage, result string) string

@@ -669,9 +669,6 @@ func (a *Agent) run(ctx context.Context, sessionID, userInput string, images []l
 
 	var guard toolGuard
 	toolsRan := false
-	// turnRedactors 是整轮累积的工具历史脱敏能力：每次请求的快照与工具实际执行时
-	// 的能力都合并在这里，模型响应期间或下一轮请求时插件开关变化都不丢。
-	turnRedactors := map[string]plugin.HistoryRedactor{}
 	// 轮次从这里起已经落盘了本轮用户输入并注入过程序侧的状态块：失败时由插件观察
 	// 者决定怎样处置。ToolsRan 标明失败前是否已经执行过工具（可能改过外部世界），
 	// 入口被预算拦下与可见域否决都发生在此之前，不会走到这里。
@@ -722,10 +719,6 @@ func (a *Agent) run(ctx context.Context, sessionID, userInput string, images []l
 			})
 			return text, nil
 		}
-		// 脱敏能力整轮保留：先并入这次请求发出的快照，再为响应里的工具调用向
-		// 实时启用状态补一份（插件可能在响应期间重新启用）。
-		mergeRedactors(turnRedactors, r.redactors)
-		a.addLiveRedactors(turnRedactors, r.toolCalls)
 		// 拿到响应了：这一轮从这里开始可能已经做过事（工具紧接着执行）。
 		started = true
 		if r.usage != nil {
@@ -756,7 +749,7 @@ func (a *Agent) run(ctx context.Context, sessionID, userInput string, images []l
 		pendingMedia = nil
 		// 落盘用脱敏后的副本：含只应在当轮出现的内容的工具只在当轮把原文给模型，
 		// 后续轮次从历史里读到的是替身。当轮内存里的 assistant 保持原文。
-		storedAssistant := a.redactStoredAssistantWith(ctx, assistant, turnRedactors)
+		storedAssistant := a.redactStoredAssistant(ctx, assistant)
 		if err := a.appendMedia(ctx, sessionID, storedAssistant, scope.Write, origin, media); err != nil {
 			return "", err
 		}
@@ -808,9 +801,6 @@ func (a *Agent) run(ctx context.Context, sessionID, userInput string, images []l
 				// 不代表外部世界被改过，失败的轮次据此决定能否安全重试。
 				if ran {
 					toolsRan = true
-					// 实际执行的工具可能是在请求发出后才重新启用的，请求快照里
-					// 没有它：按实时启用状态补一份脱敏能力。
-					a.addLiveRedactors(turnRedactors, []llm.ToolCall{call})
 				}
 				if done {
 					guard.done(call)
@@ -823,7 +813,7 @@ func (a *Agent) run(ctx context.Context, sessionID, userInput string, images []l
 			// 当轮给模型的是原文；写进会话历史的那一份按工具的历史脱敏能力处理。
 			toolMsg := llm.Message{Role: llm.RoleTool, Content: result, ToolCallID: call.ID}
 			storedToolMsg := toolMsg
-			storedToolMsg.Content = a.redactToolResultWith(ctx, call, result, turnRedactors)
+			storedToolMsg.Content = a.redactToolResult(ctx, call, result)
 			if err := a.append(ctx, sessionID, storedToolMsg, scope.Write, origin); err != nil {
 				return "", err
 			}
@@ -860,9 +850,6 @@ type turnResult struct {
 	// emitted 表示界面上已经看到过正文或思考增量。此时失败不能再换模型，
 	// 否则两家的输出会拼在一轮里。
 	emitted bool
-	// redactors 是构造这次请求时抓下的工具历史脱敏快照：模型响应期间插件开关
-	// 变化不影响这一份响应的落盘脱敏。
-	redactors map[string]plugin.HistoryRedactor
 }
 
 // stream 按模型链发起一次 LLM 调用。只在尚未输出任何内容、且错误属于瞬态故障时
@@ -947,12 +934,10 @@ func targetLabel(t ModelTarget, i int) string {
 // streamOne 是单次模型调用；fallback 的选择由 stream 负责。
 func (a *Agent) streamOne(ctx context.Context, provider llm.Provider, opts Options, msgs []llm.Message, pinned []bool, emit func(Event)) (turnResult, error) {
 	var r turnResult
-	specs, redactors := a.toolSpecs()
-	r.redactors = redactors
 	req := llm.ChatRequest{
 		Model:       opts.Model,
 		Messages:    trimToBudget(opts, msgs, pinned),
-		Tools:       specs,
+		Tools:       a.toolSpecs(),
 		Temperature: opts.Temperature,
 		MaxTokens:   opts.MaxTokens,
 		Thinking:    opts.Thinking,
@@ -1243,10 +1228,9 @@ func turnStarts(msgs []llm.Message) []int {
 	return append(starts, len(msgs))
 }
 
-// toolSpecs 每次请求时从启用插件动态生成工具声明（运行时开关天然生效），
-// 同时返回这一批工具的历史脱敏快照，供这次响应落盘时使用。
-func (a *Agent) toolSpecs() ([]llm.ToolSpec, map[string]plugin.HistoryRedactor) {
-	enabled, redactors := a.plugins.ToolSnapshot()
+// toolSpecs 每次请求时从启用插件动态生成工具声明（运行时开关天然生效）。
+func (a *Agent) toolSpecs() []llm.ToolSpec {
+	enabled := a.plugins.EnabledTools()
 	specs := make([]llm.ToolSpec, 0, len(enabled))
 	for _, t := range enabled {
 		specs = append(specs, llm.ToolSpec{
@@ -1255,7 +1239,7 @@ func (a *Agent) toolSpecs() ([]llm.ToolSpec, map[string]plugin.HistoryRedactor) 
 			Schema:      t.Schema(),
 		})
 	}
-	return specs, redactors
+	return specs
 }
 
 // execute 跑一个工具。第二个返回值报告这次调用是否已经「用掉了」：成功，或者失败
@@ -1287,39 +1271,19 @@ func (a *Agent) execute(ctx context.Context, call llm.ToolCall) (string, bool, b
 	return result, true, true
 }
 
-// mergeRedactors 把一份脱敏快照合并进本轮的表：已经获得的工具能力保留到整轮结束。
-func mergeRedactors(dst, src map[string]plugin.HistoryRedactor) {
-	for name, red := range src {
-		dst[name] = red
-	}
-}
-
-// addLiveRedactors 为还没在本轮表里的工具调用向当前启用插件补一份脱敏能力。
-func (a *Agent) addLiveRedactors(dst map[string]plugin.HistoryRedactor, calls []llm.ToolCall) {
-	for _, call := range calls {
-		if _, ok := dst[call.Name]; ok {
-			continue
-		}
-		if red, ok := a.plugins.HistoryRedactorFor(call.Name); ok {
-			dst[call.Name] = red
-		}
-	}
-}
-
 // redactStoredAssistant 返回写进会话历史的助手消息副本：实现了 ToolHistoryRedactor
 // 的工具调用参数会被换成不含正文的替身。参数一旦改写过，原始 ResponsesItems 就不能
 // 再原样回放——里面同样存着 function_call.arguments，会绕过这里的改写——因此连同
 // 来源一起清掉，后续由改写后的 ToolCalls 重建。没有工具需要脱敏时原样返回。
 //
-// 这里按当前启用状态取快照，供不经过请求快照的调用方使用；正常轮次走
-// redactStoredAssistantWith，用请求发出时抓下的那一份。
+// 脱敏能力按全部已注册工具给出，独立于插件此刻是否启用：工具声明与执行仍受开关
+// 控制，但已经发出的提示可能让模型调用刚被关闭的工具，落盘前仍须脱敏。
 func (a *Agent) redactStoredAssistant(ctx context.Context, m llm.Message) llm.Message {
-	return a.redactStoredAssistantWith(ctx, m, a.plugins.ToolRedactors())
-}
-
-// redactStoredAssistantWith 用给定的脱敏快照改写助手消息。
-func (a *Agent) redactStoredAssistantWith(ctx context.Context, m llm.Message, redactors map[string]plugin.HistoryRedactor) llm.Message {
-	if len(m.ToolCalls) == 0 || len(redactors) == 0 {
+	if len(m.ToolCalls) == 0 {
+		return m
+	}
+	redactors := a.plugins.ToolRedactors()
+	if len(redactors) == 0 {
 		return m
 	}
 	var masked []llm.ToolCall
@@ -1347,15 +1311,11 @@ func (a *Agent) redactStoredAssistantWith(ctx context.Context, m llm.Message, re
 	return m
 }
 
-// redactToolResult 按当前启用状态取快照，供不经过请求快照的调用方使用。
+// redactToolResult 返回写进会话历史的工具回执：实现了 ToolHistoryRedactor 的工具
+// 可以把其中的正文换成替身。当轮内存里的结果保持原文；脱敏能力同样取自全部已注册
+// 工具，不随启用开关变化。
 func (a *Agent) redactToolResult(ctx context.Context, call llm.ToolCall, result string) string {
-	return a.redactToolResultWith(ctx, call, result, a.plugins.ToolRedactors())
-}
-
-// redactToolResultWith 用给定的脱敏快照改写工具回执：实现了 ToolHistoryRedactor
-// 的工具可以把其中的正文换成替身。当轮内存里的结果保持原文。
-func (a *Agent) redactToolResultWith(ctx context.Context, call llm.ToolCall, result string, redactors map[string]plugin.HistoryRedactor) string {
-	red, ok := redactors[call.Name]
+	red, ok := a.plugins.ToolRedactors()[call.Name]
 	if !ok {
 		return result
 	}

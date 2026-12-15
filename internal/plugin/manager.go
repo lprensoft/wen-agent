@@ -565,6 +565,22 @@ func enabledAs[T any](m *Manager) []named[T] {
 	return out
 }
 
+// registeredAs 与 enabledAs 相同，但不检查启用状态：用于按「已注册」维护的通用
+// 能力（如工具历史脱敏），调用同样在锁外进行并由调用方经 safely 保护 panic。
+func registeredAs[T any](m *Manager) []named[T] {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+
+	var out []named[T]
+	for _, name := range m.order {
+		e := m.entries[name]
+		if impl, ok := any(e.plugin).(T); ok {
+			out = append(out, named[T]{name: name, impl: impl})
+		}
+	}
+	return out
+}
+
 // reversed 返回切片的逆序副本，供按逆注册序征询的回调使用（见 TranslateFailure）。
 func reversed[T any](s []T) []T {
 	out := make([]T, len(s))
@@ -681,31 +697,24 @@ func (m *Manager) List() []Status {
 	return out
 }
 
-// ToolSnapshot 在一次启用快照上同时取工具与它们的历史脱敏能力（按注册顺序）。
-// 脱敏能力包成 HistoryRedactor：绑定插件名与语言并统一隔离 panic。
+// ToolRedactors 返回全部已注册工具的历史脱敏能力（按注册顺序，独立于插件此刻是否
+// 启用），工具名唯一由 Register 保证。能力包成 HistoryRedactor：绑定插件名与语言并
+// 统一隔离 panic。
 //
-// 调用方（Agent）在组装模型请求时取一次、随本次响应保留：模型响应期间插件被
-// 禁用，落盘脱敏仍按请求发出时的能力执行。工具执行仍走实时的 FindTool。
-func (m *Manager) ToolSnapshot() ([]Tool, map[string]HistoryRedactor) {
-	var tools []Tool
+// 工具声明与执行仍受启用开关控制，但模型可能按已注入的提示调用一个刚被关掉的工具，
+// 或请求发出前插件已被关闭：落盘脱敏按已注册工具维护，不随开关时序变化。
+func (m *Manager) ToolRedactors() map[string]HistoryRedactor {
 	redactors := map[string]HistoryRedactor{}
 	lang := m.lang()
-	for _, e := range enabledAs[Plugin](m) {
+	for _, e := range registeredAs[Plugin](m) {
 		var ts []Tool
 		safely(lang, e.name, "Tools", func() { ts = e.impl.Tools() })
 		for _, t := range ts {
-			tools = append(tools, t)
 			if r, ok := t.(ToolHistoryRedactor); ok {
 				redactors[t.Name()] = HistoryRedactor{plugin: e.name, lang: lang, impl: r}
 			}
 		}
 	}
-	return tools, redactors
-}
-
-// ToolRedactors 返回当前启用工具的历史脱敏快照。
-func (m *Manager) ToolRedactors() map[string]HistoryRedactor {
-	_, redactors := m.ToolSnapshot()
 	return redactors
 }
 
@@ -838,6 +847,8 @@ func (m *Manager) TranslateFailure(ctx context.Context, ev TurnFailure) (string,
 func (m *Manager) TurnPrompts(ctx context.Context, ev TurnEvent) []string {
 	var out []string
 	for _, e := range enabledAs[TurnPrompter](m) {
+		// 实际征询过的插件登记为参与者：即便它在收尾前被禁用，也要按参与本轮结算。
+		m.recordTurnParticipant(ctx, e.name)
 		var (
 			frag string
 			err  error
@@ -896,20 +907,7 @@ func (m *Manager) NotifyCompact(ctx context.Context, ev CompactEvent) []string {
 // 的插件也会收到：它们已经参与过这一轮，禁用在收尾前发生不能让已执行的工作丢失结算。
 // 广播发生在轮次收尾的同步路径上，实现须快速返回。
 func (m *Manager) NotifyTurnEnd(ctx context.Context, ev TurnEndEvent) {
-	delivered := map[string]bool{}
-	if sc, ok := turnScopeFrom(ctx, m); ok {
-		for _, e := range sc.observers {
-			if !m.inited(e.name) {
-				continue
-			}
-			delivered[e.name] = true
-			safely(m.lang(), e.name, "OnTurnEnd", func() { e.impl.OnTurnEnd(ctx, ev) })
-		}
-	}
-	for _, e := range enabledAs[TurnObserver](m) {
-		if delivered[e.name] {
-			continue
-		}
+	for _, e := range m.turnObservers(ctx) {
 		safely(m.lang(), e.name, "OnTurnEnd", func() { e.impl.OnTurnEnd(ctx, ev) })
 	}
 }
@@ -918,20 +916,7 @@ func (m *Manager) NotifyTurnEnd(ctx context.Context, ev TurnEndEvent) {
 // 与 NotifyTurnEnd 相同，轮次开始时抓下的观察者快照里中途被禁用但尚未停止的插件
 // 也会收到失败的收尾。广播发生在轮次失败的同步路径上，实现须快速返回。
 func (m *Manager) NotifyTurnAbort(ctx context.Context, ev TurnAbortEvent) {
-	delivered := map[string]bool{}
-	if sc, ok := turnScopeFrom(ctx, m); ok {
-		for _, e := range sc.aborts {
-			if !m.inited(e.name) {
-				continue
-			}
-			delivered[e.name] = true
-			safely(m.lang(), e.name, "OnTurnAbort", func() { e.impl.OnTurnAbort(ctx, ev) })
-		}
-	}
-	for _, e := range enabledAs[TurnAbortObserver](m) {
-		if delivered[e.name] {
-			continue
-		}
+	for _, e := range m.turnAbortObservers(ctx) {
 		safely(m.lang(), e.name, "OnTurnAbort", func() { e.impl.OnTurnAbort(ctx, ev) })
 	}
 }

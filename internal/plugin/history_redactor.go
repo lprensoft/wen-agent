@@ -15,8 +15,9 @@ const historyRedactedZH = "（工具结果已脱敏）"
 // HistoryRedactor 是 ToolHistoryRedactor 的受保护快照：构造时绑上插件名与语言，
 // 调用时统一走 safelyErr 隔离 panic，失败时返回安全占位而不是原文。
 //
-// 快照由 Manager.ToolSnapshot 在组装模型请求时取得，跟着那一次响应走——模型响应
-// 期间插件被关闭，落盘脱敏仍然生效。
+// 脱敏能力由 Manager.ToolRedactors 按全部已注册工具给出，独立于插件此刻是否启用：
+// 工具声明与执行仍受开关控制，但已经发出的提示可能让模型调用一个刚被关掉工具，
+// 落盘前仍按工具声明的脱敏能力处理。
 type HistoryRedactor struct {
 	plugin string
 	lang   string
@@ -51,25 +52,4 @@ func (r HistoryRedactor) RedactResult(ctx context.Context, args json.RawMessage,
 		return prompt.T(r.lang, "prompt.core.tool_history_redacted", historyRedactedZH)
 	}
 	return out
-}
-
-// HistoryRedactorFor 返回当前启用插件里名为 name 的工具的历史脱敏快照。
-// Agent 在工具实际执行后用它补上请求快照里可能还没有的脱敏能力。
-func (m *Manager) HistoryRedactorFor(name string) (HistoryRedactor, bool) {
-	lang := m.lang()
-	for _, e := range enabledAs[Plugin](m) {
-		var ts []Tool
-		safely(lang, e.name, "Tools", func() { ts = e.impl.Tools() })
-		for _, t := range ts {
-			if t.Name() != name {
-				continue
-			}
-			r, ok := t.(ToolHistoryRedactor)
-			if !ok {
-				return HistoryRedactor{}, false
-			}
-			return HistoryRedactor{plugin: e.name, lang: lang, impl: r}, true
-		}
-	}
-	return HistoryRedactor{}, false
 }
