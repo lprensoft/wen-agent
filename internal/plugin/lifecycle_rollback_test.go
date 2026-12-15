@@ -587,3 +587,152 @@ func TestSetConfigStopPanicClearsSuspendedAndRecordsDiagnostics(t *testing.T) {
 		})
 	}
 }
+
+func TestConcurrentReloadOfDependentPlugins(t *testing.T) {
+	wait := func(t *testing.T, ch <-chan struct{}, what string) {
+		t.Helper()
+		select {
+		case <-ch:
+		case <-time.After(3 * time.Second):
+			t.Fatalf("timeout waiting for %s", what)
+		}
+	}
+	assertBothActive := func(t *testing.T, m *Manager, names ...string) {
+		t.Helper()
+		for _, name := range names {
+			st := statusOf(m, name)
+			if !st.Enabled || !st.Inited || len(st.Unmet) != 0 {
+				t.Errorf("%s should stay active with dependencies satisfied: %+v", name, st)
+			}
+		}
+	}
+
+	t.Run("dependency_reload_first", func(t *testing.T) {
+		m := NewManager(InitContext{}, "")
+		started, resume := make(chan struct{}), make(chan struct{})
+		memory := &depReloadGate{
+			fakePlugin:  fakePlugin{name: "memory"},
+			stopStarted: started,
+			stopResume:  resume,
+		}
+		growth := &depReloadGate{
+			fakePlugin: fakePlugin{name: "growth"},
+			requires:   []string{"memory"},
+		}
+		for _, p := range []Plugin{memory, growth} {
+			if err := m.Register(p, PluginConfig{Enabled: true}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		memDone := make(chan error, 1)
+		go func() { memDone <- m.SetConfig("memory", map[string]any{"n": 2}) }()
+		wait(t, started, "memory Stop")
+		if err := m.SetConfig("growth", map[string]any{"n": 2}); err != nil {
+			t.Fatalf("growth reload should tolerate temporarily paused dependency: %v", err)
+		}
+		close(resume)
+		if err := <-memDone; err != nil {
+			t.Fatalf("memory reload failed: %v", err)
+		}
+		assertBothActive(t, m, "memory", "growth")
+	})
+
+	t.Run("dependent_reload_first", func(t *testing.T) {
+		m := NewManager(InitContext{}, "")
+		started, resume := make(chan struct{}), make(chan struct{})
+		memory := &depReloadGate{fakePlugin: fakePlugin{name: "memory"}}
+		growth := &depReloadGate{
+			fakePlugin:  fakePlugin{name: "growth"},
+			requires:    []string{"memory"},
+			stopStarted: started,
+			stopResume:  resume,
+		}
+		for _, p := range []Plugin{memory, growth} {
+			if err := m.Register(p, PluginConfig{Enabled: true}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		growthDone := make(chan error, 1)
+		go func() { growthDone <- m.SetConfig("growth", map[string]any{"n": 2}) }()
+		wait(t, started, "growth Stop")
+		memDone := make(chan error, 1)
+		go func() { memDone <- m.SetConfig("memory", map[string]any{"n": 2}) }()
+		if err := <-memDone; err != nil {
+			t.Fatalf("memory reload failed: %v", err)
+		}
+		close(resume)
+		if err := <-growthDone; err != nil {
+			t.Fatalf("growth reload failed after dependency restored: %v", err)
+		}
+		assertBothActive(t, m, "memory", "growth")
+	})
+
+	t.Run("dependency_rollback_window", func(t *testing.T) {
+		m := NewManager(InitContext{}, "")
+		started, resume := make(chan struct{}), make(chan struct{})
+		memory := &rollbackBarrier906{
+			rollbackPlugin806: &rollbackPlugin806{fakePlugin: fakePlugin{name: "memory"}, mode: "restore_ok"},
+			started:           started,
+			resume:            resume,
+		}
+		growth := &depReloadGate{
+			fakePlugin: fakePlugin{name: "growth"},
+			requires:   []string{"memory"},
+		}
+		other := &fakePlugin{name: "other", tools: []Tool{fakeTool{"shared"}}}
+		for _, p := range []Plugin{memory, growth, other} {
+			if err := m.Register(p, PluginConfig{Enabled: true}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		memDone := make(chan error, 1)
+		go func() { memDone <- m.SetConfig("memory", map[string]any{"n": 2}) }()
+		wait(t, started, "memory rollback Stop")
+		if err := m.SetConfig("growth", map[string]any{"n": 2}); err != nil {
+			t.Fatalf("growth reload should tolerate dependency in rollback window: %v", err)
+		}
+		close(resume)
+		if err := <-memDone; err == nil {
+			t.Fatal("memory config conflict should still fail")
+		}
+		assertBothActive(t, m, "memory", "growth")
+	})
+
+	t.Run("dependent_reload_during_dependency_rollback", func(t *testing.T) {
+		m := NewManager(InitContext{}, "")
+		memStarted, memResume := make(chan struct{}), make(chan struct{})
+		growthStarted, growthResume := make(chan struct{}), make(chan struct{})
+		memory := &rollbackBarrier906{
+			rollbackPlugin806: &rollbackPlugin806{fakePlugin: fakePlugin{name: "memory"}, mode: "restore_ok"},
+			started:           memStarted,
+			resume:            memResume,
+		}
+		growth := &depReloadGate{
+			fakePlugin:  fakePlugin{name: "growth"},
+			requires:    []string{"memory"},
+			stopStarted: growthStarted,
+			stopResume:  growthResume,
+		}
+		other := &fakePlugin{name: "other", tools: []Tool{fakeTool{"shared"}}}
+		for _, p := range []Plugin{memory, growth, other} {
+			if err := m.Register(p, PluginConfig{Enabled: true}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		growthDone := make(chan error, 1)
+		go func() { growthDone <- m.SetConfig("growth", map[string]any{"n": 2}) }()
+		wait(t, growthStarted, "growth Stop")
+		memDone := make(chan error, 1)
+		go func() { memDone <- m.SetConfig("memory", map[string]any{"n": 2}) }()
+		wait(t, memStarted, "memory rollback Stop")
+		close(growthResume)
+		if err := <-growthDone; err != nil {
+			t.Fatalf("growth reload should tolerate dependency in rollback window: %v", err)
+		}
+		close(memResume)
+		if err := <-memDone; err == nil {
+			t.Fatal("memory config conflict should still fail")
+		}
+		assertBothActive(t, m, "memory", "growth")
+	})
+}

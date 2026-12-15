@@ -88,6 +88,9 @@ type entry struct {
 	// suspended 为真表示插件正在锁外 Stop、准备重载或回滚：实例已移出可调用范围，
 	// 期间只允许禁用，不允许同一插件再次启用或改配置。
 	suspended bool
+	// reloading 为真表示 suspended 来自配置热重载（旧实例还会恢复）：依赖复核时
+	// 它只是暂时不可用，不算真正失效；禁用、级联停止与初始化失败清理都不置此位。
+	reloading bool
 }
 
 // applyCfg 重算交给 Init 的那份配置：配置文件的初值叠上界面存过的值，再按字段
@@ -526,6 +529,7 @@ func (m *Manager) stopSuspended(stops []named[Stoppable]) {
 		m.mu.Lock()
 		if e, ok := m.entries[s.name]; ok && e.suspended {
 			e.suspended = false
+			e.reloading = false
 			e.enabled = false
 			e.inited = false
 			if err != nil {
@@ -544,6 +548,7 @@ func (m *Manager) disableAfterConfigFailureLocked(name string, e *entry, diag st
 	e.enabled = false
 	e.inited = false
 	e.suspended = false
+	e.reloading = false
 	e.initError = diag
 	m.saveDiagnosticsLocked()
 	return m.forceOffDependentsLocked(name)
@@ -598,7 +603,10 @@ func (m *Manager) SetConfig(name string, cfg map[string]any) error {
 	if s, ok := e.plugin.(Stoppable); ok {
 		// 锁外 Stop 前先把实例移出可调用范围、暂停同一插件的生命周期操作，
 		// 并让生效配置保持旧值：期间其它操作全量保存状态时写下的仍是旧配置。
+		// reloading 标明这是配置热重载：依赖方同时保存配置时可把它视为暂时暂停，
+		// 不能当作依赖真正失效而强制关闭。
 		e.suspended = true
+		e.reloading = true
 		e.enabled = false
 		e.inited = false
 		e.gen++
@@ -609,6 +617,7 @@ func (m *Manager) SetConfig(name string, cfg map[string]any) error {
 		if !e.wanted {
 			// Stop 期间被用户显式禁用：不要重新启动，新配置也不应用。
 			e.suspended = false
+			e.reloading = false
 			e.enabled = false
 			e.inited = false
 			if stopErr != nil {
@@ -625,11 +634,13 @@ func (m *Manager) SetConfig(name string, cfg map[string]any) error {
 			m.stopSuspended(depStops)
 			return fmt.Errorf("插件 %q 应用配置失败: 停止插件失败: %w", name, stopErr)
 		}
-		// Stop 窗口里依赖可能已失效，重新初始化前复核依赖。
-		if depErr := m.checkEnableLocked(name); depErr != nil {
+		// Stop 窗口里依赖可能已失效，重新初始化前复核依赖（其它依赖的配置
+		// 重载只是暂时暂停，不算失效）。
+		if depErr := m.checkReloadEnableLocked(name); depErr != nil {
 			e.enabled = false
 			e.inited = false
 			e.suspended = false
+			e.reloading = false
 			e.forcedOff = true
 			e.initError = depErr.Error()
 			m.saveDiagnosticsLocked()
@@ -638,6 +649,10 @@ func (m *Manager) SetConfig(name string, cfg map[string]any) error {
 			m.stopSuspended(depStops)
 			return fmt.Errorf("插件 %q 应用配置失败: %w", name, depErr)
 		}
+	} else if depErr := m.checkReloadEnableLocked(name); depErr != nil {
+		// 未停止过的插件旧实例仍在运行：依赖真正失效时不应用新配置。
+		m.mu.Unlock()
+		return fmt.Errorf("插件 %q 应用配置失败: %w", name, depErr)
 	}
 
 	e.userCfg = next
@@ -654,6 +669,7 @@ func (m *Manager) SetConfig(name string, cfg map[string]any) error {
 			e.enabled = true
 			e.inited = true
 			e.suspended = false
+			e.reloading = false
 		}
 		if e.initError != "" {
 			e.initError = ""
@@ -677,6 +693,7 @@ func (m *Manager) SetConfig(name string, cfg map[string]any) error {
 			if !e.wanted {
 				// 停止期间被用户显式禁用：不恢复旧配置重新启动。
 				e.suspended = false
+				e.reloading = false
 				e.enabled = false
 				e.inited = false
 				if conflictStopErr != nil {
@@ -696,8 +713,9 @@ func (m *Manager) SetConfig(name string, cfg map[string]any) error {
 		return fmt.Errorf("插件 %q 应用配置失败: %w", name, reloadErr)
 	}
 	if stopped {
-		// 冲突实例的 Stop 窗口里依赖也可能失效：恢复旧配置前复核。
-		if depErr := m.checkEnableLocked(name); depErr != nil {
+		// 冲突实例的 Stop 窗口里依赖也可能失效：恢复旧配置前复核（其它依赖的
+		// 配置重载只是暂时暂停，不算失效）。
+		if depErr := m.checkReloadEnableLocked(name); depErr != nil {
 			diag := fmt.Sprintf("%s; 恢复旧配置前依赖未满足: %v", reloadErr, depErr)
 			depStops := m.disableAfterConfigFailureLocked(name, e, diag)
 			m.mu.Unlock()
@@ -716,6 +734,7 @@ func (m *Manager) SetConfig(name string, cfg map[string]any) error {
 			e.enabled = true
 			e.inited = true
 			e.suspended = false
+			e.reloading = false
 		}
 		// 旧配置还在跑，但用户刚保存的那份没生效——Status 里要看得见。
 		e.initError = reloadErr.Error()

@@ -58,12 +58,14 @@ func (m *Manager) unmetLocked(name string) []string {
 
 // dependentsLocked 返回直接依赖该插件的已启用插件（按注册顺序）。
 // 正在重载而被暂停的插件仍按启用意图计入依赖方：停掉它的依赖会让重载恢复后
-// 落在依赖未满足的状态，因此必须一并阻止。
+// 落在依赖未满足的状态，因此必须一并阻止。被级联强制关闭而等待 Stop 的插件
+// （forcedOff）不再阻止关闭依赖：它本身正要被停掉。
 func (m *Manager) dependentsLocked(name string) []string {
 	var out []string
 	for _, other := range m.order {
 		e := m.entries[other]
-		if (!e.enabled && !(e.suspended && e.wanted)) || other == name {
+		pendingReload := e.suspended && e.reloading && e.wanted && !e.forcedOff
+		if (!e.enabled && !pendingReload) || other == name {
 			continue
 		}
 		if slices.Contains(RequiresOf(e.plugin), name) {
@@ -295,6 +297,39 @@ func (m *Manager) Resolve() {
 	for _, s := range toStop {
 		safely(m.lang(), s.name, "Stop", s.impl.Stop)
 	}
+}
+
+// checkReloadEnableLocked 复核配置重载时当前插件的依赖是否仍然可用。
+// 与 checkEnableLocked 的区别只在处于配置热重载中的依赖：它已被移出可调用范围，
+// 但旧实例随后会恢复，属于暂时不可用而不是依赖失效，不能因此把正在保存配置的
+// 依赖方强制关闭。真正被禁用、被级联关闭或正在注册初始化的依赖仍按未就绪处理。
+func (m *Manager) checkReloadEnableLocked(name string) error {
+	e, ok := m.entries[name]
+	if !ok {
+		return fmt.Errorf("插件 %q 不存在", name)
+	}
+	var unavailable []string
+	for _, dep := range RequiresOf(e.plugin) {
+		d, ok := m.entries[dep]
+		if !ok {
+			unavailable = append(unavailable, dep)
+			continue
+		}
+		if d.enabled {
+			if !m.noInit && !d.inited {
+				unavailable = append(unavailable, dep)
+			}
+			continue
+		}
+		if d.suspended && d.reloading && d.wanted && !d.forcedOff {
+			continue
+		}
+		unavailable = append(unavailable, dep)
+	}
+	if len(unavailable) > 0 {
+		return fmt.Errorf("插件 %q 需要先启用: %s", name, strings.Join(unavailable, "、"))
+	}
+	return nil
 }
 
 // depsReadyLocked 报告依赖是否都已注册、启用，并在会真正初始化的模式下完成初始化。
