@@ -3,6 +3,8 @@ package plugin
 import (
 	"context"
 	"errors"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -250,5 +252,338 @@ func TestSetConfigRollbackFailureDisablesDependents(t *testing.T) {
 		if !st.Wanted {
 			t.Errorf("%s lost user enable intent", d.name)
 		}
+	}
+}
+
+// depReloadGate 是可配置、可停止且声明依赖的测试插件，Stop 中途可阻塞以制造重载窗口。
+type depReloadGate struct {
+	fakePlugin
+	requires    []string
+	stopStarted chan struct{}
+	stopResume  chan struct{}
+	stops       int
+}
+
+func (p *depReloadGate) ConfigFields() []ConfigField {
+	return []ConfigField{{Key: "n", Label: "n", Type: FieldInt, Default: 1}}
+}
+
+func (p *depReloadGate) Requires() []string { return p.requires }
+
+func (p *depReloadGate) Init(InitContext, map[string]any) error {
+	p.inited = true
+	return nil
+}
+
+func (p *depReloadGate) Stop() {
+	p.stops++
+	if p.stopStarted != nil {
+		c := p.stopStarted
+		p.stopStarted = nil
+		close(c)
+		<-p.stopResume
+	}
+}
+
+func TestSetConfigReloadGuardsDependencies(t *testing.T) {
+	t.Run("disable_dependency_blocked", func(t *testing.T) {
+		m := NewManager(InitContext{}, "")
+		base := &fakePlugin{name: "base"}
+		started, resume := make(chan struct{}), make(chan struct{})
+		child := &depReloadGate{
+			fakePlugin:  fakePlugin{name: "child"},
+			requires:    []string{"base"},
+			stopStarted: started,
+			stopResume:  resume,
+		}
+		for _, p := range []Plugin{base, child} {
+			if err := m.Register(p, PluginConfig{Enabled: true}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		done := make(chan error, 1)
+		go func() { done <- m.SetConfig("child", map[string]any{"n": 2}) }()
+		select {
+		case <-started:
+		case <-time.After(3 * time.Second):
+			t.Fatal("timeout waiting for child Stop")
+		}
+		if err := m.SetEnabled("base", false); err == nil {
+			t.Error("suspended dependent should block disabling its dependency")
+		}
+		if st := statusOf(m, "base"); !st.Enabled {
+			t.Error("base should stay enabled")
+		}
+		close(resume)
+		if err := <-done; err != nil {
+			t.Fatalf("child reload failed: %v", err)
+		}
+		if st := statusOf(m, "child"); !st.Enabled || !st.Inited {
+			t.Errorf("child should be active after reload: %+v", st)
+		}
+	})
+
+	t.Run("recheck_before_reinit", func(t *testing.T) {
+		m := NewManager(InitContext{}, "")
+		base := &fakePlugin{name: "base"}
+		started, resume := make(chan struct{}), make(chan struct{})
+		child := &depReloadGate{
+			fakePlugin:  fakePlugin{name: "child"},
+			requires:    []string{"base"},
+			stopStarted: started,
+			stopResume:  resume,
+		}
+		for _, p := range []Plugin{base, child} {
+			if err := m.Register(p, PluginConfig{Enabled: true}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		done := make(chan error, 1)
+		go func() { done <- m.SetConfig("child", map[string]any{"n": 2}) }()
+		select {
+		case <-started:
+		case <-time.After(3 * time.Second):
+			t.Fatal("timeout waiting for child Stop")
+		}
+		// 模拟依赖在 Stop 窗口里失效：重载必须在重新初始化前复核并拒绝启动。
+		m.mu.Lock()
+		m.entries["base"].enabled = false
+		m.mu.Unlock()
+		close(resume)
+		if err := <-done; err == nil {
+			t.Fatal("reload should fail when dependency became unmet")
+		}
+		st := statusOf(m, "child")
+		if st.Enabled || st.Inited || st.InitError == "" {
+			t.Errorf("child should be disabled with diagnostics: %+v", st)
+		}
+		if child.stops != 1 {
+			t.Errorf("child stops = %d, want 1", child.stops)
+		}
+		if err := m.SetEnabled("base", true); err != nil {
+			t.Fatalf("re-enable base: %v", err)
+		}
+		if err := m.SetEnabled("child", true); err != nil {
+			t.Fatalf("child remained suspended or failed to enable: %v", err)
+		}
+		if st := statusOf(m, "child"); !st.Enabled || !st.Inited {
+			t.Errorf("child should recover after dependency restored: %+v", st)
+		}
+	})
+}
+
+func TestSetConfigFailureCascadeStaysOnDependentChain(t *testing.T) {
+	m := NewManager(InitContext{}, "")
+	started, resume := make(chan struct{}), make(chan struct{})
+	base := &depReloadGate{
+		fakePlugin:  fakePlugin{name: "base"},
+		stopStarted: started,
+		stopResume:  resume,
+	}
+	child := &stoppableDep{name: "child", requires: []string{"base"}}
+	failer := &rollbackPlugin806{fakePlugin: fakePlugin{name: "failer"}, mode: "restore_error"}
+	other := &fakePlugin{name: "other", tools: []Tool{fakeTool{"shared"}}}
+	for _, p := range []Plugin{base, child, failer, other} {
+		if err := m.Register(p, PluginConfig{Enabled: true}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	baseDone := make(chan error, 1)
+	go func() { baseDone <- m.SetConfig("base", map[string]any{"n": 2}) }()
+	select {
+	case <-started:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timeout waiting for base Stop")
+	}
+	if err := m.SetConfig("failer", map[string]any{"n": 2}); err == nil {
+		t.Fatal("expected failer rollback failure")
+	}
+	if st := statusOf(m, "child"); !st.Enabled || !st.Inited {
+		t.Errorf("unrelated dependent of reloading base was disabled: %+v", st)
+	}
+	if child.stops != 0 {
+		t.Errorf("child stopped %d times, want 0", child.stops)
+	}
+	close(resume)
+	if err := <-baseDone; err != nil {
+		t.Fatalf("base reload failed: %v", err)
+	}
+	if st := statusOf(m, "base"); !st.Enabled || !st.Inited {
+		t.Errorf("base should be restored: %+v", st)
+	}
+	if st := statusOf(m, "child"); !st.Enabled || !st.Inited || child.stops != 0 {
+		t.Errorf("child should keep running after base recovery: %+v stops=%d", st, child.stops)
+	}
+}
+
+// gatedDependent 在 Stop 时阻塞，用于验证待停止依赖方的生命周期保护。
+type gatedDependent struct {
+	*stoppableDep
+	stopStarted chan struct{}
+	stopResume  chan struct{}
+}
+
+func (p *gatedDependent) Stop() {
+	if p.stopStarted != nil {
+		c := p.stopStarted
+		p.stopStarted = nil
+		close(c)
+		<-p.stopResume
+	}
+	p.stoppableDep.Stop()
+}
+
+func TestPendingDependentStopBlocksReenable(t *testing.T) {
+	m := NewManager(InitContext{}, "")
+	started, resume := make(chan struct{}), make(chan struct{})
+	failer := &rollbackPlugin806{fakePlugin: fakePlugin{name: "failer"}, mode: "restore_error"}
+	other := &fakePlugin{name: "other", tools: []Tool{fakeTool{"shared"}}}
+	mid := &gatedDependent{
+		stoppableDep: &stoppableDep{name: "mid", requires: []string{"failer"}},
+		stopStarted:  started,
+		stopResume:   resume,
+	}
+	top := &stoppableDep{name: "top", requires: []string{"mid"}}
+	for _, p := range []Plugin{failer, other, mid, top} {
+		if err := m.Register(p, PluginConfig{Enabled: true}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	done := make(chan error, 1)
+	go func() { done <- m.SetConfig("failer", map[string]any{"n": 2}) }()
+	select {
+	case <-started:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timeout waiting for mid Stop")
+	}
+	// 后一个依赖方已在待停止名单里：重新启用必须被拒绝，不能被旧名单里的 Stop 停掉新实例。
+	if err := m.SetEnabled("top", true); err == nil {
+		t.Error("pending stop dependent should reject re-enable")
+	} else if !strings.Contains(err.Error(), "正在重载配置") {
+		t.Logf("re-enable rejected with: %v", err)
+	}
+	if st := statusOf(m, "top"); st.Enabled || st.Inited {
+		t.Errorf("top should stay disabled while its Stop is pending: %+v", st)
+	}
+	close(resume)
+	if err := <-done; err == nil {
+		t.Fatal("expected failer rollback failure")
+	}
+	for _, name := range []string{"mid", "top"} {
+		st := statusOf(m, name)
+		if st.Enabled || st.Inited || !st.Wanted {
+			t.Errorf("%s should be disabled with intent kept: %+v", name, st)
+		}
+	}
+	if mid.stops != 1 || top.stops != 1 {
+		t.Errorf("stops = mid:%d top:%d, want 1 each", mid.stops, top.stops)
+	}
+	if top.inits != 1 {
+		t.Errorf("top inits = %d, want 1 (no restart after pending stop)", top.inits)
+	}
+}
+
+// panicReloadPlugin 在指定序号的 Stop 中 panic，用于验证停止异常后的状态清理与诊断。
+type panicReloadPlugin struct {
+	fakePlugin
+	mode      string
+	panicAt   int
+	stopCalls int
+	phase     string
+}
+
+func (p *panicReloadPlugin) ConfigFields() []ConfigField {
+	return []ConfigField{{Key: "n", Label: "n", Type: FieldInt, Default: 1}}
+}
+
+func (p *panicReloadPlugin) Init(ic InitContext, cfg map[string]any) error {
+	n := CfgInt(cfg, "n", 1)
+	if n == 2 {
+		switch p.mode {
+		case "conflict":
+			p.phase = "shared"
+			return nil
+		case "restore_stop":
+			return errors.New("new config invalid")
+		default:
+			p.phase = "own"
+			return nil
+		}
+	}
+	if ic.Reload && p.mode == "restore_stop" {
+		p.phase = "shared"
+		return nil
+	}
+	p.phase = "own"
+	return nil
+}
+
+func (p *panicReloadPlugin) Tools() []Tool {
+	if p.phase == "" {
+		return nil
+	}
+	return []Tool{fakeTool{p.phase}}
+}
+
+func (p *panicReloadPlugin) Stop() {
+	p.stopCalls++
+	if p.stopCalls == p.panicAt {
+		panic("stop exploded")
+	}
+	p.phase = ""
+}
+
+func TestSetConfigStopPanicClearsSuspendedAndRecordsDiagnostics(t *testing.T) {
+	cases := []struct {
+		name    string
+		mode    string
+		panicAt int
+		wantErr string
+	}{
+		{name: "initial_stop", panicAt: 1, wantErr: "Stop"},
+		{name: "conflict_stop", mode: "conflict", panicAt: 2, wantErr: "停止新配置实例失败"},
+		{name: "restore_stop", mode: "restore_stop", panicAt: 2, wantErr: "停止恢复实例失败"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			statePath := filepath.Join(dir, "plugins.state.json")
+			m := NewManager(InitContext{}, statePath)
+			p := &panicReloadPlugin{
+				fakePlugin: fakePlugin{name: "changer"},
+				mode:       tc.mode,
+				panicAt:    tc.panicAt,
+			}
+			plugins := []Plugin{p}
+			if tc.mode != "" {
+				plugins = append(plugins, &fakePlugin{name: "other", tools: []Tool{fakeTool{"shared"}}})
+			}
+			for _, pl := range plugins {
+				if err := m.Register(pl, PluginConfig{Enabled: true}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := m.SetConfig("changer", map[string]any{"n": 2}); err == nil {
+				t.Fatal("expected config failure")
+			}
+			st := statusOf(m, "changer")
+			if st.Enabled || st.Inited || st.InitError == "" {
+				t.Errorf("plugin should be disabled with diagnostics: %+v", st)
+			}
+			if !strings.Contains(st.InitError, tc.wantErr) || !strings.Contains(st.InitError, "Stop") {
+				t.Errorf("initError = %q, want %q and Stop", st.InitError, tc.wantErr)
+			}
+			raw, err := os.ReadFile(filepath.Join(dir, "plugins.diagnostics.json"))
+			if err != nil || !strings.Contains(string(raw), "stop exploded") {
+				t.Errorf("diagnostics file missing stop panic: %v %s", err, raw)
+			}
+			// 暂停状态必须已清理：重新启用不再返回“正在重载配置”。
+			if err := m.SetEnabled("changer", true); err != nil {
+				t.Fatalf("plugin stuck suspended after Stop panic: %v", err)
+			}
+			if st := statusOf(m, "changer"); !st.Enabled || !st.Inited {
+				t.Errorf("plugin should be re-enable after Stop panic cleanup: %+v", st)
+			}
+		})
 	}
 }

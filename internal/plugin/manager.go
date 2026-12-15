@@ -417,7 +417,6 @@ func (m *Manager) initLocked(name string, e *entry) (Stoppable, error) {
 // Manager 的读锁上（如 SystemPrompts），锁内等待会死锁。
 func (m *Manager) SetEnabled(name string, on bool) error {
 	m.mu.Lock()
-	var toStop Stoppable
 
 	e, ok := m.entries[name]
 	if !ok {
@@ -437,10 +436,26 @@ func (m *Manager) SetEnabled(name string, on bool) error {
 		e.wanted = true
 		if !e.inited && !m.noInit {
 			if stop, err := m.initLocked(name, e); err != nil {
-				m.saveStateLocked()
-				m.mu.Unlock()
 				if stop != nil {
-					stop.Stop()
+					// 半初始化的实例要在锁外停止：先暂停同一插件的生命周期操作，
+					// 避免这份待停止名单里的 Stop 停掉期间重新启用的新实例。
+					e.suspended = true
+					e.gen++
+					m.saveStateLocked()
+					m.mu.Unlock()
+					stopErr := m.stopPlugin(name, stop)
+					m.mu.Lock()
+					e.suspended = false
+					e.enabled = false
+					e.inited = false
+					if stopErr != nil {
+						e.initError = fmt.Sprintf("%v; 停止失败: %v", err, stopErr)
+						m.saveDiagnosticsLocked()
+					}
+					m.mu.Unlock()
+				} else {
+					m.saveStateLocked()
+					m.mu.Unlock()
 				}
 				return fmt.Errorf("插件 %q 初始化失败: %w", name, err)
 			}
@@ -450,9 +465,13 @@ func (m *Manager) SetEnabled(name string, on bool) error {
 			m.mu.Unlock()
 			return err
 		}
+		var stop Stoppable
 		if s, ok := e.plugin.(Stoppable); ok && e.inited {
-			// 停止后插件的内部状态已拆除，重新启用时必须重新 Init
-			toStop = s
+			// 停止后插件的内部状态已拆除，重新启用时必须重新 Init。在下一次锁外
+			// Stop 完成前暂停生命周期操作，防止旧的 Stop 停掉期间重新启用的实例。
+			stop = s
+			e.suspended = true
+			e.gen++
 			e.inited = false
 		}
 		if e.initError != "" {
@@ -461,27 +480,87 @@ func (m *Manager) SetEnabled(name string, on bool) error {
 			m.saveDiagnosticsLocked()
 		}
 		e.wanted = false
+		e.enabled = false
+		e.forcedOff = false // 用户显式操作过，此后以他的意图为准
+		m.saveStateLocked()
+		m.mu.Unlock()
+		if stop != nil {
+			stopErr := m.stopPlugin(name, stop)
+			m.mu.Lock()
+			e.suspended = false
+			e.enabled = false
+			e.inited = false
+			if stopErr != nil {
+				e.initError = stopErr.Error()
+				m.saveDiagnosticsLocked()
+			}
+			m.mu.Unlock()
+			if stopErr != nil {
+				return fmt.Errorf("插件 %q 已禁用，但停止失败: %w", name, stopErr)
+			}
+		}
+		return nil
 	}
 	e.enabled = on
 	e.forcedOff = false // 用户显式操作过，此后以他的意图为准
 	m.saveStateLocked()
 	m.mu.Unlock()
-
-	if toStop != nil {
-		toStop.Stop()
-	}
 	return nil
+}
+
+// stopPlugin 在锁外调用插件 Stop 并隔离 panic：panic 转成面向操作方的错误并记日志，
+// 由调用方清理 suspended 状态、写入诊断。调用方不得持 m.mu。
+func (m *Manager) stopPlugin(name string, s Stoppable) error {
+	return safelyErr(m.lang(), name, "Stop", func() error {
+		s.Stop()
+		return nil
+	})
+}
+
+// stopSuspended 在锁外逐个停止已经移出可调用范围并标记 suspended 的实例。
+// 每个实例停止后重新加锁清理暂停状态；Stop panic 时记录诊断，确保异常路径
+// 不会把插件永久留在「正在重载配置」的状态。
+func (m *Manager) stopSuspended(stops []named[Stoppable]) {
+	for _, s := range stops {
+		err := m.stopPlugin(s.name, s.impl)
+		m.mu.Lock()
+		if e, ok := m.entries[s.name]; ok && e.suspended {
+			e.suspended = false
+			e.enabled = false
+			e.inited = false
+			if err != nil {
+				e.initError = err.Error()
+				m.saveDiagnosticsLocked()
+			}
+		}
+		m.mu.Unlock()
+	}
+}
+
+// disableAfterConfigFailureLocked 在配置回滚失败时把插件标记为禁用且未初始化、
+// 保留诊断，并沿依赖链强制关闭依赖方。调用方须持 m.mu；返回的实例须在解锁后
+// 交给 stopSuspended 在锁外停止并清理暂停状态。
+func (m *Manager) disableAfterConfigFailureLocked(name string, e *entry, diag string) []named[Stoppable] {
+	e.enabled = false
+	e.inited = false
+	e.suspended = false
+	e.initError = diag
+	m.saveDiagnosticsLocked()
+	return m.forceOffDependentsLocked(name)
 }
 
 // SetConfig 保存插件配置并持久化。已初始化的插件会以新配置重新 Init，
 // 失败时回滚到旧配置。配置中未声明的键被忽略，缺失的键取默认值。
 //
 // 重新 Init 后工具名冲突时同样按失败处理。需要锁外 Stop 的插件在停前先把实例移出
-// 可调用范围、暂停同一插件的启用与改配置操作，并保持旧配置为当前生效值；回滚前恢复
-// 旧配置，停掉冲突实例后重新校验。恢复失败或校验仍失败时把插件标记为禁用且未初始化，
-// 保留诊断，并沿依赖链强制关闭依赖方、在锁外停掉受影响的实例；并发禁用过的插件不会
-// 被恢复重新启动。锁外 Stop 可能与其它操作穿插（锁内调用会与插件 goroutine 持有的读锁
-// 死锁），不变量是窗口内写下的状态仍指向旧配置与真实可调用的实例。
+// 可调用范围、暂停同一插件的启用与改配置操作，并保持旧配置为当前生效值；暂停中的
+// 插件仍计入依赖方的禁用检查，重新初始化前也会复核依赖。回滚前恢复旧配置，停掉
+// 冲突实例后重新校验。恢复失败或校验仍失败时把插件标记为禁用且未初始化，保留诊断，
+// 并只沿本次失败插件的依赖链强制关闭依赖方、在锁外停掉受影响的实例（依赖方在停止
+// 完成前同样暂停生命周期操作）；并发禁用过的插件不会被恢复重新启动。所有锁外 Stop
+// 都经受保护流程隔离 panic 并清理暂停状态。锁外 Stop 可能与其它操作穿插（锁内调用
+// 会与插件 goroutine 持有的读锁死锁），不变量是窗口内写下的状态仍指向旧配置与真实
+// 可调用的实例。
 func (m *Manager) SetConfig(name string, cfg map[string]any) error {
 	m.mu.Lock()
 
@@ -525,15 +604,39 @@ func (m *Manager) SetConfig(name string, cfg map[string]any) error {
 		e.gen++
 		stopped = true
 		m.mu.Unlock()
-		s.Stop()
+		stopErr := m.stopPlugin(name, s)
 		m.mu.Lock()
 		if !e.wanted {
 			// Stop 期间被用户显式禁用：不要重新启动，新配置也不应用。
 			e.suspended = false
 			e.enabled = false
 			e.inited = false
+			if stopErr != nil {
+				e.initError = stopErr.Error()
+				m.saveDiagnosticsLocked()
+			}
 			m.mu.Unlock()
 			return fmt.Errorf("插件 %q 已禁用，配置未应用", name)
+		}
+		if stopErr != nil {
+			// Stop 异常：没有可信任的运行实例，禁用并连带关闭依赖方。
+			depStops := m.disableAfterConfigFailureLocked(name, e, stopErr.Error())
+			m.mu.Unlock()
+			m.stopSuspended(depStops)
+			return fmt.Errorf("插件 %q 应用配置失败: 停止插件失败: %w", name, stopErr)
+		}
+		// Stop 窗口里依赖可能已失效，重新初始化前复核依赖。
+		if depErr := m.checkEnableLocked(name); depErr != nil {
+			e.enabled = false
+			e.inited = false
+			e.suspended = false
+			e.forcedOff = true
+			e.initError = depErr.Error()
+			m.saveDiagnosticsLocked()
+			depStops := m.forceOffDependentsLocked(name)
+			m.mu.Unlock()
+			m.stopSuspended(depStops)
+			return fmt.Errorf("插件 %q 应用配置失败: %w", name, depErr)
 		}
 	}
 
@@ -564,20 +667,42 @@ func (m *Manager) SetConfig(name string, cfg map[string]any) error {
 	// 回滚：先恢复旧配置的生效值，后续锁外 Stop 窗口里其它操作写状态文件时
 	// 不会把被拒绝的新配置持久化。
 	e.userCfg, e.cfg = oldUser, oldCfg
+	var conflictStopErr error
 	if initErr == nil {
 		// 新配置已经启动过实例但校验失败：先停掉它（锁外）再恢复旧配置。
 		if s, ok := e.plugin.(Stoppable); ok {
 			m.mu.Unlock()
-			s.Stop()
+			conflictStopErr = m.stopPlugin(name, s)
 			m.mu.Lock()
 			if !e.wanted {
 				// 停止期间被用户显式禁用：不恢复旧配置重新启动。
 				e.suspended = false
 				e.enabled = false
 				e.inited = false
+				if conflictStopErr != nil {
+					e.initError = conflictStopErr.Error()
+					m.saveDiagnosticsLocked()
+				}
 				m.mu.Unlock()
 				return fmt.Errorf("插件 %q 应用配置失败: %w", name, reloadErr)
 			}
+		}
+	}
+	if conflictStopErr != nil {
+		diag := fmt.Sprintf("%s; 停止新配置实例失败: %v", reloadErr, conflictStopErr)
+		depStops := m.disableAfterConfigFailureLocked(name, e, diag)
+		m.mu.Unlock()
+		m.stopSuspended(depStops)
+		return fmt.Errorf("插件 %q 应用配置失败: %w", name, reloadErr)
+	}
+	if stopped {
+		// 冲突实例的 Stop 窗口里依赖也可能失效：恢复旧配置前复核。
+		if depErr := m.checkEnableLocked(name); depErr != nil {
+			diag := fmt.Sprintf("%s; 恢复旧配置前依赖未满足: %v", reloadErr, depErr)
+			depStops := m.disableAfterConfigFailureLocked(name, e, diag)
+			m.mu.Unlock()
+			m.stopSuspended(depStops)
+			return fmt.Errorf("插件 %q 应用配置失败: %w", name, reloadErr)
 		}
 	}
 
@@ -600,10 +725,11 @@ func (m *Manager) SetConfig(name string, cfg map[string]any) error {
 	}
 
 	// 恢复失败或恢复后校验仍失败：若恢复实例已经启动，先停掉（锁外）。
+	var restoreStopErr error
 	if restoreInitErr == nil {
 		if s, ok := e.plugin.(Stoppable); ok {
 			m.mu.Unlock()
-			s.Stop()
+			restoreStopErr = m.stopPlugin(name, s)
 			m.mu.Lock()
 		}
 	}
@@ -612,30 +738,25 @@ func (m *Manager) SetConfig(name string, cfg map[string]any) error {
 	// 普通 Init 报错（未停止过、也未启动过新实例）沿用旧语义：旧配置仍在跑。
 	mustDisable := initErr == nil || stopped || restoreInitErr == nil
 	if mustDisable {
-		e.enabled = false
-		e.inited = false
-		e.suspended = false
+		var diag string
 		if restoreInitErr != nil {
-			e.initError = fmt.Sprintf("%s; 恢复旧配置失败: %v", reloadErr, restoreInitErr)
+			diag = fmt.Sprintf("%s; 恢复旧配置失败: %v", reloadErr, restoreInitErr)
 		} else {
-			e.initError = fmt.Sprintf("%s; 恢复旧配置后校验失败: %v", reloadErr, restoreErr)
+			diag = fmt.Sprintf("%s; 恢复旧配置后校验失败: %v", reloadErr, restoreErr)
 		}
+		if restoreStopErr != nil {
+			diag = fmt.Sprintf("%s; 停止恢复实例失败: %v", diag, restoreStopErr)
+		}
+		// 依赖它的插件同样失去依赖：只沿本插件的依赖链强制关闭，保留用户启用
+		// 意图并在锁外停止受影响的实例。
+		depStops := m.disableAfterConfigFailureLocked(name, e, diag)
+		m.mu.Unlock()
+		m.stopSuspended(depStops)
 	} else {
 		e.initError = reloadErr.Error()
-	}
-	m.saveDiagnosticsLocked()
-	var depStops []named[Stoppable]
-	if mustDisable {
-		// 依赖它的插件同样失去依赖：复用依赖失效处理，保留用户启用意图并
-		// 在锁外停止受影响的实例。
-		depStops, _ = m.forceOffUnmetLocked()
+		m.saveDiagnosticsLocked()
 		m.mu.Unlock()
-		for _, s := range depStops {
-			safely(m.lang(), s.name, "Stop", s.impl.Stop)
-		}
-		return fmt.Errorf("插件 %q 应用配置失败: %w", name, reloadErr)
 	}
-	m.mu.Unlock()
 	return fmt.Errorf("插件 %q 应用配置失败: %w", name, reloadErr)
 }
 
@@ -680,19 +801,19 @@ func (m *Manager) ActionState(name, key string) (ActionState, error) {
 // 与 SetEnabled 相同的理由，Stop 在锁外进行。
 func (m *Manager) StopAll() {
 	m.mu.RLock()
-	var stops []Stoppable
+	var stops []named[Stoppable]
 	for _, name := range m.order {
 		e := m.entries[name]
 		if !e.inited {
 			continue
 		}
 		if s, ok := e.plugin.(Stoppable); ok {
-			stops = append(stops, s)
+			stops = append(stops, named[Stoppable]{name: name, impl: s})
 		}
 	}
 	m.mu.RUnlock()
 	for _, s := range stops {
-		s.Stop()
+		_ = m.stopPlugin(s.name, s.impl)
 	}
 }
 
