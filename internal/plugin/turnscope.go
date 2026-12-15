@@ -58,23 +58,30 @@ func (m *Manager) recordTurnParticipant(ctx context.Context, name string) {
 	}
 }
 
+// turnCandidate 是收尾名单里的一项：插件名、能力实现，以及取名单时该插件的
+// 生命周期代数。广播前按代数复核，停止后重新初始化的实例不再收到旧轮次回调。
+type turnCandidate[T any] struct {
+	named[T]
+	gen uint64
+}
+
 // turnObservers 返回本轮应收到成功收尾的 TurnObserver（按注册顺序、去重）：
 // 此刻启用的、轮次开始时快照里仍处于初始化状态的，以及 TurnPrompt 实际征询过且
 // 仍处于初始化状态的。
-func (m *Manager) turnObservers(ctx context.Context) []named[TurnObserver] {
+func (m *Manager) turnObservers(ctx context.Context) []turnCandidate[TurnObserver] {
 	return turnParticipantsAs[TurnObserver](m, ctx, func(sc *turnScope) map[string]bool { return sc.observers })
 }
 
 // turnAbortObservers 与 turnObservers 相同，面向失败收尾。
-func (m *Manager) turnAbortObservers(ctx context.Context) []named[TurnAbortObserver] {
+func (m *Manager) turnAbortObservers(ctx context.Context) []turnCandidate[TurnAbortObserver] {
 	return turnParticipantsAs[TurnAbortObserver](m, ctx, func(sc *turnScope) map[string]bool { return sc.aborts })
 }
 
-func turnParticipantsAs[T any](m *Manager, ctx context.Context, snapshot func(*turnScope) map[string]bool) []named[T] {
+func turnParticipantsAs[T any](m *Manager, ctx context.Context, snapshot func(*turnScope) map[string]bool) []turnCandidate[T] {
 	sc, ok := turnScopeFrom(ctx, m)
 	m.mu.RLock()
 	defer m.mu.RUnlock()
-	var out []named[T]
+	var out []turnCandidate[T]
 	for _, name := range m.order {
 		e := m.entries[name]
 		if e == nil {
@@ -88,8 +95,18 @@ func turnParticipantsAs[T any](m *Manager, ctx context.Context, snapshot func(*t
 			continue
 		}
 		if impl, is := any(e.plugin).(T); is {
-			out = append(out, named[T]{name: name, impl: impl})
+			out = append(out, turnCandidate[T]{named: named[T]{name: name, impl: impl}, gen: e.gen})
 		}
 	}
 	return out
+}
+
+// turnCandidateAlive 在每个收尾回调执行前重新核验生命周期：插件必须仍处于启用或
+// 初始化状态（被 Stop 的 Stoppable 会置 inited=false），且代数与取名单时一致。
+// 前面的回调若停用了后面的插件，或停用后又重新初始化，这里会跳过它。
+func (m *Manager) turnCandidateAlive(name string, gen uint64) bool {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	e := m.entries[name]
+	return e != nil && e.gen == gen && (e.enabled || e.inited)
 }

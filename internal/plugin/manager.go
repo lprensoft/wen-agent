@@ -82,6 +82,9 @@ type entry struct {
 	// forcedOff 表示「用户想开，但依赖没满足所以被强制关掉」。持久化时按想开来写，
 	// 使依赖恢复后插件能自动回来，见 Resolve 的说明。
 	forcedOff bool
+	// gen 是生命周期代数：每次 Init 成功进入新的运行实例时递增。收尾观察者名单在
+	// 广播前按它复核，停止后重新初始化的实例不会再收到旧轮次的回调。
+	gen uint64
 }
 
 // applyCfg 重算交给 Init 的那份配置：配置文件的初值叠上界面存过的值，再按字段
@@ -123,7 +126,8 @@ type Manager struct {
 	ictx      InitContext
 	statePath string // 运行时开关状态文件（覆盖配置的初始值）
 	entries   map[string]*entry
-	order     []string // 注册顺序（提示词按此序拼接）
+	order     []string                   // 注册顺序（提示词按此序拼接）
+	redactors map[string]HistoryRedactor // 注册时登记的工具历史脱敏能力（按工具名）
 
 	// noInit 表示只登记插件、不初始化它们，见 WithoutInit。
 	noInit bool
@@ -178,7 +182,12 @@ type PluginConfig struct {
 }
 
 func NewManager(ictx InitContext, statePath string, opts ...Option) *Manager {
-	m := &Manager{ictx: ictx, statePath: statePath, entries: map[string]*entry{}}
+	m := &Manager{
+		ictx:      ictx,
+		statePath: statePath,
+		entries:   map[string]*entry{},
+		redactors: map[string]HistoryRedactor{},
+	}
 	for _, opt := range opts {
 		opt(m)
 	}
@@ -294,13 +303,22 @@ func (m *Manager) register(p Plugin, cfg PluginConfig, source string) error {
 	if _, exists := m.entries[name]; exists {
 		return fmt.Errorf("插件 %q 重复注册", name)
 	}
-	for _, t := range p.Tools() {
+	tools := p.Tools()
+	for _, t := range tools {
 		for otherName, other := range m.entries {
 			for _, ot := range other.plugin.Tools() {
 				if ot.Name() == t.Name() {
 					return fmt.Errorf("插件 %q 的工具 %q 与插件 %q 冲突", name, t.Name(), otherName)
 				}
 			}
+		}
+	}
+
+	// 脱敏能力在注册时随工具名一起登记，由 Manager 持有：插件 Stop 后释放工具清单
+	// 也不影响已经声明给模型的工具继续脱敏。工具声明与执行仍按启用状态实时取。
+	for _, t := range tools {
+		if r, ok := t.(ToolHistoryRedactor); ok {
+			m.redactors[t.Name()] = HistoryRedactor{plugin: name, lang: m.lang(), impl: r}
 		}
 	}
 
@@ -356,6 +374,7 @@ func (m *Manager) initLocked(name string, e *entry) error {
 		return err
 	}
 	e.inited = true
+	e.gen++
 	if e.initError != "" {
 		e.initError = ""
 		m.saveDiagnosticsLocked()
@@ -565,22 +584,6 @@ func enabledAs[T any](m *Manager) []named[T] {
 	return out
 }
 
-// registeredAs 与 enabledAs 相同，但不检查启用状态：用于按「已注册」维护的通用
-// 能力（如工具历史脱敏），调用同样在锁外进行并由调用方经 safely 保护 panic。
-func registeredAs[T any](m *Manager) []named[T] {
-	m.mu.RLock()
-	defer m.mu.RUnlock()
-
-	var out []named[T]
-	for _, name := range m.order {
-		e := m.entries[name]
-		if impl, ok := any(e.plugin).(T); ok {
-			out = append(out, named[T]{name: name, impl: impl})
-		}
-	}
-	return out
-}
-
 // reversed 返回切片的逆序副本，供按逆注册序征询的回调使用（见 TranslateFailure）。
 func reversed[T any](s []T) []T {
 	out := make([]T, len(s))
@@ -697,25 +700,18 @@ func (m *Manager) List() []Status {
 	return out
 }
 
-// ToolRedactors 返回全部已注册工具的历史脱敏能力（按注册顺序，独立于插件此刻是否
-// 启用），工具名唯一由 Register 保证。能力包成 HistoryRedactor：绑定插件名与语言并
-// 统一隔离 panic。
+// ToolRedactors 返回在 Register 时登记的全部工具历史脱敏能力（独立于插件此刻是否
+// 启用，也不依赖运行时 Tools() 的返回），工具名唯一由 Register 保证。能力包成
+// HistoryRedactor：绑定插件名与语言并统一隔离 panic。
 //
 // 工具声明与执行仍受启用开关控制，但模型可能按已注入的提示调用一个刚被关掉的工具，
 // 或请求发出前插件已被关闭：落盘脱敏按已注册工具维护，不随开关时序变化。
 func (m *Manager) ToolRedactors() map[string]HistoryRedactor {
-	redactors := map[string]HistoryRedactor{}
-	lang := m.lang()
-	for _, e := range registeredAs[Plugin](m) {
-		var ts []Tool
-		safely(lang, e.name, "Tools", func() { ts = e.impl.Tools() })
-		for _, t := range ts {
-			if r, ok := t.(ToolHistoryRedactor); ok {
-				redactors[t.Name()] = HistoryRedactor{plugin: e.name, lang: lang, impl: r}
-			}
-		}
-	}
-	return redactors
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	out := make(map[string]HistoryRedactor, len(m.redactors))
+	maps.Copy(out, m.redactors)
+	return out
 }
 
 // EnabledTools 返回所有启用插件的工具（按注册顺序）。
@@ -908,6 +904,11 @@ func (m *Manager) NotifyCompact(ctx context.Context, ev CompactEvent) []string {
 // 广播发生在轮次收尾的同步路径上，实现须快速返回。
 func (m *Manager) NotifyTurnEnd(ctx context.Context, ev TurnEndEvent) {
 	for _, e := range m.turnObservers(ctx) {
+		// 前面的回调可能停用了后面的插件；每个回调前重新核验生命周期，已 Stop 的
+		// 实例不再回调，停止后重新初始化的实例也因代数不同被跳过。
+		if !m.turnCandidateAlive(e.name, e.gen) {
+			continue
+		}
 		safely(m.lang(), e.name, "OnTurnEnd", func() { e.impl.OnTurnEnd(ctx, ev) })
 	}
 }
@@ -917,6 +918,9 @@ func (m *Manager) NotifyTurnEnd(ctx context.Context, ev TurnEndEvent) {
 // 也会收到失败的收尾。广播发生在轮次失败的同步路径上，实现须快速返回。
 func (m *Manager) NotifyTurnAbort(ctx context.Context, ev TurnAbortEvent) {
 	for _, e := range m.turnAbortObservers(ctx) {
+		if !m.turnCandidateAlive(e.name, e.gen) {
+			continue
+		}
 		safely(m.lang(), e.name, "OnTurnAbort", func() { e.impl.OnTurnAbort(ctx, ev) })
 	}
 }
