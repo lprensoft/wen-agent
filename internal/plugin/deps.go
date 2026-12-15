@@ -188,8 +188,11 @@ func (m *Manager) Resolve() {
 				if !e.enabled || e.inited || !m.depsReadyLocked(name) {
 					continue
 				}
-				if err := m.initLocked(name, e); err != nil {
+				if stop, err := m.initLocked(name, e); err != nil {
 					i18n.Logf(m.lang(), "log.plugin.init_failed", "插件 %q 初始化失败，保持禁用: %v", name, err)
+					if stop != nil {
+						toStop = append(toStop, named[Stoppable]{name: name, impl: stop})
+					}
 					changed = true
 					continue
 				}

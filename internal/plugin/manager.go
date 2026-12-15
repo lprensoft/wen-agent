@@ -122,12 +122,13 @@ func (e *entry) applyCfg(fields []ConfigField) {
 
 // Manager 管理系统插件：注册、开关、状态持久化、工具与提示词聚合。
 type Manager struct {
-	mu        sync.RWMutex
-	ictx      InitContext
-	statePath string // 运行时开关状态文件（覆盖配置的初始值）
-	entries   map[string]*entry
-	order     []string                   // 注册顺序（提示词按此序拼接）
-	redactors map[string]HistoryRedactor // 注册时登记的工具历史脱敏能力（按工具名）
+	mu         sync.RWMutex
+	ictx       InitContext
+	statePath  string // 运行时开关状态文件（覆盖配置的初始值）
+	entries    map[string]*entry
+	order      []string                   // 注册顺序（提示词按此序拼接）
+	toolOwners map[string]string          // 工具名 -> 所属插件（注册与初始化后登记，禁止跨插件同名）
+	redactors  map[string]HistoryRedactor // 已登记的工具历史脱敏能力（按工具名）
 
 	// noInit 表示只登记插件、不初始化它们，见 WithoutInit。
 	noInit bool
@@ -183,10 +184,11 @@ type PluginConfig struct {
 
 func NewManager(ictx InitContext, statePath string, opts ...Option) *Manager {
 	m := &Manager{
-		ictx:      ictx,
-		statePath: statePath,
-		entries:   map[string]*entry{},
-		redactors: map[string]HistoryRedactor{},
+		ictx:       ictx,
+		statePath:  statePath,
+		entries:    map[string]*entry{},
+		toolOwners: map[string]string{},
+		redactors:  map[string]HistoryRedactor{},
 	}
 	for _, opt := range opts {
 		opt(m)
@@ -294,7 +296,13 @@ func (m *Manager) RegisterExternal(p Plugin, cfg PluginConfig) error {
 // 工具名与已注册插件冲突时拒绝注册。
 func (m *Manager) register(p Plugin, cfg PluginConfig, source string) error {
 	m.mu.Lock()
-	defer m.mu.Unlock()
+	var toStop []named[Stoppable]
+	defer func() {
+		m.mu.Unlock()
+		for _, s := range toStop {
+			safely(m.lang(), s.name, "Stop", s.impl.Stop)
+		}
+	}()
 
 	name := p.Name()
 	if !validName.MatchString(name) {
@@ -304,15 +312,10 @@ func (m *Manager) register(p Plugin, cfg PluginConfig, source string) error {
 		return fmt.Errorf("插件 %q 重复注册", name)
 	}
 	tools := p.Tools()
-	for _, t := range tools {
-		for otherName, other := range m.entries {
-			for _, ot := range other.plugin.Tools() {
-				if ot.Name() == t.Name() {
-					return fmt.Errorf("插件 %q 的工具 %q 与插件 %q 冲突", name, t.Name(), otherName)
-				}
-			}
-		}
+	if err := m.validateToolsLocked(name, tools); err != nil {
+		return err
 	}
+	m.claimToolsLocked(name, tools)
 
 	// 脱敏能力在注册时随工具名一起登记，由 Manager 持有：插件 Stop 后释放工具清单
 	// 也不影响已经声明给模型的工具继续脱敏。初始化与配置重载后还会再刷新一次，
@@ -350,10 +353,13 @@ func (m *Manager) register(p Plugin, cfg PluginConfig, source string) error {
 	// 初始化会产生副作用（连平台、起后台循环），而 register 是按顺序逐个进行的，
 	// 依赖方先于被依赖方注册是常态。这类插件留给 Resolve 在全部注册完成后统一裁决。
 	if e.enabled && !m.noInit && m.depsReadyLocked(name) {
-		if err := m.initLocked(name, e); err != nil {
+		if stop, err := m.initLocked(name, e); err != nil {
 			// 只写诊断，不写 plugins.state.json：失败不能让「想开」被持久化成「关」，
 			// 否则下次启动就不再重试了。
 			i18n.Logf(m.lang(), "log.plugin.init_failed", "插件 %q 初始化失败，保持禁用: %v", name, err)
+			if stop != nil {
+				toStop = append(toStop, named[Stoppable]{name: name, impl: stop})
+			}
 		}
 	}
 	return nil
@@ -363,23 +369,36 @@ func (m *Manager) register(p Plugin, cfg PluginConfig, source string) error {
 //
 // 失败时把 enabled 置 false，但保留 wanted：这一次没起来不等于用户关了它，
 // 下一次启动还要重试。依赖造成的强制关闭不走这里（见 Resolve）。
-func (m *Manager) initLocked(name string, e *entry) error {
+//
+// 初始化后才发现工具名与别的插件冲突时也按初始化失败处理：插件保持禁用，不登记
+// 工具归属与脱敏能力；若它实现了 Stoppable，返回给调用方在锁外 Stop。
+func (m *Manager) initLocked(name string, e *entry) (Stoppable, error) {
 	if err := e.plugin.Init(m.initCtxFor(name), e.cfg); err != nil {
 		e.enabled = false
 		e.initError = err.Error()
 		m.saveDiagnosticsLocked()
-		return err
+		return nil, err
+	}
+	// Init 之后插件才可能提供工具，或按刚读到的配置构造脱敏实现；先校验工具名
+	// 归属，避免跨插件覆盖已登记的脱敏能力，再登记。
+	if err := m.refreshToolsLocked(name, e.plugin); err != nil {
+		e.enabled = false
+		e.inited = false
+		e.initError = err.Error()
+		m.saveDiagnosticsLocked()
+		var stop Stoppable
+		if s, ok := e.plugin.(Stoppable); ok {
+			stop = s
+		}
+		return stop, err
 	}
 	e.inited = true
 	e.gen++
-	// Init 之后插件才可能提供工具，或按刚读到的配置构造脱敏实现；只增改不删除，
-	// 停止前登记的能力仍保留。
-	m.refreshRedactorsLocked(name, e.plugin)
 	if e.initError != "" {
 		e.initError = ""
 		m.saveDiagnosticsLocked()
 	}
-	return nil
+	return nil, nil
 }
 
 // SetEnabled 运行时启用/禁用插件并持久化状态。启用时执行 Init，失败保持禁用。
@@ -403,9 +422,12 @@ func (m *Manager) SetEnabled(name string, on bool) error {
 		// 用户明确点了开：先记下意图，初始化失败也要留着，下一次启动继续试。
 		e.wanted = true
 		if !e.inited && !m.noInit {
-			if err := m.initLocked(name, e); err != nil {
+			if stop, err := m.initLocked(name, e); err != nil {
 				m.saveStateLocked()
 				m.mu.Unlock()
+				if stop != nil {
+					stop.Stop()
+				}
 				return fmt.Errorf("插件 %q 初始化失败: %w", name, err)
 			}
 		}
@@ -462,10 +484,12 @@ func (m *Manager) SetConfig(name string, cfg map[string]any) error {
 		return err
 	}
 
+	stopped := false
 	if s, ok := e.plugin.(Stoppable); ok && e.inited {
 		m.mu.Unlock()
 		s.Stop()
 		m.mu.Lock()
+		stopped = true
 	}
 
 	oldUser, oldCfg := e.userCfg, e.cfg
@@ -474,21 +498,30 @@ func (m *Manager) SetConfig(name string, cfg map[string]any) error {
 	if e.inited {
 		ictx := m.initCtxFor(name)
 		ictx.Reload = true // 运行中的配置热重载，插件没有真正被停用
-		if err := e.plugin.Init(ictx, e.cfg); err != nil {
+		reloadErr := e.plugin.Init(ictx, e.cfg)
+		if reloadErr == nil {
+			reloadErr = m.refreshToolsLocked(name, e.plugin)
+		}
+		if reloadErr != nil {
 			e.userCfg, e.cfg = oldUser, oldCfg
 			if rerr := e.plugin.Init(ictx, oldCfg); rerr == nil { // 尽力恢复旧配置下的状态
-				e.gen++
-				m.refreshRedactorsLocked(name, e.plugin)
+				if stopped {
+					// 真正停止后重建的实例换了一代，旧轮次不再回调它。
+					e.gen++
+				}
+				_ = m.refreshToolsLocked(name, e.plugin)
 			}
 			// 旧配置还在跑，但用户刚保存的那份没生效——Status 里要看得见。
-			e.initError = err.Error()
+			e.initError = reloadErr.Error()
 			m.saveDiagnosticsLocked()
 			m.mu.Unlock()
-			return fmt.Errorf("插件 %q 应用配置失败: %w", name, err)
+			return fmt.Errorf("插件 %q 应用配置失败: %w", name, reloadErr)
 		}
-		// 重载同样是一次新的运行实例：更新代数，并刷新可能随配置变化的脱敏实现。
-		e.gen++
-		m.refreshRedactorsLocked(name, e.plugin)
+		if stopped {
+			// 只有执行过 Stop 的插件才是停止后重建的新实例；未停止的热重载
+			// 保留运行状态，正在进行的轮次仍要收到收尾回调完成结算。
+			e.gen++
+		}
 		if e.initError != "" {
 			e.initError = ""
 			m.saveDiagnosticsLocked()
@@ -713,24 +746,62 @@ func (m *Manager) List() []Status {
 func (m *Manager) registerRedactorsLocked(name string, tools []Tool) {
 	lang := m.lang()
 	for _, t := range tools {
-		if r, ok := t.(ToolHistoryRedactor); ok {
-			m.redactors[t.Name()] = HistoryRedactor{plugin: name, lang: lang, impl: r}
+		r, ok := t.(ToolHistoryRedactor)
+		if !ok {
+			continue
 		}
+		tn := t.Name()
+		// 双保险：工具归属校验已经挡住跨插件重名，这里也不允许覆盖别的插件
+		// 已登记的脱敏能力。
+		if prev, exists := m.redactors[tn]; exists && prev.plugin != name {
+			continue
+		}
+		m.redactors[tn] = HistoryRedactor{plugin: name, lang: lang, impl: r}
 	}
 }
 
-// refreshRedactorsLocked 在 Init 成功后重新读取工具清单并登记脱敏能力：插件可能
-// 初始化后才提供工具，或按新配置构造脱敏策略。Tools() 的 panic 只记日志，既有
-// 登记保持不变。调用方须持 m.mu。
-func (m *Manager) refreshRedactorsLocked(name string, p Plugin) {
+// validateToolsLocked 校验工具名在插件之间唯一：同一插件可更新自己的工具，但
+// 不能占用别的插件已登记的工具名（否则 FindTool 与脱敏能力会指向不同插件）。
+func (m *Manager) validateToolsLocked(name string, tools []Tool) error {
+	seen := make(map[string]bool, len(tools))
+	for _, t := range tools {
+		tn := t.Name()
+		if seen[tn] {
+			return fmt.Errorf("插件 %q 重复提供工具 %q", name, tn)
+		}
+		seen[tn] = true
+		if owner, ok := m.toolOwners[tn]; ok && owner != name {
+			return fmt.Errorf("插件 %q 的工具 %q 与插件 %q 冲突", name, tn, owner)
+		}
+	}
+	return nil
+}
+
+// claimToolsLocked 记录工具名归属。调用方须先通过 validateToolsLocked。
+func (m *Manager) claimToolsLocked(name string, tools []Tool) {
+	for _, t := range tools {
+		m.toolOwners[t.Name()] = name
+	}
+}
+
+// refreshToolsLocked 在 Init 成功后重新读取工具清单：先校验工具名唯一性，再登记
+// 归属与脱敏能力。冲突时不改动任何既有登记；Tools() 的 panic 只记日志，清单按空
+// 处理，先前的登记保留。调用方须持 m.mu。
+func (m *Manager) refreshToolsLocked(name string, p Plugin) error {
 	var tools []Tool
 	safely(m.lang(), name, "Tools", func() { tools = p.Tools() })
+	if err := m.validateToolsLocked(name, tools); err != nil {
+		return err
+	}
+	m.claimToolsLocked(name, tools)
 	m.registerRedactorsLocked(name, tools)
+	return nil
 }
 
 // ToolRedactors 返回由 Manager 登记的全部工具历史脱敏能力（注册时登记，初始化与
 // 配置重载后更新，独立于插件此刻是否启用，也不依赖运行时 Tools() 的返回），工具名
-// 唯一由 Register 保证。能力包成 HistoryRedactor：绑定插件名与语言并统一隔离 panic。
+// 在注册、初始化与配置重载时都校验唯一。能力包成 HistoryRedactor：绑定插件名与
+// 语言并统一隔离 panic。
 //
 // 工具声明与执行仍受启用开关控制，但模型可能按已注入的提示调用一个刚被关掉的工具，
 // 或请求发出前插件已被关闭：落盘脱敏按已注册工具维护，不随开关时序变化。
