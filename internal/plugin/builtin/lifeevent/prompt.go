@@ -60,6 +60,8 @@ const toolSchemaZH = `{
 }`
 
 const toolResultZH = "已记下：%s。接下来按你的性格与处境决定怎么办；各更新一次就够，更新完不要再调用别的工具。"
+const toolRedactedArgZH = "（已记下）"
+const toolRedactedResultZH = "已记下这件事。接下来按你的性格与处境决定怎么办；各更新一次就够，更新完不要再调用别的工具。"
 const toolErrOnlyHeartbeatZH = "只有心跳轮次里才能记下刚刚发生的事"
 const toolErrEmptyZH = "没写清发生了什么：请用一两句话写出这件事"
 const toolErrNoEventZH = "这一轮没有刚刚发生的事可记"

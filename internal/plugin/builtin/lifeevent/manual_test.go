@@ -735,6 +735,136 @@ func TestReloadKeepsInflightEvent(t *testing.T) {
 	}
 }
 
+func TestRetryUpdatesReadScope(t *testing.T) {
+	start := time.Date(2026, 12, 8, 10, 0, 0, 0, time.Local)
+	h := newHarness(t, start, map[string]any{"chance": 100, "interval_minutes": 60})
+	narrow := plugin.Scope{Write: "a", Read: []string{"a"}}
+	wide := plugin.Scope{Write: "a", Read: []string{"a", "b"}}
+	at := h.due()
+	if block := h.heartbeatPrompt("s1", narrow); !strings.Contains(block, justHeaderZH) {
+		t.Fatalf("应当触发事件：%q", block)
+	}
+	// 第一次轮次（窄范围）失败后，重试这一轮的可读范围变宽了。
+	h.clk.Set(at.Add(5 * time.Minute))
+	if block := h.heartbeatPrompt("s1", wide); !strings.Contains(block, justHeaderZH) {
+		t.Fatalf("重试应当沿用同一件事：%q", block)
+	}
+	if _, err := h.record(h.heartbeatCtx("s1", wide), "only-from-b"); err != nil {
+		t.Fatal(err)
+	}
+	h.endHeartbeat("s1", wide, "", false)
+
+	// 正文是在宽范围里想定的，只读旧范围的轮次既看不到正文也领不到开口理由。
+	ctx := h.foregroundCtx("s2", narrow)
+	got, err := h.p.TurnPrompt(ctx, plugin.TurnEvent{SessionID: "s2", Scope: narrow})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(got, "only-from-b") {
+		t.Errorf("窄范围不该看到宽范围写入的正文：%q", got)
+	}
+	if cue.PendingFor(h.clk.Now(), func(c cue.Cue) bool { return c.VisibleTo(narrow) }) {
+		t.Error("窄范围不该领到从宽范围正文生成的开口理由")
+	}
+}
+
+func TestRetryObeysDeliveryConditions(t *testing.T) {
+	t.Run("night", func(t *testing.T) {
+		start := time.Date(2026, 12, 8, 22, 48, 0, 0, time.Local)
+		h := newHarness(t, start, map[string]any{"chance": 100, "interval_minutes": 60})
+		at := h.due()
+		if block := h.heartbeatPrompt("s1", plugin.Scope{}); !strings.Contains(block, justHeaderZH) {
+			t.Fatalf("应当触发事件：%q", block)
+		}
+		h.clk.Set(at.Add(5 * time.Minute)) // 23:03，已经过了静默时段
+		block := h.heartbeatPrompt("s1", plugin.Scope{})
+		h.endHeartbeat("s1", plugin.Scope{}, "ok", false)
+		if strings.Contains(block, justHeaderZH) {
+			t.Errorf("夜间重试不该注入事件：%q", block)
+		}
+		st := h.state()
+		if st.DayCount != 0 || len(st.Events) != 0 {
+			t.Fatalf("夜间重试不该计入事件：%+v", st)
+		}
+	})
+
+	t.Run("reduced cap", func(t *testing.T) {
+		start := time.Date(2026, 12, 8, 10, 0, 0, 0, time.Local)
+		h := newHarness(t, start, map[string]any{"chance": 100, "interval_minutes": 30, "daily_cap": 2})
+		h.event(plugin.Scope{}, "第一件")
+		at := h.due()
+		if block := h.heartbeatPrompt("s1", plugin.Scope{}); !strings.Contains(block, justHeaderZH) {
+			t.Fatalf("第二件应当触发：%q", block)
+		}
+		h.clk.Set(at.Add(time.Minute))
+		reload := h.ictx
+		reload.Reload = true
+		if err := h.p.Init(reload, map[string]any{"chance": 100, "interval_minutes": 30, "daily_cap": 1}); err != nil {
+			t.Fatal(err)
+		}
+		h.clk.Set(at.Add(5 * time.Minute))
+		block := h.heartbeatPrompt("s1", plugin.Scope{})
+		h.endHeartbeat("s1", plugin.Scope{}, "ok", false)
+		if strings.Contains(block, justHeaderZH) {
+			t.Errorf("当天已满上限后重试不该注入：%q", block)
+		}
+		st := h.state()
+		if st.DayCount != 1 || len(st.Events) != 1 {
+			t.Fatalf("上限为 1 时不该计入第二件：%+v", st)
+		}
+	})
+}
+
+func TestHotReloadKeepsCommittedStateBeforeSave(t *testing.T) {
+	start := time.Date(2026, 12, 8, 10, 0, 0, 0, time.Local)
+	h := newHarness(t, start, map[string]any{"chance": 100, "interval_minutes": 60})
+	h.due()
+	h.heartbeatPrompt("s1", plugin.Scope{})
+	if _, err := h.record(h.heartbeatCtx("s1", plugin.Scope{}), "刚提交的"); err != nil {
+		t.Fatal(err)
+	}
+
+	// 卡住保存：OnTurnEnd 已经更新内存、但落盘还排在锁上。此时保存配置触发
+	// 热重载，不能拿磁盘上的旧状态把刚才的提交盖掉。
+	h.p.saveMu.Lock()
+	done := make(chan struct{}, 2)
+	now := h.clk.Now()
+	go func() {
+		h.p.OnTurnEnd(context.Background(), plugin.TurnEndEvent{
+			SessionID: "s1", Origin: heartbeatOrigin, FinalText: "嗯", EndedAt: now,
+		})
+		done <- struct{}{}
+	}()
+	deadline := time.Now().Add(2 * time.Second)
+	for h.state().DayCount == 0 && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
+	if h.state().DayCount != 1 {
+		h.p.saveMu.Unlock()
+		t.Fatal("收尾没有先更新内存")
+	}
+	reload := h.ictx
+	reload.Reload = true
+	go func() {
+		if err := h.p.Init(reload, map[string]any{"chance": 100, "interval_minutes": 60, "daily_cap": 4}); err != nil {
+			t.Errorf("热重载失败: %v", err)
+		}
+		done <- struct{}{}
+	}()
+	// 给热重载留出走到读盘的时间：旧实现会在这里用磁盘上的旧状态覆盖内存。
+	deadline = time.Now().Add(150 * time.Millisecond)
+	for h.state().DayCount == 1 && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
+	h.p.saveMu.Unlock()
+	<-done
+	<-done
+	st := h.state()
+	if st.DayCount != 1 || len(st.Events) != 1 || st.Events[0].Text != "刚提交的" {
+		t.Fatalf("热重载丢失了还没落盘的提交：%+v", st)
+	}
+}
+
 func TestRecentEventsFilteredByReadScope(t *testing.T) {
 	start := time.Date(2026, 12, 8, 10, 0, 0, 0, time.Local)
 	h := newHarness(t, start, map[string]any{"chance": 100, "interval_minutes": 30})
@@ -785,7 +915,9 @@ func TestRecentEventsFilteredByReadScope(t *testing.T) {
 }
 
 func TestInitLoadsLegacyStateAndPushesPastSchedule(t *testing.T) {
-	now := time.Date(2026, 12, 8, 10, 0, 0, 0, time.Local)
+	// 与旧状态里的 +08:00 用同一个固定时区：测试不该随本机时区变化。
+	loc := time.FixedZone("CST", 8*60*60)
+	now := time.Date(2026, 12, 8, 10, 0, 0, 0, loc)
 	dir := t.TempDir()
 	legacy := `{
   "next_at": "2026-12-08T09:00:00+08:00",

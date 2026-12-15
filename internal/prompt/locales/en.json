@@ -1328,6 +1328,8 @@
   "prompt.life_event.tool.err.no_event": "There is nothing that just happened to record in this turn",
   "prompt.life_event.tool.err.only_heartbeat": "This can only be recorded during a heartbeat turn",
   "prompt.life_event.tool.result": "Noted: %s. Now decide by your own character and where you are what to do; one update each is enough, and once they are done do not call any other tool.",
+  "prompt.life_event.tool.redacted_arg": "(recorded)",
+  "prompt.life_event.tool.redacted_result": "Noted. Now decide by your own character and where you are what to do; one update each is enough, and once they are done do not call any other tool.",
   "prompt.life_event.tool.schema": "{\n\t\"type\": \"object\",\n\t\"properties\": {\n\t\t\"text\": {\"type\": \"string\", \"description\": \"The thing itself: who came to you, what they said, what they want; one or two sentences, only what happened, not how you react\"}\n\t},\n\t\"required\": [\"text\"]\n}",
   "prompt.life_event.just_header": "[Just Happened]"
 }

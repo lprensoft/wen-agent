@@ -1,6 +1,7 @@
 package agent
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -452,7 +453,7 @@ func (a *Agent) RunTurnWithMedia(ctx context.Context, sessionID, input string, i
 	return a.run(ctx, sessionID, input, images, files, func(Event) {})
 }
 
-func (a *Agent) run(ctx context.Context, sessionID, userInput string, images []llm.ImagePart, files []llm.FilePart, emit func(Event)) (string, error) {
+func (a *Agent) run(ctx context.Context, sessionID, userInput string, images []llm.ImagePart, files []llm.FilePart, emit func(Event)) (final string, runErr error) {
 	// 预算闸门放在最前面：连用户消息都不该落盘——一轮被拦下的对话在历史里留下
 	// 一条没有回复的消息，比直接说「到上限了」更让人困惑。模型链与设置都还没读，
 	// 这一条不花任何请求。轮次还没开始，被拦时发起方可以安全地回滚待办。
@@ -664,6 +665,26 @@ func (a *Agent) run(ctx context.Context, sessionID, userInput string, images []l
 	pinned = append(pinned, false)
 
 	var guard toolGuard
+	toolsRan := false
+	// 轮次从这里起已经落盘了本轮用户输入并注入过程序侧的状态块：失败时由插件观察
+	// 者决定怎样处置。ToolsRan 标明失败前是否已经执行过工具（可能改过外部世界），
+	// 入口被预算拦下与可见域否决都发生在此之前，不会走到这里。
+	defer func() {
+		if runErr == nil {
+			return
+		}
+		a.plugins.NotifyTurnAbort(ctx, plugin.TurnAbortEvent{
+			SessionID:   sessionID,
+			Origin:      origin,
+			Interactive: plugin.IsInteractive(ctx),
+			UserInput:   userInput,
+			HasMedia:    mediaSent,
+			ToolsRan:    toolsRan,
+			Err:         runErr,
+			StartedAt:   startedAt,
+			EndedAt:     clock.Now(ctx),
+		})
+	}()
 	// started 表示这一轮已经拿到过模型响应：工具在响应之后执行，于是中途被预算拦下
 	// 的轮次可能已经动过外部世界，发起方不能再把任务当作「没有发生」回滚。它同时是
 	// stream 里复查预算的前提：首次请求的检查点在前面落盘之前，那里被拦不会留下痕迹；
@@ -723,7 +744,10 @@ func (a *Agent) run(ctx context.Context, sessionID, userInput string, images []l
 		// 本轮已经发出去的图片挂在 assistant 消息上：只给界面看，不进模型上下文
 		media := pendingMedia
 		pendingMedia = nil
-		if err := a.appendMedia(ctx, sessionID, assistant, scope.Write, origin, media); err != nil {
+		// 落盘用脱敏后的副本：含只应在当轮出现的内容的工具只在当轮把原文给模型，
+		// 后续轮次从历史里读到的是替身。当轮内存里的 assistant 保持原文。
+		storedAssistant := a.redactStoredAssistant(ctx, assistant)
+		if err := a.appendMedia(ctx, sessionID, storedAssistant, scope.Write, origin, media); err != nil {
 			return "", err
 		}
 		msgs = append(msgs, assistant)
@@ -765,6 +789,7 @@ func (a *Agent) run(ctx context.Context, sessionID, userInput string, images []l
 			// 护栏先看一眼：重复的调用不执行，把「不要再提交」当场告诉模型
 			result := guard.check(a.opts.Lang, call)
 			if result == "" {
+				toolsRan = true
 				var done bool
 				result, done = a.execute(ctx, call)
 				if done {
@@ -775,8 +800,11 @@ func (a *Agent) run(ctx context.Context, sessionID, userInput string, images []l
 			}
 			emit(Event{Type: EventToolResult, ToolCallID: call.ID, ToolName: call.Name, ToolResult: result})
 
+			// 当轮给模型的是原文；写进会话历史的那一份按工具的历史脱敏能力处理。
 			toolMsg := llm.Message{Role: llm.RoleTool, Content: result, ToolCallID: call.ID}
-			if err := a.append(ctx, sessionID, toolMsg, scope.Write, origin); err != nil {
+			storedToolMsg := toolMsg
+			storedToolMsg.Content = a.redactToolResult(ctx, call, result)
+			if err := a.append(ctx, sessionID, storedToolMsg, scope.Write, origin); err != nil {
 				return "", err
 			}
 			msgs = append(msgs, toolMsg)
@@ -1230,6 +1258,57 @@ func (a *Agent) execute(ctx context.Context, call llm.ToolCall) (string, bool) {
 		result = "(empty output)"
 	}
 	return result, true
+}
+
+// redactStoredAssistant 返回写进会话历史的助手消息副本：实现了 ToolHistoryRedactor
+// 的工具调用参数会被换成不含正文的替身。参数一旦改写过，原始 ResponsesItems 就不能
+// 再原样回放——里面同样存着 function_call.arguments，会绕过这里的改写——因此连同
+// 来源一起清掉，后续由改写后的 ToolCalls 重建。没有工具需要脱敏时原样返回。
+func (a *Agent) redactStoredAssistant(ctx context.Context, m llm.Message) llm.Message {
+	if len(m.ToolCalls) == 0 {
+		return m
+	}
+	var masked []llm.ToolCall
+	for i, call := range m.ToolCalls {
+		tool, ok := a.plugins.FindTool(call.Name)
+		if !ok {
+			continue
+		}
+		red, ok := tool.(plugin.ToolHistoryRedactor)
+		if !ok {
+			continue
+		}
+		args := red.RedactHistoryArgs(ctx, call.Arguments)
+		if bytes.Equal(args, call.Arguments) {
+			continue
+		}
+		if masked == nil {
+			masked = make([]llm.ToolCall, len(m.ToolCalls))
+			copy(masked, m.ToolCalls)
+		}
+		masked[i].Arguments = args
+	}
+	if masked == nil {
+		return m
+	}
+	m.ToolCalls = masked
+	m.ResponsesItems = nil
+	m.ResponsesOrigin = ""
+	return m
+}
+
+// redactToolResult 返回写进会话历史的工具回执：实现了 ToolHistoryRedactor 的工具
+// 可以把其中的正文换成替身。当轮内存里的结果保持原文。
+func (a *Agent) redactToolResult(ctx context.Context, call llm.ToolCall, result string) string {
+	tool, ok := a.plugins.FindTool(call.Name)
+	if !ok {
+		return result
+	}
+	red, ok := tool.(plugin.ToolHistoryRedactor)
+	if !ok {
+		return result
+	}
+	return red.RedactHistoryResult(ctx, call.Arguments, result)
 }
 
 // append 落盘一条消息。tag 是本轮的可见域标签，一轮内的 user / assistant / tool

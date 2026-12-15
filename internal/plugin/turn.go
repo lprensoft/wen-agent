@@ -132,6 +132,31 @@ type TurnObserver interface {
 	OnTurnEnd(ctx context.Context, ev TurnEndEvent)
 }
 
+// TurnAbortEvent 描述一轮没有成功收尾的对话。
+//
+// 与 TurnEndEvent 分开：OnTurnEnd 只广播给真正走完的轮次（观察者据此记账），失败
+// 轮次则要区分「轮次已开始但还没执行过工具」与「已经执行过工具、可能改过外部
+// 世界」——后者不能当作没有发生，否则发起方重试会把同一件事再做一遍。
+type TurnAbortEvent struct {
+	SessionID   string
+	Origin      string // 发起方插件名；空串 = 前台界面
+	Interactive bool   // 本轮是否有真人在交互
+	UserInput   string
+	HasMedia    bool
+	// ToolsRan 表示这一轮在失败前已经执行过工具：可能已经改过外部世界。
+	ToolsRan  bool
+	Err       error // 失败原因；发起方可用 errors.Is / BudgetStoppedMidTurn 判断
+	StartedAt time.Time
+	EndedAt   time.Time
+}
+
+// TurnAbortObserver 是插件的可选能力：观察没有成功收尾的轮次。
+// 只在轮次已经开始（用户消息已落盘）之后失败时广播；入口预算拦截与可见域否决不算。
+// 实现必须快速返回——广播发生在轮次失败的同步路径上。
+type TurnAbortObserver interface {
+	OnTurnAbort(ctx context.Context, ev TurnAbortEvent)
+}
+
 // SessionIdleObserver 是插件的可选能力：观察会话轮次锁真正释放。
 //
 // OnTurnEnd 在轮次内部同步执行，此时 Run / RunTurn 仍持有该会话的轮次锁；

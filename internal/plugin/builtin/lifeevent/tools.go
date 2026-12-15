@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"strings"
 
 	"wen/internal/plugin"
 	"wen/internal/prompt"
@@ -58,6 +59,40 @@ func (t *recordTool) Execute(ctx context.Context, args json.RawMessage) (string,
 	}
 	inf.text = text
 	inf.recorded = true
+	// 正文是在这一轮的可读范围里想定的：重试时范围可能变宽，按实际写入的范围记，
+	// 否则只读旧范围的轮次也能看到这段从更宽范围得来的正文。
+	inf.ev.Read = cloneRead(plugin.ScopeFrom(ctx).Read)
 	p.mu.Unlock()
 	return prompt.Tf(lang, "prompt.life_event.tool.result", toolResultZH, text), nil
 }
+
+// RedactHistoryArgs 把落进会话历史的那一份调用参数换成不含正文的替身。
+// 事件正文该由 [最近发生的事] 按本轮可读域给出，不能靠历史里的工具参数绕过去。
+func (t *recordTool) RedactHistoryArgs(_ context.Context, _ json.RawMessage) json.RawMessage {
+	lang := t.p.langOf()
+	b, err := json.Marshal(map[string]string{
+		"text": prompt.T(lang, "prompt.life_event.tool.redacted_arg", toolRedactedArgZH),
+	})
+	if err != nil {
+		return json.RawMessage("{}")
+	}
+	return b
+}
+
+// RedactHistoryResult 把成功回执里的正文换成不含正文的版本；其它回执（错误、
+// 护栏拦下的提示）不含正文，原样保留。
+func (t *recordTool) RedactHistoryResult(_ context.Context, args json.RawMessage, result string) string {
+	var a struct {
+		Text string `json:"text"`
+	}
+	if err := json.Unmarshal(args, &a); err != nil {
+		return result
+	}
+	text := condense(a.Text)
+	if text == "" || !strings.Contains(result, text) {
+		return result
+	}
+	return prompt.T(t.p.langOf(), "prompt.life_event.tool.redacted_result", toolRedactedResultZH)
+}
+
+var _ plugin.ToolHistoryRedactor = (*recordTool)(nil)

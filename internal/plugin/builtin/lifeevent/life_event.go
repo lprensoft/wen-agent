@@ -115,6 +115,9 @@ type inflightEvent struct {
 	ev       Event
 	text     string
 	recorded bool
+	// active 表示本轮 TurnPrompt 确实把它注入给了模型。只有 active 的事件才在
+	// 轮次收尾时提交——一轮没带上事件的心跳不该把上一轮失败留下的记录顺手收尾。
+	active bool
 }
 
 // New 建一个生活事件插件。
@@ -176,6 +179,9 @@ func (p *Plugin) Init(ictx plugin.InitContext, cfg map[string]any) error {
 	}
 
 	p.mu.Lock()
+	// 同一状态目录的热重载接着内存里的最新状态：事件收尾可能已经更新内存、只是
+	// 落盘还排在保存锁上，磁盘上的旧值不能把这次提交盖掉。换目录或重新启用才读盘。
+	hot := ictx.Reload && p.base != "" && p.base == dir
 	p.lang = ictx.Lang
 	p.base = dir
 	p.clock = ictx.Clock
@@ -183,20 +189,23 @@ func (p *Plugin) Init(ictx plugin.InitContext, cfg map[string]any) error {
 	p.interval = time.Duration(plugin.CfgInt(cfg, "interval_minutes", defaultIntervalMinutes)) * time.Minute
 	p.chance = plugin.CfgInt(cfg, "chance", defaultChance)
 	p.dailyCap = plugin.CfgInt(cfg, "daily_cap", defaultDailyCap)
-	if p.inflight == nil || !ictx.Reload {
-		// 停用后重新启用：上一轮留下的内存记录不再可信（热重载则保留，运行中的
-		// 那一轮还靠它收尾）。
+	if p.inflight == nil || !hot {
+		// 停用后重新启用或换了状态目录：上一轮留下的内存记录不再可信（热重载则
+		// 保留，运行中的那一轮还靠它收尾）。
 		p.inflight = map[string]*inflightEvent{}
 	}
 	p.mu.Unlock()
 
-	p.loadState()
+	if !hot {
+		p.loadState()
+	}
 
-	// 启动缓冲：刚起来的那十分钟多半有人正要说话，那时不该有事件找上门。
+	// 启动缓冲：刚起来的那十分钟多半有人正要说话，那时不该有事件找上门。热重载
+	// 不是重新开始，不该把正在等的那一拍再往后推。
 	now := p.nowTime()
 	p.mu.Lock()
 	p.recoverCapLocked(now)
-	if p.st.NextAt.IsZero() || p.st.NextAt.Before(now) {
+	if !hot && (p.st.NextAt.IsZero() || p.st.NextAt.Before(now)) {
 		p.st.NextAt = now.Add(startupDelay)
 	}
 	p.mu.Unlock()
@@ -233,23 +242,16 @@ func (p *Plugin) TurnPrompt(ctx context.Context, ev plugin.TurnEvent) (string, e
 // heartbeatBlock 是心跳轮次里的判断。返回 true 表示这一轮要应对一件刚发生的事，
 // 返回的块交给模型；返回 false 表示这一轮没有事件，由调用方退到最近发生的事。
 //
-// 成功只在轮次收尾（OnTurnEnd）时落盘：轮次失败、被预算拦下或没有收尾，这件事
-// 就没有发生，下一拍按当时的状态重新判断；收尾前旧事留着，避免重复生成。
+// 成功在轮次收尾（OnTurnEnd）时落盘；失败时看这一轮有没有执行过工具：还没执行过
+// 工具就连事情都没发生，下一拍按当时的状态重新判断；已经执行过工具的失败由
+// OnTurnAbort 照样收尾，避免下一拍把同一件事再做一遍。收尾前旧事留着，避免重复生成。
 func (p *Plugin) heartbeatBlock(ev plugin.TurnEvent, now time.Time, sessions plugin.SessionQuery) (string, bool) {
-	// 先看这一轮是不是在接一件没收尾的事。同一会话、范围盖得住就沿用原来的性质，
-	// 不重复掷骰、也不换一件——那一轮模型已经看见过它。
 	p.mu.Lock()
 	p.pruneInflightLocked(now, ev.SessionID)
+	// 这一轮还没有确认投递：OnTurnEnd 只提交确实注入过的那一轮，避免一轮没带上
+	// 事件的心跳把上次失败留下的记录顺手收尾。下面所有不注入的分支都保持 false。
 	if inf := p.inflight[ev.SessionID]; inf != nil {
-		if inf.ev.Domain == ev.Scope.Write && ev.Scope.CoversRead(inf.ev.Read) {
-			e, lang := inf.ev, p.lang
-			// 上一轮模型可能已经记下经过，却在别的环节失败了：这一轮重新给出一整块
-			// 判据，记过的文本留着，也允许它再记一次（工具按「这一轮还没记」判断）。
-			inf.recorded = false
-			p.mu.Unlock()
-			return eventBlock(lang, e), true
-		}
-		delete(p.inflight, ev.SessionID)
+		inf.active = false
 	}
 	changed := p.recoverCapLocked(now)
 	waiting := now.Before(p.st.NextAt)
@@ -263,6 +265,8 @@ func (p *Plugin) heartbeatBlock(ev plugin.TurnEvent, now time.Time, sessions plu
 
 	// 「现在方不方便」与插件状态无关：夜里不发生，忙着不谈，正在跟人说话也别把她
 	// 叫走。不满足时不动状态——下一拍心跳再判断，条件过去了就自然接上。
+	// 重试一件没收尾的事也要走一遍这些条件：不能因为上一轮留下了 inflight 就
+	// 绕过夜间静默、忙碌与每日上限。
 	if !canDeliverNow(now, sessions) {
 		return "", false
 	}
@@ -270,12 +274,28 @@ func (p *Plugin) heartbeatBlock(ev plugin.TurnEvent, now time.Time, sessions plu
 	p.mu.Lock()
 	// 从这里起的结果都要落盘：上限已满、概率未中、以及定下一件事。
 	if p.st.dayCount(now) >= p.dailyCap {
+		// 当天没有名额了：没收尾的那件事今天不会再发生，丢掉它，按上限排到次日。
+		delete(p.inflight, ev.SessionID)
 		p.st.LastCheck = now
 		p.st.NextAt = windowStartOf(now.AddDate(0, 0, 1))
 		p.st.WaitForDailyCap = true
 		p.mu.Unlock()
 		p.saveState()
 		return "", false
+	}
+	// 先看这一轮是不是在接一件没收尾的事。同一会话、范围盖得住就沿用原来的性质，
+	// 不重复掷骰、也不换一件——那一轮模型已经看见过它。
+	if inf := p.inflight[ev.SessionID]; inf != nil {
+		if inf.ev.Domain == ev.Scope.Write && ev.Scope.CoversRead(inf.ev.Read) {
+			inf.active = true
+			// 上一轮模型可能已经记下经过，却在别的环节失败了：这一轮重新给出一整块
+			// 判据，记过的文本留着，也允许它再记一次（工具按「这一轮还没记」判断）。
+			inf.recorded = false
+			e, lang := inf.ev, p.lang
+			p.mu.Unlock()
+			return eventBlock(lang, e), true
+		}
+		delete(p.inflight, ev.SessionID)
 	}
 	last := p.st.LastCheck
 	if roll01(rollSeed(now, last, "chance")) >= float64(p.chance)/100 {
@@ -298,7 +318,7 @@ func (p *Plugin) heartbeatBlock(ev plugin.TurnEvent, now time.Time, sessions plu
 	if p.inflight == nil {
 		p.inflight = map[string]*inflightEvent{}
 	}
-	p.inflight[ev.SessionID] = &inflightEvent{ev: e}
+	p.inflight[ev.SessionID] = &inflightEvent{ev: e, active: true}
 	lang := p.lang
 	p.mu.Unlock()
 	return eventBlock(lang, e), true
@@ -317,14 +337,36 @@ func (p *Plugin) OnTurnEnd(ctx context.Context, ev plugin.TurnEndEvent) {
 	if now.IsZero() {
 		now = clock.NowOr(ctx, p.nowTime)
 	}
+	p.finishEvent(ev.SessionID, now, ev.FinalText, ev.HasMedia)
+}
 
+// OnTurnAbort 处理心跳轮次中途失败：只有已经执行过工具的失败才算这件事已经发生。
+// 工具可能已经更新过人物、日程，重试会把同一件事再做一遍；记下这一件并推进排期，
+// 不再让下一拍重新要求模型记录和应对。还没执行过工具的失败保持未收尾，下一拍接着试。
+func (p *Plugin) OnTurnAbort(ctx context.Context, ev plugin.TurnAbortEvent) {
+	if ev.Origin != heartbeatOrigin || !ev.ToolsRan {
+		return
+	}
+	now := ev.EndedAt
+	if now.IsZero() {
+		now = clock.NowOr(ctx, p.nowTime)
+	}
+	p.finishEvent(ev.SessionID, now, "", ev.HasMedia)
+}
+
+// finishEvent 收尾这一轮确实注入过的未收尾事件：落盘、占掉当天的名额并推进下一次
+// 的排期；没有主动说出口（空回复且没发图）时投一条开口理由，让下一拍心跳有机会
+// 提它。
+//
+// 本方法在轮次收尾的同步路径上被调用，必须快速返回。
+func (p *Plugin) finishEvent(sessionID string, now time.Time, finalText string, hasMedia bool) {
 	p.mu.Lock()
-	inf := p.inflight[ev.SessionID]
-	if inf == nil {
+	inf := p.inflight[sessionID]
+	if inf == nil || !inf.active {
 		p.mu.Unlock()
 		return
 	}
-	delete(p.inflight, ev.SessionID)
+	delete(p.inflight, sessionID)
 	e := inf.ev
 	e.Text = inf.text
 	if e.Text == "" {
@@ -350,7 +392,7 @@ func (p *Plugin) OnTurnEnd(ctx context.Context, ev plugin.TurnEndEvent) {
 	p.mu.Unlock()
 	p.saveState()
 
-	if strings.TrimSpace(ev.FinalText) == "" && !ev.HasMedia {
+	if strings.TrimSpace(finalText) == "" && !hasMedia {
 		p.postCue(now, e)
 	}
 }
@@ -559,7 +601,8 @@ func condense(s string) string {
 }
 
 var (
-	_ plugin.TurnPrompter   = (*Plugin)(nil)
-	_ plugin.TurnObserver   = (*Plugin)(nil)
-	_ plugin.StatusReporter = (*Plugin)(nil)
+	_ plugin.TurnPrompter      = (*Plugin)(nil)
+	_ plugin.TurnObserver      = (*Plugin)(nil)
+	_ plugin.TurnAbortObserver = (*Plugin)(nil)
+	_ plugin.StatusReporter    = (*Plugin)(nil)
 )

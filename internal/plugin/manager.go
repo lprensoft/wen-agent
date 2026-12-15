@@ -871,6 +871,14 @@ func (m *Manager) NotifyTurnEnd(ctx context.Context, ev TurnEndEvent) {
 	}
 }
 
+// NotifyTurnAbort 在一轮对话失败结束后广播给所有实现 TurnAbortObserver 的启用插件。
+// 广播发生在轮次失败的同步路径上，实现须快速返回。
+func (m *Manager) NotifyTurnAbort(ctx context.Context, ev TurnAbortEvent) {
+	for _, e := range enabledAs[TurnAbortObserver](m) {
+		safely(m.lang(), e.name, "OnTurnAbort", func() { e.impl.OnTurnAbort(ctx, ev) })
+	}
+}
+
 // NotifySessionIdle 在会话轮次锁真正释放之后广播给所有实现 SessionIdleObserver
 // 的启用插件。调用点必须在 Unlock 之后；OnTurnEnd 仍在锁内。
 func (m *Manager) NotifySessionIdle(ctx context.Context, sessionID string) {

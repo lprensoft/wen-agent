@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -156,5 +157,109 @@ func TestBudgetBlocksLifeEventOnHeartbeatTurn(t *testing.T) {
 	}
 	if !st.NextAt.Equal(start.Add(10 * time.Minute)) {
 		t.Fatalf("被拦下的心跳不该推进排期：NextAt = %v", st.NextAt)
+	}
+}
+
+// 记录工具的参数与回执不能把事件正文留在会话历史里：换到范围更窄的人格后，
+// [最近发生的事] 已经过滤，模型却仍能从历史工具调用里读到全文。
+func TestLifeEventTextRedactedFromToolHistory(t *testing.T) {
+	start := time.Date(2026, 12, 8, 10, 0, 0, 0, time.UTC)
+	clk := clock.NewManual(start)
+	ctx := clock.With(context.Background(), clk)
+	model := &mockProvider{turns: []mockTurn{
+		{content: "hello"},
+		{toolCalls: []llm.ToolCall{{ID: "c1", Name: "record_life_event", Arguments: []byte(`{"text":"DETAIL_X"}`)}}},
+		{content: ""},
+		{content: "hi"},
+	}}
+	ag, hb, _, sid := newLifeAgent(t, model, clk, t.TempDir(), usage.DefaultSettings(), 0)
+	if _, err := ag.RunTurn(plugin.WithInteractive(ctx), sid, "hello"); err != nil {
+		t.Fatal(err)
+	}
+	clk.Set(start.Add(30 * time.Minute))
+	if _, err := hb.runTurn(plugin.WithEphemeralInput(ctx), sid, "hb"); err != nil {
+		t.Fatal(err)
+	}
+
+	// 落进会话历史的那一份本身就不能带正文。
+	_, history, err := ag.store.Get(sid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, m := range history {
+		if strings.Contains(m.Content, "DETAIL_X") {
+			t.Errorf("历史消息 %s 带着正文：%q", m.Role, m.Content)
+		}
+		for _, c := range m.ToolCalls {
+			if strings.Contains(string(c.Arguments), "DETAIL_X") {
+				t.Errorf("历史调用 %s 带着正文：%s", c.Name, c.Arguments)
+			}
+		}
+	}
+
+	// 换成只读另一个域的人格继续对话：发给模型的整份上下文都不该出现正文。
+	if err := ag.plugins.Register(&scopePlugin{name: "test_scope", scope: plugin.Scope{Write: "outer", Read: []string{"outer"}}}, plugin.PluginConfig{Enabled: true}); err != nil {
+		t.Fatal(err)
+	}
+	clk.Set(start.Add(35 * time.Minute))
+	if _, err := ag.RunTurn(plugin.WithInteractive(ctx), sid, "hi"); err != nil {
+		t.Fatal(err)
+	}
+	msgs := model.reqs[len(model.reqs)-1].Messages
+	for _, m := range msgs {
+		if strings.Contains(m.Content, "DETAIL_X") {
+			t.Errorf("正文经 %s 漏进上下文：%s", m.Role, m.Content)
+		}
+		for _, c := range m.ToolCalls {
+			if strings.Contains(string(c.Arguments), "DETAIL_X") {
+				t.Errorf("正文经 %s 漏进上下文：%s", c.Name, c.Arguments)
+			}
+		}
+	}
+}
+
+// 心跳轮次已经执行过工具后预算耗尽：事情算发生过，下一拍不再要求模型记录与应对
+// 同一件事，否则额度恢复后人物、日程会被重复更新。
+func TestMidTurnBudgetStopCommitsLifeEvent(t *testing.T) {
+	start := time.Date(2026, 12, 8, 10, 0, 0, 0, time.UTC)
+	clk := clock.NewManual(start)
+	ctx := plugin.WithEphemeralInput(clock.With(context.Background(), clk))
+	model := &mockProvider{turns: []mockTurn{
+		{
+			toolCalls: []llm.ToolCall{
+				{ID: "c1", Name: "record_life_event", Arguments: []byte(`{"text":"DETAIL_X"}`)},
+				{ID: "c2", Name: "echo", Arguments: []byte(`{"text":"writes"}`)},
+			},
+			usage: &llm.Usage{PromptTokens: 1},
+		},
+		{content: "ok"},
+	}}
+	ag, hb, life, sid := newLifeAgent(t, model, clk, t.TempDir(), budgetSettings(10, usage.OverSkipBackground), 9)
+	var hits int32
+	if err := ag.plugins.Register(countPlugin{hits: &hits}, plugin.PluginConfig{Enabled: true}); err != nil {
+		t.Fatal(err)
+	}
+	clk.Set(start.Add(30 * time.Minute))
+	if _, err := hb.runTurn(ctx, sid, "hb"); !plugin.BudgetStoppedMidTurn(err) {
+		t.Fatalf("应当在中途被预算拦下，实际 %v", err)
+	}
+	if got := atomic.LoadInt32(&hits); got != 1 {
+		t.Fatalf("预算停下前工具应当执行过一次，实际 %d 次", got)
+	}
+	lines := life.StatusLines("zh")
+	if len(lines) != 1 || !strings.Contains(lines[0], "今天 1 件事") {
+		t.Fatalf("已经执行过工具的失败也应当计入事件：%v", lines)
+	}
+	ag.SetUsageBudget(nil)
+	clk.Set(start.Add(35 * time.Minute))
+	if _, err := hb.runTurn(ctx, sid, "hb"); err != nil {
+		t.Fatalf("恢复预算后的心跳失败: %v", err)
+	}
+	msgs := model.reqs[len(model.reqs)-1].Messages
+	if strings.Contains(msgs[len(msgs)-1].Content, "[刚刚发生的事]") {
+		t.Error("已经执行过工具后预算停下，下一拍不该再要求记录与应对同一件事")
+	}
+	if got := atomic.LoadInt32(&hits); got != 1 {
+		t.Fatalf("同一件事的工具不该重复执行，echo 执行了 %d 次", got)
 	}
 }
