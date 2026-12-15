@@ -736,3 +736,105 @@ func TestConcurrentReloadOfDependentPlugins(t *testing.T) {
 		assertBothActive(t, m, "memory", "growth")
 	})
 }
+
+// plainDepConfig 是非 Stoppable、声明依赖且可配置的测试插件：停用后仍保留
+// inited=true，用于验证停用状态下的配置保存行为。
+type plainDepConfig struct {
+	fakePlugin
+	requires  []string
+	initCalls int
+	chance    int
+}
+
+func (p *plainDepConfig) ConfigFields() []ConfigField {
+	return []ConfigField{{
+		Key: "chance", Label: "chance", Type: FieldInt, Default: 50,
+		Min: IntPtr(5), Max: IntPtr(100),
+	}}
+}
+
+func (p *plainDepConfig) Requires() []string { return p.requires }
+
+func (p *plainDepConfig) Init(_ InitContext, cfg map[string]any) error {
+	p.initCalls++
+	p.chance = CfgInt(cfg, "chance", 50)
+	p.inited = true
+	return nil
+}
+
+func TestSetConfigAllowedOnDisabledNonStoppablePlugin(t *testing.T) {
+	t.Run("runtime_disabled", func(t *testing.T) {
+		statePath := filepath.Join(t.TempDir(), "plugins.state.json")
+		m := NewManager(InitContext{}, statePath)
+		people := &fakePlugin{name: "people"}
+		life := &plainDepConfig{fakePlugin: fakePlugin{name: "life"}, requires: []string{"people"}}
+		for _, p := range []Plugin{people, life} {
+			if err := m.Register(p, PluginConfig{Enabled: true}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if life.initCalls != 1 || life.chance != 50 {
+			t.Fatalf("init state wrong: calls=%d chance=%d", life.initCalls, life.chance)
+		}
+		if err := m.SetEnabled("life", false); err != nil {
+			t.Fatal(err)
+		}
+		if st := statusOf(m, "life"); st.Enabled || !st.Inited {
+			t.Fatalf("non-stoppable plugin should stay inited when disabled: %+v", st)
+		}
+		if err := m.SetEnabled("people", false); err != nil {
+			t.Fatal(err)
+		}
+		if err := m.SetConfig("life", map[string]any{"chance": 97}); err != nil {
+			t.Fatalf("disabled plugin config save should not require enabled dependency: %v", err)
+		}
+		if life.chance != 97 || life.initCalls != 2 {
+			t.Errorf("new config not applied to plugin: chance=%d calls=%d", life.chance, life.initCalls)
+		}
+		if got := CfgInt(m.loadState()["life"].Config, "chance", 50); got != 97 {
+			t.Errorf("saved chance = %d, want 97", got)
+		}
+		if err := m.SetEnabled("people", true); err != nil {
+			t.Fatal(err)
+		}
+		if err := m.SetEnabled("life", true); err != nil {
+			t.Fatal(err)
+		}
+		if st := statusOf(m, "life"); !st.Enabled || !st.Inited {
+			t.Errorf("life should be active after re-enable: %+v", st)
+		}
+		if life.chance != 97 {
+			t.Errorf("re-enabled plugin chance = %d, want 97", life.chance)
+		}
+	})
+
+	t.Run("startup_disabled", func(t *testing.T) {
+		statePath := filepath.Join(t.TempDir(), "plugins.state.json")
+		m := NewManager(InitContext{}, statePath)
+		people := &fakePlugin{name: "people"}
+		life := &plainDepConfig{fakePlugin: fakePlugin{name: "life"}, requires: []string{"people"}}
+		for _, p := range []Plugin{people, life} {
+			if err := m.Register(p, PluginConfig{Enabled: false}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := m.SetConfig("life", map[string]any{"chance": 97}); err != nil {
+			t.Fatalf("disabled startup plugin config save failed: %v", err)
+		}
+		if life.initCalls != 0 {
+			t.Errorf("config save on uninitialized plugin called Init %d times", life.initCalls)
+		}
+		if got := CfgInt(m.loadState()["life"].Config, "chance", 50); got != 97 {
+			t.Errorf("saved chance = %d, want 97", got)
+		}
+		if err := m.SetEnabled("people", true); err != nil {
+			t.Fatal(err)
+		}
+		if err := m.SetEnabled("life", true); err != nil {
+			t.Fatal(err)
+		}
+		if life.chance != 97 || life.initCalls != 1 {
+			t.Errorf("re-enabled plugin did not apply latest config: chance=%d calls=%d", life.chance, life.initCalls)
+		}
+	})
+}

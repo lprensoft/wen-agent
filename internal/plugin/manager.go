@@ -599,6 +599,9 @@ func (m *Manager) SetConfig(name string, cfg map[string]any) error {
 	}
 
 	oldUser, oldCfg := e.userCfg, e.cfg
+	// 未实现 Stoppable 的插件停用后仍保留 inited，保存配置时只更新其配置，
+	// 不做运行时依赖复核：已停用插件的配置保存不应受当前依赖状态阻塞。
+	wasEnabled := e.enabled
 	stopped := false
 	if s, ok := e.plugin.(Stoppable); ok {
 		// 锁外 Stop 前先把实例移出可调用范围、暂停同一插件的生命周期操作，
@@ -635,24 +638,28 @@ func (m *Manager) SetConfig(name string, cfg map[string]any) error {
 			return fmt.Errorf("插件 %q 应用配置失败: 停止插件失败: %w", name, stopErr)
 		}
 		// Stop 窗口里依赖可能已失效，重新初始化前复核依赖（其它依赖的配置
-		// 重载只是暂时暂停，不算失效）。
+		// 重载只是暂时暂停，不算失效）。只在插件仍处于启用状态时做运行时复核。
+		if wasEnabled {
+			if depErr := m.checkReloadEnableLocked(name); depErr != nil {
+				e.enabled = false
+				e.inited = false
+				e.suspended = false
+				e.reloading = false
+				e.forcedOff = true
+				e.initError = depErr.Error()
+				m.saveDiagnosticsLocked()
+				depStops := m.forceOffDependentsLocked(name)
+				m.mu.Unlock()
+				m.stopSuspended(depStops)
+				return fmt.Errorf("插件 %q 应用配置失败: %w", name, depErr)
+			}
+		}
+	} else if wasEnabled {
+		// 未停止过的启用插件旧实例仍在运行：依赖真正失效时不应用新配置。
 		if depErr := m.checkReloadEnableLocked(name); depErr != nil {
-			e.enabled = false
-			e.inited = false
-			e.suspended = false
-			e.reloading = false
-			e.forcedOff = true
-			e.initError = depErr.Error()
-			m.saveDiagnosticsLocked()
-			depStops := m.forceOffDependentsLocked(name)
 			m.mu.Unlock()
-			m.stopSuspended(depStops)
 			return fmt.Errorf("插件 %q 应用配置失败: %w", name, depErr)
 		}
-	} else if depErr := m.checkReloadEnableLocked(name); depErr != nil {
-		// 未停止过的插件旧实例仍在运行：依赖真正失效时不应用新配置。
-		m.mu.Unlock()
-		return fmt.Errorf("插件 %q 应用配置失败: %w", name, depErr)
 	}
 
 	e.userCfg = next
@@ -712,7 +719,7 @@ func (m *Manager) SetConfig(name string, cfg map[string]any) error {
 		m.stopSuspended(depStops)
 		return fmt.Errorf("插件 %q 应用配置失败: %w", name, reloadErr)
 	}
-	if stopped {
+	if stopped && wasEnabled {
 		// 冲突实例的 Stop 窗口里依赖也可能失效：恢复旧配置前复核（其它依赖的
 		// 配置重载只是暂时暂停，不算失效）。
 		if depErr := m.checkReloadEnableLocked(name); depErr != nil {
