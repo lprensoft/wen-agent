@@ -179,3 +179,181 @@ func TestToolHistoryRedactionSurvivesToolListRelease(t *testing.T) {
 		}
 	}
 }
+
+// endAction705 在成功收尾时执行一个动作，用于在中途重启或重载后面的插件。
+type endAction705 struct {
+	depStub
+	act func()
+}
+
+func (p endAction705) OnTurnEnd(context.Context, plugin.TurnEndEvent) { p.act() }
+
+// TestTurnEndSkipsRestartedObserver 验证参与本轮的生命周期实例被停止、重新启用或
+// 配置重载后，旧轮次不会再回调它，避免把已结算结果写进新实例。
+func TestTurnEndSkipsRestartedObserver(t *testing.T) {
+	for _, path := range []string{"before_notify", "during_notify", "reload_during_notify"} {
+		t.Run(path, func(t *testing.T) {
+			dir := t.TempDir()
+			m := plugin.NewManager(plugin.InitContext{ManualTime: true}, "", plugin.WithStateDir(dir))
+			restart := func() {
+				if err := m.SetEnabled("growth", false); err != nil {
+					t.Fatal(err)
+				}
+				if err := m.SetEnabled("growth", true); err != nil {
+					t.Fatal(err)
+				}
+			}
+			first := endAction705{depStub: depStub{name: "first"}, act: func() {
+				if path == "during_notify" {
+					restart()
+				}
+				if path == "reload_during_notify" {
+					if err := m.SetConfig("growth", map[string]any{"max_details": 8}); err != nil {
+						t.Fatal(err)
+					}
+				}
+			}}
+			for _, p := range []plugin.Plugin{depStub{name: "roleplay"}, depStub{name: "memory"}, first, growth.New()} {
+				if err := m.Register(p, plugin.PluginConfig{Enabled: true}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			m.Resolve()
+			t.Cleanup(m.StopAll)
+			ctx := m.WithTurnScope(context.Background())
+			m.TurnPrompts(ctx, plugin.TurnEvent{SessionID: "s"})
+			if path == "before_notify" {
+				restart()
+			}
+			m.NotifyTurnEnd(ctx, plugin.TurnEndEvent{SessionID: "s", Interactive: true})
+			st, err := growth.NewStore("zh", filepath.Join(dir, "growth", "growth")).Load()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if st.Dirty || st.LastReflect != "" {
+				t.Errorf("old turn wrote into new growth instance: dirty=%v lastReflect=%q", st.Dirty, st.LastReflect)
+			}
+		})
+	}
+}
+
+// toggleMaskTool705 的脱敏策略随插件初始化时读到的配置变化。
+type toggleMaskTool705 struct {
+	echoTool
+	mask bool
+}
+
+func (t toggleMaskTool705) RedactHistoryArgs(_ context.Context, b json.RawMessage) json.RawMessage {
+	if t.mask {
+		return []byte("{}")
+	}
+	return b
+}
+
+func (t toggleMaskTool705) RedactHistoryResult(_ context.Context, _ json.RawMessage, s string) string {
+	if t.mask {
+		return "masked"
+	}
+	return s
+}
+
+// dynamicMask705 在初始化前不提供工具，或按初始化时的配置决定是否脱敏。
+type dynamicMask705 struct {
+	echoPlugin
+	mode  string
+	ready bool
+}
+
+func (p *dynamicMask705) Init(plugin.InitContext, map[string]any) error {
+	p.ready = true
+	return nil
+}
+
+func (p *dynamicMask705) Tools() []plugin.Tool {
+	if p.mode == "late" && !p.ready {
+		return nil
+	}
+	return []plugin.Tool{toggleMaskTool705{mask: p.ready}}
+}
+
+func TestToolHistoryRedactionRefreshedOnInit(t *testing.T) {
+	for _, mode := range []string{"late", "same_name"} {
+		t.Run(mode, func(t *testing.T) {
+			p := &dynamicMask705{mode: mode}
+			mgr := newTestManager(t, p)
+			store, id := newTestSession(t)
+			model := &streamHookProvider{mockProvider: &mockProvider{turns: []mockTurn{
+				{toolCalls: []llm.ToolCall{{Name: "echo", ID: "test", Arguments: []byte("{\"text\":\"DETAIL_X\"}")}}}, {content: "done"},
+			}}}
+			model.hook = func(i int, req llm.ChatRequest) {
+				if i == 0 && (len(req.Tools) != 1 || req.Tools[0].Name != "echo") {
+					t.Fatal("not declared")
+				}
+				if i == 1 {
+					b, _ := json.Marshal(req)
+					if !strings.Contains(string(b), "echo: DETAIL_X") {
+						t.Fatal("not executed")
+					}
+				}
+			}
+			a := New(model, mgr, store, Options{Model: "primary", MaxTurns: 3})
+			if _, err := a.RunTurn(context.Background(), id, "hi"); err != nil {
+				t.Fatal(err)
+			}
+			_, history, err := store.Get(id)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, msg := range history {
+				for _, c := range msg.ToolCalls {
+					if strings.Contains(string(c.Arguments), "DETAIL_X") {
+						t.Error("stored args:", string(c.Arguments))
+					}
+				}
+				if strings.Contains(msg.Content, "DETAIL_X") {
+					t.Error("stored result:", msg.Content)
+				}
+			}
+		})
+	}
+}
+
+// reloadMaskPlugin705 的脱敏策略在配置重载后更新。
+type reloadMaskPlugin705 struct {
+	echoPlugin
+	mask bool
+}
+
+func (p *reloadMaskPlugin705) Init(_ plugin.InitContext, cfg map[string]any) error {
+	mask, _ := cfg["mask"].(bool)
+	p.mask = mask
+	return nil
+}
+
+func (p *reloadMaskPlugin705) ConfigFields() []plugin.ConfigField {
+	return []plugin.ConfigField{{Key: "mask", Label: "mask", Type: "bool", Default: false}}
+}
+
+func (p *reloadMaskPlugin705) Tools() []plugin.Tool {
+	return []plugin.Tool{toggleMaskTool705{mask: p.mask}}
+}
+
+func TestToolHistoryRedactionRefreshedOnReload(t *testing.T) {
+	p := &reloadMaskPlugin705{}
+	mgr := newTestManager(t, p)
+	args := []byte("{\"text\":\"DETAIL_X\"}")
+	red := mgr.ToolRedactors()["echo"]
+	if got := red.RedactResult(context.Background(), args, "DETAIL_X"); got != "DETAIL_X" {
+		t.Fatalf("unexpected initial redaction: %q", got)
+	}
+	if err := mgr.SetConfig(p.Name(), map[string]any{"mask": true}); err != nil {
+		t.Fatal(err)
+	}
+	red = mgr.ToolRedactors()["echo"]
+	if got := red.RedactArgs(context.Background(), args); string(got) != "{}" {
+		t.Errorf("args after reload = %s, want {}", got)
+	}
+	if got := red.RedactResult(context.Background(), args, "DETAIL_X"); got != "masked" {
+		t.Errorf("result after reload = %q, want masked", got)
+	}
+}

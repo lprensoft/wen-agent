@@ -15,9 +15,9 @@ const historyRedactedZH = "（工具结果已脱敏）"
 // HistoryRedactor 是 ToolHistoryRedactor 的受保护快照：构造时绑上插件名与语言，
 // 调用时统一走 safelyErr 隔离 panic，失败时返回安全占位而不是原文。
 //
-// 脱敏能力在 Register 时登记并由 Manager 持有，独立于插件此刻是否启用：工具声明
-// 与执行仍受开关控制，但已经发出的提示可能让模型调用一个刚被关掉工具，落盘前仍
-// 按工具声明的脱敏能力处理。
+// 脱敏能力在 Register 时登记、由 Manager 持有并在初始化与配置重载后刷新，独立于
+// 插件此刻是否启用：工具声明与执行仍受开关控制，但已经发出的提示可能让模型调用
+// 一个刚被关掉工具，落盘前仍按工具声明的脱敏能力处理。
 type HistoryRedactor struct {
 	plugin string
 	lang   string

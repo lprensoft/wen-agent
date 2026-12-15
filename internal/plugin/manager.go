@@ -315,12 +315,9 @@ func (m *Manager) register(p Plugin, cfg PluginConfig, source string) error {
 	}
 
 	// 脱敏能力在注册时随工具名一起登记，由 Manager 持有：插件 Stop 后释放工具清单
-	// 也不影响已经声明给模型的工具继续脱敏。工具声明与执行仍按启用状态实时取。
-	for _, t := range tools {
-		if r, ok := t.(ToolHistoryRedactor); ok {
-			m.redactors[t.Name()] = HistoryRedactor{plugin: name, lang: m.lang(), impl: r}
-		}
-	}
+	// 也不影响已经声明给模型的工具继续脱敏。初始化与配置重载后还会再刷新一次，
+	// 覆盖初始化后才提供工具或脱敏依赖配置的情况。工具声明与执行仍按启用状态实时取。
+	m.registerRedactorsLocked(name, tools)
 
 	e := &entry{plugin: p, source: source, baseCfg: cfg.Config, wanted: cfg.Enabled, enabled: cfg.Enabled}
 	// 上一次进程留下的失败原因先挂上，等这次 Init 的结果决定留还是清。
@@ -375,6 +372,9 @@ func (m *Manager) initLocked(name string, e *entry) error {
 	}
 	e.inited = true
 	e.gen++
+	// Init 之后插件才可能提供工具，或按刚读到的配置构造脱敏实现；只增改不删除，
+	// 停止前登记的能力仍保留。
+	m.refreshRedactorsLocked(name, e.plugin)
 	if e.initError != "" {
 		e.initError = ""
 		m.saveDiagnosticsLocked()
@@ -476,13 +476,19 @@ func (m *Manager) SetConfig(name string, cfg map[string]any) error {
 		ictx.Reload = true // 运行中的配置热重载，插件没有真正被停用
 		if err := e.plugin.Init(ictx, e.cfg); err != nil {
 			e.userCfg, e.cfg = oldUser, oldCfg
-			_ = e.plugin.Init(ictx, oldCfg) // 尽力恢复旧配置下的状态
+			if rerr := e.plugin.Init(ictx, oldCfg); rerr == nil { // 尽力恢复旧配置下的状态
+				e.gen++
+				m.refreshRedactorsLocked(name, e.plugin)
+			}
 			// 旧配置还在跑，但用户刚保存的那份没生效——Status 里要看得见。
 			e.initError = err.Error()
 			m.saveDiagnosticsLocked()
 			m.mu.Unlock()
 			return fmt.Errorf("插件 %q 应用配置失败: %w", name, err)
 		}
+		// 重载同样是一次新的运行实例：更新代数，并刷新可能随配置变化的脱敏实现。
+		e.gen++
+		m.refreshRedactorsLocked(name, e.plugin)
 		if e.initError != "" {
 			e.initError = ""
 			m.saveDiagnosticsLocked()
@@ -552,9 +558,10 @@ func (m *Manager) StopAll() {
 
 // ---------- 对插件的回调（一律在锁外进行） ----------
 
-// named 是一次快照里的一个插件：名字，加它实现的某个可选能力。
+// named 是一次快照里的一个插件：名字、快照时的生命周期代数，加它实现的某个可选能力。
 type named[T any] struct {
 	name string
+	gen  uint64
 	impl T
 }
 
@@ -578,7 +585,7 @@ func enabledAs[T any](m *Manager) []named[T] {
 			continue
 		}
 		if impl, ok := any(e.plugin).(T); ok {
-			out = append(out, named[T]{name: name, impl: impl})
+			out = append(out, named[T]{name: name, gen: e.gen, impl: impl})
 		}
 	}
 	return out
@@ -700,9 +707,30 @@ func (m *Manager) List() []Status {
 	return out
 }
 
-// ToolRedactors 返回在 Register 时登记的全部工具历史脱敏能力（独立于插件此刻是否
-// 启用，也不依赖运行时 Tools() 的返回），工具名唯一由 Register 保证。能力包成
-// HistoryRedactor：绑定插件名与语言并统一隔离 panic。
+// registerRedactorsLocked 把插件当前提供的工具中实现 ToolHistoryRedactor 的能力
+// 按工具名登记到 Manager。只增改不删除：插件停止后释放工具清单时，先前登记的脱敏
+// 能力仍须保留。调用方须持 m.mu。
+func (m *Manager) registerRedactorsLocked(name string, tools []Tool) {
+	lang := m.lang()
+	for _, t := range tools {
+		if r, ok := t.(ToolHistoryRedactor); ok {
+			m.redactors[t.Name()] = HistoryRedactor{plugin: name, lang: lang, impl: r}
+		}
+	}
+}
+
+// refreshRedactorsLocked 在 Init 成功后重新读取工具清单并登记脱敏能力：插件可能
+// 初始化后才提供工具，或按新配置构造脱敏策略。Tools() 的 panic 只记日志，既有
+// 登记保持不变。调用方须持 m.mu。
+func (m *Manager) refreshRedactorsLocked(name string, p Plugin) {
+	var tools []Tool
+	safely(m.lang(), name, "Tools", func() { tools = p.Tools() })
+	m.registerRedactorsLocked(name, tools)
+}
+
+// ToolRedactors 返回由 Manager 登记的全部工具历史脱敏能力（注册时登记，初始化与
+// 配置重载后更新，独立于插件此刻是否启用，也不依赖运行时 Tools() 的返回），工具名
+// 唯一由 Register 保证。能力包成 HistoryRedactor：绑定插件名与语言并统一隔离 panic。
 //
 // 工具声明与执行仍受启用开关控制，但模型可能按已注入的提示调用一个刚被关掉的工具，
 // 或请求发出前插件已被关闭：落盘脱敏按已注册工具维护，不随开关时序变化。
@@ -843,8 +871,9 @@ func (m *Manager) TranslateFailure(ctx context.Context, ev TurnFailure) (string,
 func (m *Manager) TurnPrompts(ctx context.Context, ev TurnEvent) []string {
 	var out []string
 	for _, e := range enabledAs[TurnPrompter](m) {
-		// 实际征询过的插件登记为参与者：即便它在收尾前被禁用，也要按参与本轮结算。
-		m.recordTurnParticipant(ctx, e.name)
+		// 实际征询过的插件登记为参与者及其生命周期代数：即便它在收尾前被禁用，
+		// 也要按参与本轮的那个实例结算；停止后重新初始化的新实例不接收旧轮次。
+		m.recordTurnParticipant(ctx, e.name, e.gen)
 		var (
 			frag string
 			err  error
