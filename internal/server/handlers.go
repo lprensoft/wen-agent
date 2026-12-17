@@ -292,15 +292,18 @@ func (s *Server) state(w http.ResponseWriter, r *http.Request) {
 // 传给每个插件自己再判一次。
 func (s *Server) day(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
+	today := time.Now().Format("2006-01-02")
 	date := r.URL.Query().Get("date")
 	if date == "" {
-		date = time.Now().Format("2006-01-02")
+		date = today
 	}
 	if parsed, err := time.Parse("2006-01-02", date); err != nil || parsed.Format("2006-01-02") != date {
 		writeError(w, http.StatusBadRequest, i18n.T(reqLang(r), "server.err.bad_date", "日期格式应为 YYYY-MM-DD"))
 		return
 	}
-	writeJSON(w, http.StatusOK, s.plugins.DayTimeline(reqLang(r), date))
+	snap := s.plugins.DayTimeline(reqLang(r), date)
+	snap.Today = today
+	writeJSON(w, http.StatusOK, snap)
 }
 
 // reqLang 判定这一次请求要用哪种语言展示插件元数据。

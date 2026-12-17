@@ -9,16 +9,18 @@ import (
 
 // DayEvents 把某一天发生的外部事件交给「她的一天」。
 //
-// 只读内存里的事件表（随 state.json 持久化）：按事件自身的本地自然日过滤，带上
-// 写入域供界面按人格折叠。条目没有可修改的状态页入口，因此不带 Ref。
+// 只读内存里的事件表（随 state.json 持久化）：按事件自身的本地自然日过滤，
+// 同时滤掉已超出保留期的记录——保留期不能只靠收尾时的写入清理，否则长时间
+// 没有新事件时旧事仍会留在查询结果里。条目没有可修改的状态页入口，因此不带 Ref。
 func (p *Plugin) DayEvents(q plugin.DayQuery) []plugin.DayEvent {
 	p.mu.RLock()
 	events := slices.Clone(p.st.Events)
 	p.mu.RUnlock()
 
+	cutoff := p.nowTime().AddDate(0, 0, -eventRetentionDays)
 	var out []plugin.DayEvent
 	for _, ev := range events {
-		if ev.At.IsZero() || ev.At.Format(dateLayout) != q.Date {
+		if ev.At.IsZero() || ev.At.Before(cutoff) || ev.At.Format(dateLayout) != q.Date {
 			continue
 		}
 		kind := lifeKindLabel(q.Lang, ev.Kind)

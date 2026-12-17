@@ -212,6 +212,9 @@ func (p *Plugin) Init(ictx plugin.InitContext, cfg map[string]any) error {
 	now := p.nowTime()
 	p.mu.Lock()
 	p.recoverCapLocked(now)
+	// 保留期在启动与重载时也生效：心跳长期关着、没有新事件时，过期记录不会
+	// 因为 trimEvents 只在收尾调用而一直留在盘上。
+	p.st.Events = trimEvents(p.st.Events, now)
 	if !hot && (p.st.NextAt.IsZero() || p.st.NextAt.Before(now)) {
 		p.st.NextAt = now.Add(startupDelay)
 	}

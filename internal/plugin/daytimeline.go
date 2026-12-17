@@ -62,8 +62,13 @@ type DayEventItem struct {
 }
 
 // DaySnapshot 是 /api/day 的响应。
+//
+// Today 是服务端的本地自然日（YYYY-MM-DD）：界面用它决定日期上限、哪一天算
+// 「今天」与「今天还没收束」，不拿浏览器所在的时区去猜——浏览器与服务器跨时区时
+// 两边会各自认定今天是哪一天。
 type DaySnapshot struct {
 	Date      string         `json:"date"`
+	Today     string         `json:"today"`
 	Events    []DayEventItem `json:"events"`
 	Truncated bool           `json:"truncated,omitempty"`
 }

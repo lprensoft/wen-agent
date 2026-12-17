@@ -34,6 +34,7 @@ func TestDayHandler(t *testing.T) {
 		t.Fatal(err)
 	}
 	s := &Server{plugins: m}
+	today := time.Now().Format("2006-01-02")
 
 	rec := httptest.NewRecorder()
 	s.day(rec, httptest.NewRequest("GET", "/api/day?date=2026-12-17&lang=en", nil))
@@ -50,7 +51,7 @@ func TestDayHandler(t *testing.T) {
 	if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
 		t.Fatal(err)
 	}
-	if body.Date != "2026-12-17" || len(body.Events) != 1 || body.Events[0].Source != "life_event" || body.Events[0].Text != "朋友来消息" {
+	if body.Date != "2026-12-17" || body.Today != today || len(body.Events) != 1 || body.Events[0].Source != "life_event" || body.Events[0].Text != "朋友来消息" {
 		t.Fatalf("body = %+v", body)
 	}
 }
@@ -79,7 +80,8 @@ func TestDayHandlerDefaultsToToday(t *testing.T) {
 	if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
 		t.Fatal(err)
 	}
-	if body.Date != time.Now().Format("2006-01-02") {
-		t.Errorf("date = %q，期望今天", body.Date)
+	today := time.Now().Format("2006-01-02")
+	if body.Date != today || body.Today != today {
+		t.Errorf("date = %q today = %q，期望都是今天", body.Date, body.Today)
 	}
 }

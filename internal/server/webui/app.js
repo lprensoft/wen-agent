@@ -1674,6 +1674,10 @@ const chatStateEl = $("#chat-state");
 const chatStateTextEl = $("#chat-state-text");
 let stateLoading = false;
 let stateReloadQueued = false;
+// stateLoadFailed 标记最近一次读取失败：跳转定位据此直接放弃，不把读取失败误报成「没有这一行」。
+let stateLoadFailed = false;
+// stateLoadWaiters 等的是「排在队里的那次刷新也读完」——只等旧的那次会拿到还没更新的 DOM。
+let stateLoadWaiters = [];
 let pinnedStateLoading = false;
 // lastStateEditKey 让刚改过的那一块在刷新后保持展开：整页重建会把 <details> 折回去。
 let lastStateEditKey = "";
@@ -1691,15 +1695,23 @@ function relativeTime(iso) {
   return rtf.format(Math.round(diff / 86400), "day");
 }
 
+function flushStateLoadWaiters() {
+  const waiters = stateLoadWaiters;
+  stateLoadWaiters = [];
+  for (const resolve of waiters) resolve();
+}
+
 async function loadState() {
   if (!stateEl) return;
   if (stateLoading) {
     // 保存后紧接刷新时可能撞上一次正在进行的读取；记下来，等这次读完再补一次，
-    // 否则界面会停在这之前那一份快照上。
+    // 否则界面会停在这之前那一份快照上。调用方拿到的是等补刷也结束的承诺，
+    // 跳转定位靠它等待新 DOM 就绪。
     stateReloadQueued = true;
-    return;
+    return new Promise((resolve) => stateLoadWaiters.push(resolve));
   }
   stateLoading = true;
+  stateLoadFailed = false;
   stateEl.textContent = t("common.loading");
   stateMetaEl.textContent = "";
   try {
@@ -1707,13 +1719,15 @@ async function loadState() {
     if (!res.ok) throw new Error(t("common.unknownError"));
     renderState(await res.json());
   } catch (e) {
+    stateLoadFailed = true;
     stateEl.textContent = t("settings.state.loadFailed", { msg: e.message });
   } finally {
     stateLoading = false;
     if (stateReloadQueued) {
       stateReloadQueued = false;
-      loadState();
+      await loadState();
     }
+    flushStateLoadWaiters();
   }
 }
 
@@ -2203,6 +2217,9 @@ const DAY_SOURCE_KEYS = {
   life_event: "settings.day.source.life_event",
 };
 let dayDate = "";
+// dayToday 是服务端的本地自然日：日期上限、哪一天算「今天」都由它定，
+// 不拿浏览器时区去猜——浏览器与服务器跨时区时两边会差出一天。
+let dayToday = "";
 // dayReqSeq 丢弃迟到的响应：连点前一天时后到的旧请求不能盖掉新选的那一天。
 let dayReqSeq = 0;
 
@@ -2210,13 +2227,9 @@ function pad2(n) {
   return String(n).padStart(2, "0");
 }
 
-// 日期一律按浏览器本地自然日处理，与插件按事件本地时刻过滤的口径一致。
+// 这里只做「不含时刻的日期字符串」的校验与加减，不参与「今天是哪一天」的判断。
 function dateStrOf(d) {
   return d.getFullYear() + "-" + pad2(d.getMonth() + 1) + "-" + pad2(d.getDate());
-}
-
-function todayStr() {
-  return dateStrOf(new Date());
 }
 
 function parseDateStr(s) {
@@ -2233,11 +2246,14 @@ function shiftDateStr(s, delta) {
   return dateStrOf(dt);
 }
 
+// timeStrOf 取事件记录里自带的钟点（HH:MM），不做浏览器时区换算：
+// 服务端按事件自己的本地自然日分天，界面上显示的也该是同一天的钟点。
 function timeStrOf(iso) {
   if (!iso) return "";
+  const m = /T(\d{2}:\d{2})/.exec(iso);
+  if (m) return m[1];
   const dt = new Date(iso);
-  if (Number.isNaN(dt.getTime())) return "";
-  return pad2(dt.getHours()) + ":" + pad2(dt.getMinutes());
+  return Number.isNaN(dt.getTime()) ? "" : pad2(dt.getHours()) + ":" + pad2(dt.getMinutes());
 }
 
 function daySourceLabel(source) {
@@ -2245,26 +2261,31 @@ function daySourceLabel(source) {
   return key ? t(key) : source || "";
 }
 
-// loadDay 读取某一天。date 为空时沿用当前选中的日期（或今天）；未来日期钳回今天。
-async function loadDay(date) {
-  if (!dayEl) return;
-  const today = todayStr();
-  let want = date || dayDate || today;
-  if (!parseDateStr(want)) want = today;
-  if (want > today) want = today;
-  dayDate = want;
+function syncDayControls() {
   if (dayDateInput) {
-    dayDateInput.max = today;
+    if (dayToday) dayDateInput.max = dayToday;
     dayDateInput.value = dayDate;
   }
-  if (btnDayNext) btnDayNext.disabled = dayDate >= today;
+  if (btnDayNext) btnDayNext.disabled = !dayDate || !dayToday || dayDate >= dayToday;
+}
+
+// loadDay 读取某一天：
+//   date 省略（undefined）沿用当前选中的一天；
+//   date 为空串表示让服务端按它的今天来（首次打开与「今天」按钮）；
+//   给了具体日期时按服务端今天钳回，未来日期不可查看。
+async function loadDay(date) {
+  if (!dayEl) return;
+  let want = date === undefined ? dayDate : date;
+  if (want && !parseDateStr(want)) want = "";
+  if (want && dayToday && want > dayToday) want = dayToday;
 
   const seq = ++dayReqSeq;
   dayEl.textContent = t("common.loading");
   dayMetaEl.classList.remove("error");
   dayMetaEl.textContent = "";
   try {
-    const res = await fetch(withLang("/api/day?date=" + encodeURIComponent(dayDate)));
+    const url = want ? "/api/day?date=" + encodeURIComponent(want) : "/api/day";
+    const res = await fetch(withLang(url));
     if (seq !== dayReqSeq) return;
     if (!res.ok) {
       const err = await res.json().catch(() => ({}));
@@ -2272,6 +2293,10 @@ async function loadDay(date) {
     }
     const snap = await res.json();
     if (seq !== dayReqSeq) return;
+    // 日期与「今天」都以服务端返回的为准，浏览器时区不同也不会翻到另一天。
+    if (snap.today) dayToday = snap.today;
+    dayDate = snap.date || want || dayToday;
+    syncDayControls();
     renderDay(snap);
   } catch (e) {
     if (seq !== dayReqSeq) return;
@@ -2372,8 +2397,8 @@ function renderDay(snap) {
     dayEl.append(timeline);
   }
 
-  // 今天还没收束：已经有定时事件却还没有日记时说明日记明天才补上。
-  if (dayDate === todayStr() && timed.length && !summaries.length) {
+  // 今天还没收束：已经有定时事件却还没有当日摘要时提示一句。
+  if (dayToday && dayDate === dayToday && timed.length && !summaries.length) {
     const note = document.createElement("div");
     note.className = "state-more";
     note.textContent = t("settings.day.todayPending");
@@ -2415,6 +2440,8 @@ async function jumpToStateEdit(ev) {
   if (!ref || !ref.section) return;
   showSettingsSection("state");
   await loadState();
+  // 快照都没取到就别再报「这一条不可修改」：页面已经显示读取失败。
+  if (stateLoadFailed) return;
   let target = null;
   for (const row of document.querySelectorAll("#settings-state .state-row")) {
     if (row.dataset.plugin !== (ev.source || "")) continue;
@@ -2449,20 +2476,30 @@ async function jumpToStateEdit(ev) {
 }
 
 if (dayDateInput) {
-  dayDateInput.addEventListener("change", () => loadDay(dayDateInput.value));
+  dayDateInput.addEventListener("change", () => {
+    if (dayDateInput.value) loadDay(dayDateInput.value);
+    else syncDayControls();
+  });
 }
 if (btnDayPrev) {
-  btnDayPrev.addEventListener("click", () => loadDay(shiftDateStr(dayDate || todayStr(), -1)));
+  btnDayPrev.addEventListener("click", () => {
+    const base = dayDate || dayToday;
+    if (base) loadDay(shiftDateStr(base, -1));
+  });
 }
 if (btnDayNext) {
-  // 未来日期由 loadDay 钳回今天，按钮在今天就禁用。
-  btnDayNext.addEventListener("click", () => loadDay(shiftDateStr(dayDate || todayStr(), 1)));
+  // 未来日期由 loadDay 钳回服务端的今天，按钮在今天就禁用。
+  btnDayNext.addEventListener("click", () => {
+    const base = dayDate || dayToday;
+    if (base) loadDay(shiftDateStr(base, 1));
+  });
 }
 if (btnDayToday) {
-  btnDayToday.addEventListener("click", () => loadDay(todayStr()));
+  // 空串让服务端按它的今天来：页面开着跨过午夜也能回到新的今天。
+  btnDayToday.addEventListener("click", () => loadDay(""));
 }
 if (btnDayRefresh) {
-  btnDayRefresh.addEventListener("click", () => loadDay(dayDate || todayStr()));
+  btnDayRefresh.addEventListener("click", () => loadDay(dayDate));
 }
 
 // ---------- 访问控制 ----------
