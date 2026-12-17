@@ -141,6 +141,8 @@ Her days used to be entirely self-directed: a friend had one line of "recent new
 | `chance` | 50 | Chance it really happens when a heartbeat comes due (%) |
 | `daily_cap` | 3 | Most things in a day |
 
+- **Kept for the Her day page**: the event table keeps the last 90 days, at most 600 entries, and drops expired or over-limit ones; each event is contributed to the Her day page by its local calendar day, and when it has no body text the translated kind of event stands in for it.
+
 ## Relationship (relationship plugin)
 
 Half of a stable personality is a stable attitude toward one particular person. Until now the character re-derived its attitude toward you from contact records and the memory index on every turn, which is why it ran hot and cold — clingy one turn, politely distant the next. This plugin records "the two of you" as a small snapshot: what stage you are at ("just met", "somewhere in between", "together", "not speaking" — a free-form phrase, not an enumeration), what you call each other, the most recent change in the relationship (making up, a fight, a confession, being neglected, injected with "N days ago"), the understandings and off-limits subjects you have arrived at ("she hates being rushed", "always say goodnight", at most five), and one line on how you are doing lately. It is injected as a `[关系]` block every turn, and the attitude and the sense of proportion follow it. No settings. On by default, hard-depends on `roleplay`.

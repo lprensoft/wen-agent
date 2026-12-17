@@ -62,8 +62,12 @@ const (
 	// maxInjected 一次最多注入几条。
 	maxInjected = 3
 
-	// maxKept 落盘时保留多少条旧事件。
-	maxKept = 20
+	// eventRetentionDays 是事件表按日期保留的天数：够「她的一天」回看一段日子，
+	// 又不会让 state.json 随日子无限长下去。
+	eventRetentionDays = 90
+
+	// maxKept 落盘时最多保留多少条旧事件，兜住一天多件时的总条数。
+	maxKept = 600
 
 	// maxTextRunes 事件正文最多留多少字。
 	maxTextRunes = 120
@@ -208,6 +212,9 @@ func (p *Plugin) Init(ictx plugin.InitContext, cfg map[string]any) error {
 	now := p.nowTime()
 	p.mu.Lock()
 	p.recoverCapLocked(now)
+	// 保留期在启动与重载时也生效：心跳长期关着、没有新事件时，过期记录不会
+	// 因为 trimEvents 只在收尾调用而一直留在盘上。
+	p.st.Events = trimEvents(p.st.Events, now)
 	if !hot && (p.st.NextAt.IsZero() || p.st.NextAt.Before(now)) {
 		p.st.NextAt = now.Add(startupDelay)
 	}
@@ -398,9 +405,7 @@ func (p *Plugin) finishEvent(sessionID string, now time.Time, finalText string, 
 	last := p.st.LastCheck
 	p.st.LastEvent = e.At
 	p.st.Events = append(p.st.Events, e)
-	if len(p.st.Events) > maxKept {
-		p.st.Events = p.st.Events[len(p.st.Events)-maxKept:]
-	}
+	p.st.Events = trimEvents(p.st.Events, now)
 	// 跨日要重新数：先按旧日期算今天已有的件数，再一起更新日期与计数。
 	if p.st.Day != now.Format(dateLayout) {
 		p.st.Day = now.Format(dateLayout)
@@ -417,6 +422,23 @@ func (p *Plugin) finishEvent(sessionID string, now time.Time, finalText string, 
 	if strings.TrimSpace(finalText) == "" && !hasMedia {
 		p.postCue(now, e)
 	}
+}
+
+// trimEvents 丢掉超过保留期的事件，并兜住总条数上限。返回新切片而不是原地改写：
+// 并发读取可能还持有旧数组，原地截断会撞上数据竞争。
+func trimEvents(events []Event, now time.Time) []Event {
+	cutoff := now.AddDate(0, 0, -eventRetentionDays)
+	out := make([]Event, 0, len(events))
+	for _, ev := range events {
+		if !ev.At.IsZero() && ev.At.Before(cutoff) {
+			continue
+		}
+		out = append(out, ev)
+	}
+	if len(out) > maxKept {
+		out = out[len(out)-maxKept:]
+	}
+	return out
 }
 
 // activatedForTurn 判断 inflight 的激活是否属于这一轮：轮次开始时刻已知时，

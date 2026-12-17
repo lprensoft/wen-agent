@@ -1649,6 +1649,7 @@ async function openSettings() {
   // 否则刚聊完的记忆与现场会一直是上次打开时的那一份。
   const nav = $(".settings-nav-item.active");
   if (nav && nav.dataset.section === "state") loadState();
+  if (nav && nav.dataset.section === "day") loadDay(daySelected);
   if (nav && nav.dataset.section === "usage") loadUsage();
 }
 
@@ -1673,6 +1674,10 @@ const chatStateEl = $("#chat-state");
 const chatStateTextEl = $("#chat-state-text");
 let stateLoading = false;
 let stateReloadQueued = false;
+// stateLoadFailed 标记最近一次读取失败：跳转定位据此直接放弃，不把读取失败误报成「没有这一行」。
+let stateLoadFailed = false;
+// stateLoadWaiters 等的是「排在队里的那次刷新也读完」——只等旧的那次会拿到还没更新的 DOM。
+let stateLoadWaiters = [];
 let pinnedStateLoading = false;
 // lastStateEditKey 让刚改过的那一块在刷新后保持展开：整页重建会把 <details> 折回去。
 let lastStateEditKey = "";
@@ -1690,15 +1695,23 @@ function relativeTime(iso) {
   return rtf.format(Math.round(diff / 86400), "day");
 }
 
+function flushStateLoadWaiters() {
+  const waiters = stateLoadWaiters;
+  stateLoadWaiters = [];
+  for (const resolve of waiters) resolve();
+}
+
 async function loadState() {
   if (!stateEl) return;
   if (stateLoading) {
     // 保存后紧接刷新时可能撞上一次正在进行的读取；记下来，等这次读完再补一次，
-    // 否则界面会停在这之前那一份快照上。
+    // 否则界面会停在这之前那一份快照上。调用方拿到的是等补刷也结束的承诺，
+    // 跳转定位靠它等待新 DOM 就绪。
     stateReloadQueued = true;
-    return;
+    return new Promise((resolve) => stateLoadWaiters.push(resolve));
   }
   stateLoading = true;
+  stateLoadFailed = false;
   stateEl.textContent = t("common.loading");
   stateMetaEl.textContent = "";
   try {
@@ -1706,13 +1719,15 @@ async function loadState() {
     if (!res.ok) throw new Error(t("common.unknownError"));
     renderState(await res.json());
   } catch (e) {
+    stateLoadFailed = true;
     stateEl.textContent = t("settings.state.loadFailed", { msg: e.message });
   } finally {
     stateLoading = false;
     if (stateReloadQueued) {
       stateReloadQueued = false;
-      loadState();
+      await loadState();
     }
+    flushStateLoadWaiters();
   }
 }
 
@@ -1877,6 +1892,8 @@ function renderStatePlugins(plugins) {
 function renderStateSection(s, pluginName, showDomain = false) {
   const det = document.createElement("details");
   det.className = "state-block";
+  det.dataset.sectionKey = s.key || "";
+  det.dataset.domain = s.domain || "";
   const rows = s.rows || [];
   det.open = (!s.collapsed && rows.length <= 8) || s.key === lastStateEditKey;
 
@@ -1959,6 +1976,9 @@ function renderStateEdits(section, pluginName, row) {
 function renderStateRow(r, section, pluginName) {
   const row = document.createElement("div");
   row.className = "state-row";
+  // 供「她的一天」跳转定位：插件名 + 块 key + 行 ID，与服务端快照里的身份一致。
+  row.dataset.plugin = pluginName;
+  if (r.id) row.dataset.rowId = r.id;
   if (r.tone === "muted" || r.tone === "warn") row.classList.add("tone-" + r.tone);
 
   if (r.meta) {
@@ -2003,8 +2023,24 @@ const stateEditSaveBtn = $("#btn-state-edit-save");
 let stateEditPending = null;
 // 一次只放行一个修正：连点保存等于把同一次改动发两遍，第二次通常只会报「已经不在了」。
 let stateEditSaving = false;
+// stateJumpSeq 丢弃过期的「从时间线跳转编辑」：每次跳转取一个序号，用户打开别的编辑、
+// 切换栏目或再次跳转都会让它过期，迟到的定向查询不能再盖掉当前表单。
+let stateJumpSeq = 0;
+
+function stateEditOpen() {
+  if (stateEditPending || stateEditSaving) return true;
+  return !!(stateEditModal && !stateEditModal.classList.contains("hidden"));
+}
+
+function stateSectionActive() {
+  if (!settingsView || settingsView.classList.contains("hidden")) return false;
+  const nav = $(".settings-nav-item.active");
+  return !!nav && nav.dataset.section === "state";
+}
 
 function startStateEdit(payload) {
+  // 任何一次打开编辑都会让还在路上的跳转作废，别让旧响应替换用户正在填的表单。
+  stateJumpSeq++;
   if (stateEditSaving) return;
   if (!payload.edit.fields || !payload.edit.fields.length) {
     if (payload.edit.confirm && !window.confirm(payload.edit.confirm)) return;
@@ -2162,6 +2198,8 @@ if (chatStateEl) {
 
 // 左侧栏目与右侧 section 按 data-section 对应
 function showSettingsSection(name) {
+  // 切栏目让还在路上的跳转作废：离开状态页后迟到的定向查询不该弹出编辑表单。
+  stateJumpSeq++;
   for (const b of document.querySelectorAll(".settings-nav-item")) {
     b.classList.toggle("active", b.dataset.section === name);
   }
@@ -2176,8 +2214,383 @@ $("#settings-nav").addEventListener("click", (e) => {
   showSettingsSection(btn.dataset.section);
   if (btn.dataset.section === "access") loadAccessState();
   if (btn.dataset.section === "state") loadState();
+  if (btn.dataset.section === "day") loadDay(daySelected);
   if (btn.dataset.section === "usage") loadUsage();
 });
+
+// ---------- 她的一天 ----------
+//
+// 按日汇总：内容由各插件经 DayTimelineReporter 提供，服务端已按请求语言译好静态
+// 文字并按时间排好。与角色状态页一样只读；带 ref 的条目可跳回状态页修改。
+
+const dayEl = $("#settings-day");
+const dayMetaEl = $("#day-meta");
+const dayDateInput = $("#day-date");
+const btnDayPrev = $("#btn-day-prev");
+const btnDayNext = $("#btn-day-next");
+const btnDayToday = $("#btn-day-today");
+const btnDayRefresh = $("#btn-day-refresh");
+const DAY_SOURCE_KEYS = {
+  memory: "settings.day.source.memory",
+  life_event: "settings.day.source.life_event",
+};
+// daySelected 是用户当前选中的日期（输入框与翻页都按它算），不等请求成功就更新：
+// 连续点翻页时第二次也以刚选中的那一天为起点。dayLoaded 是当前画面那份快照的日期。
+let daySelected = "";
+let dayLoaded = "";
+// dayToday 是服务端的本地自然日：日期上限、哪一天算「今天」都由它定，
+// 不拿浏览器时区去猜——浏览器与服务器跨时区时两边会差出一天。
+let dayToday = "";
+// dayReqSeq 丢弃迟到的响应：连点前一天时后到的旧请求不能盖掉新选的那一天。
+let dayReqSeq = 0;
+
+function pad2(n) {
+  return String(n).padStart(2, "0");
+}
+
+// 这里只做「不含时刻的日期字符串」的校验与加减，不参与「今天是哪一天」的判断。
+function dateStrOf(d) {
+  return d.getFullYear() + "-" + pad2(d.getMonth() + 1) + "-" + pad2(d.getDate());
+}
+
+function parseDateStr(s) {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(s || "")) return null;
+  const [y, m, d] = s.split("-").map(Number);
+  const dt = new Date(y, m - 1, d);
+  if (dt.getFullYear() !== y || dt.getMonth() !== m - 1 || dt.getDate() !== d) return null;
+  return dt;
+}
+
+function shiftDateStr(s, delta) {
+  const dt = parseDateStr(s) || new Date();
+  dt.setDate(dt.getDate() + delta);
+  return dateStrOf(dt);
+}
+
+// timeStrOf 取事件记录里自带的钟点（HH:MM），不做浏览器时区换算：
+// 服务端按事件自己的本地自然日分天，界面上显示的也该是同一天的钟点。
+function timeStrOf(iso) {
+  if (!iso) return "";
+  const m = /T(\d{2}:\d{2})/.exec(iso);
+  if (m) return m[1];
+  const dt = new Date(iso);
+  return Number.isNaN(dt.getTime()) ? "" : pad2(dt.getHours()) + ":" + pad2(dt.getMinutes());
+}
+
+function daySourceLabel(source) {
+  const key = DAY_SOURCE_KEYS[source];
+  return key ? t(key) : source || "";
+}
+
+function syncDayControls() {
+  if (dayDateInput) {
+    if (dayToday) dayDateInput.max = dayToday;
+    dayDateInput.value = daySelected;
+  }
+  if (btnDayNext) btnDayNext.disabled = !daySelected || !dayToday || daySelected >= dayToday;
+}
+
+// loadDay 读取某一天：
+//   date 省略（undefined）沿用当前选中的一天；
+//   date 为空串表示让服务端按它的今天来（首次打开与「今天」按钮）；
+//   给了具体日期时按服务端今天钳回，未来日期不可查看。
+async function loadDay(date) {
+  if (!dayEl) return;
+  const askToday = date === "";
+  let want = date === undefined ? daySelected : date;
+  if (askToday) {
+    // 让界面与后续翻页先指向已知的服务端今天；请求本身不带 date，跨午夜也能拿到新的今天。
+    if (dayToday) {
+      daySelected = dayToday;
+      syncDayControls();
+    }
+  } else {
+    if (want && !parseDateStr(want)) want = "";
+    if (want && dayToday && want > dayToday) want = dayToday;
+    // 选中日期先落地：等待响应期间再点前一天，起点是这次刚选的那天而不是上一份快照。
+    // 请求失败时也保留用户选中的这一天，刷新会重新请求它。
+    daySelected = want;
+    syncDayControls();
+  }
+
+  const seq = ++dayReqSeq;
+  dayEl.textContent = t("common.loading");
+  dayMetaEl.classList.remove("error");
+  dayMetaEl.textContent = "";
+  try {
+    const url = !askToday && want ? "/api/day?date=" + encodeURIComponent(want) : "/api/day";
+    const res = await fetch(withLang(url));
+    if (seq !== dayReqSeq) return;
+    if (!res.ok) {
+      const err = await res.json().catch(() => ({}));
+      throw new Error(err.error || t("common.unknownError"));
+    }
+    const snap = await res.json();
+    if (seq !== dayReqSeq) return;
+    // 日期与「今天」都以服务端返回的为准，浏览器时区不同也不会翻到另一天。
+    if (snap.today) dayToday = snap.today;
+    dayLoaded = snap.date || want || dayToday;
+    daySelected = dayLoaded;
+    syncDayControls();
+    renderDay(snap);
+  } catch (e) {
+    if (seq !== dayReqSeq) return;
+    dayEl.textContent = t("settings.day.loadFailed", { msg: e.message });
+  }
+}
+
+// renderDayEvent 渲染一张条目卡片。内容可能来自用户与模型，一律 textContent。
+function renderDayEvent(ev, showTime = false) {
+  const card = document.createElement("div");
+  card.className = "day-card";
+  if (ev.tone === "muted" || ev.tone === "warn") card.classList.add("tone-" + ev.tone);
+
+  const head = document.createElement("div");
+  head.className = "day-card-head";
+  if (showTime && ev.at) {
+    const time = document.createElement("span");
+    time.className = "day-time-inline";
+    time.textContent = timeStrOf(ev.at);
+    head.append(time);
+  }
+  const tag = document.createElement("span");
+  tag.className = "day-tag";
+  tag.textContent = ev.kind === "diary" ? t("settings.day.diaryTitle") : daySourceLabel(ev.source);
+  head.append(tag);
+  if (ev.ref && ev.ref.section) {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "btn-ghost state-edit-btn day-edit-btn";
+    btn.textContent = t("settings.day.editInState");
+    btn.addEventListener("click", () => jumpToStateEdit(ev));
+    head.append(btn);
+  }
+  card.append(head);
+
+  if (ev.text) {
+    const text = document.createElement("div");
+    text.className = "day-text";
+    text.textContent = ev.text;
+    card.append(text);
+  }
+  if (ev.detail) {
+    const detail = document.createElement("div");
+    detail.className = "day-detail";
+    detail.textContent = ev.detail;
+    card.append(detail);
+  }
+  return card;
+}
+
+function renderDay(snap) {
+  if (!dayEl) return;
+  const events = (snap && snap.events) || [];
+  dayEl.textContent = "";
+  dayMetaEl.classList.remove("error");
+  dayMetaEl.textContent = t("settings.day.count", { n: events.length });
+
+  if (!events.length) {
+    const empty = document.createElement("div");
+    empty.className = "state-empty";
+    empty.textContent = t("settings.day.empty");
+    dayEl.append(empty);
+    return;
+  }
+
+  // 当前人格只展开自己的域（没有当前人格时只认共享域），其余故事线默认折叠。
+  const domain = currentDomain;
+  const primary = [];
+  const others = [];
+  for (const ev of events) {
+    const mine = domain === "" ? !ev.domain : ev.domain === domain;
+    if (mine) primary.push(ev);
+    else others.push(ev);
+  }
+  // 无时刻的条目（已收束日记）是当日摘要，放在时间线之上。
+  const summaries = primary.filter((ev) => !ev.at);
+  const timed = primary.filter((ev) => !!ev.at);
+
+  if (summaries.length) {
+    const box = document.createElement("div");
+    box.className = "day-summary";
+    for (const ev of summaries) box.append(renderDayEvent(ev));
+    dayEl.append(box);
+  }
+
+  if (timed.length) {
+    const timeline = document.createElement("div");
+    timeline.className = "day-timeline";
+    for (const ev of timed) {
+      const row = document.createElement("div");
+      row.className = "day-item";
+      const time = document.createElement("div");
+      time.className = "day-time";
+      time.textContent = timeStrOf(ev.at);
+      row.append(time, renderDayEvent(ev));
+      timeline.append(row);
+    }
+    dayEl.append(timeline);
+  }
+
+  // 今天还没收束：已经有定时事件却还没有当日摘要时提示一句。
+  if (dayToday && dayLoaded === dayToday && timed.length && !summaries.length) {
+    const note = document.createElement("div");
+    note.className = "state-more";
+    note.textContent = t("settings.day.todayPending");
+    dayEl.append(note);
+  }
+
+  if (others.length) {
+    const det = document.createElement("details");
+    det.className = "state-others";
+    const domains = [...new Set(others.map((ev) => ev.domain || ""))];
+    const sum = document.createElement("summary");
+    sum.textContent = t("settings.day.others", { n: domains.length });
+    det.append(sum);
+    for (const d of domains) {
+      const title = document.createElement("div");
+      title.className = "state-group-title day-others-title";
+      title.textContent = d ? t("settings.state.domain", { name: d }) : t("settings.state.shared");
+      det.append(title);
+      for (const ev of others) {
+        if ((ev.domain || "") !== d) continue;
+        det.append(renderDayEvent(ev, true));
+      }
+    }
+    dayEl.append(det);
+  }
+
+  if (snap && snap.truncated) {
+    const note = document.createElement("div");
+    note.className = "state-more";
+    note.textContent = t("settings.day.truncated");
+    dayEl.append(note);
+  }
+}
+
+// findFocusedStateTarget 在一份状态快照里按插件、域、块 key 与行 ID 找目标。
+function findFocusedStateTarget(snap, ev, ref) {
+  const domain = ev.domain || "";
+  for (const p of (snap && snap.plugins) || []) {
+    if ((p.name || "") !== (ev.source || "")) continue;
+    for (const s of p.sections || []) {
+      if ((s.key || "") !== ref.section) continue;
+      if ((s.domain || "") !== domain) continue;
+      for (const r of s.rows || []) {
+        if ((r.id || "") !== (ref.row || "")) continue;
+        return { pluginName: p.name, section: s, row: r };
+      }
+    }
+  }
+  return null;
+}
+
+// fetchFocusedState 按身份定向读取状态页的一条记录：整页快照受上限截断时，
+// 目标那一块可能已被丢掉，收窄后的查询仍能取到它（核心在硬上限之前先按身份过滤）。
+async function fetchFocusedState(ev, ref) {
+  const params = new URLSearchParams();
+  params.set("plugin", ev.source || "");
+  params.set("domain", ev.domain || "");
+  params.set("section", ref.section);
+  if (ref.row) params.set("row", ref.row);
+  const res = await fetch(withLang("/api/state?" + params.toString()));
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({}));
+    throw new Error(err.error || "HTTP " + res.status);
+  }
+  return res.json();
+}
+
+// jumpToStateEdit 跳回角色状态页那一行并点开它的修改入口。
+// 先切栏目、重新取快照（刚在别处改过时旧 DOM 不能信），再按插件名、块 key 与行 ID 找；
+// 找不到时按身份定向再取一次直接打开修改表单——整页截断不该让可改的条目失去入口。
+// 每次跳转记一个序号：用户中途切走栏目、打开别的编辑或再次跳转，旧响应一律作废。
+async function jumpToStateEdit(ev) {
+  const ref = ev && ev.ref;
+  if (!ref || !ref.section) return;
+  showSettingsSection("state");
+  const seq = ++stateJumpSeq;
+  await loadState();
+  if (seq !== stateJumpSeq || !stateSectionActive()) return;
+  // 快照都没取到就别再报「这一条不可修改」：页面已经显示读取失败。
+  if (stateLoadFailed) return;
+  if (stateEditOpen()) return;
+  let target = null;
+  for (const row of document.querySelectorAll("#settings-state .state-row")) {
+    if (row.dataset.plugin !== (ev.source || "")) continue;
+    if (row.dataset.rowId !== (ref.row || "")) continue;
+    const block = row.closest(".state-block");
+    if (!block || block.dataset.sectionKey !== ref.section) continue;
+    // 同一天可能在多个可见域里各有一条，按条目自己的域挑，别命中另一个人格的同名行。
+    if (block.dataset.domain !== (ev.domain || "")) continue;
+    target = row;
+    break;
+  }
+  if (!target) {
+    let snap;
+    try {
+      snap = await fetchFocusedState(ev, ref);
+    } catch (e) {
+      if (seq !== stateJumpSeq || !stateSectionActive()) return;
+      stateMetaEl.classList.add("error");
+      stateMetaEl.textContent = t("settings.day.editLoadFailed", { msg: e.message || t("common.unknownError") });
+      return;
+    }
+    if (seq !== stateJumpSeq || !stateSectionActive() || stateEditOpen()) return;
+    const found = findFocusedStateTarget(snap, ev, ref);
+    const edits = (found && found.row && found.row.edits) || [];
+    const edit = edits.find((e) => !e.danger);
+    if (found && edit) {
+      startStateEdit({ pluginName: found.pluginName, section: found.section, row: found.row, edit });
+      return;
+    }
+    // 读取成功但没有这条可修改的记录（例如超出状态页保留条数的旧日记）：说出来，别装作已经跳过去。
+    stateMetaEl.classList.add("error");
+    stateMetaEl.textContent = t("settings.day.editNotFound");
+    return;
+  }
+  let det = target.closest("details");
+  while (det) {
+    det.open = true;
+    const parent = det.parentElement;
+    det = parent ? parent.closest("details") : null;
+  }
+  target.scrollIntoView({ block: "center", behavior: "smooth" });
+  target.classList.add("state-jump-highlight");
+  setTimeout(() => target.classList.remove("state-jump-highlight"), 2000);
+  const btn = target.querySelector(".state-row-actions .state-edit-btn:not(.danger)");
+  if (btn) {
+    btn.focus({ preventScroll: true });
+    btn.click();
+  }
+}
+
+if (dayDateInput) {
+  dayDateInput.addEventListener("change", () => {
+    if (dayDateInput.value) loadDay(dayDateInput.value);
+    else syncDayControls();
+  });
+}
+if (btnDayPrev) {
+  btnDayPrev.addEventListener("click", () => {
+    const base = daySelected || dayToday;
+    if (base) loadDay(shiftDateStr(base, -1));
+  });
+}
+if (btnDayNext) {
+  // 未来日期由 loadDay 钳回服务端的今天，按钮在今天就禁用。
+  btnDayNext.addEventListener("click", () => {
+    const base = daySelected || dayToday;
+    if (base) loadDay(shiftDateStr(base, 1));
+  });
+}
+if (btnDayToday) {
+  // 空串让服务端按它的今天来：页面开着跨过午夜也能回到新的今天。
+  btnDayToday.addEventListener("click", () => loadDay(""));
+}
+if (btnDayRefresh) {
+  btnDayRefresh.addEventListener("click", () => loadDay(daySelected));
+}
 
 // ---------- 访问控制 ----------
 
@@ -2248,6 +2661,9 @@ $("#btn-access-logout").addEventListener("click", async () => {
 });
 
 function closeSettings() {
+  // 关闭设置页让还在路上的「从时间线跳转编辑」作废：请求随后返回时不该在聊天界面上弹出表单，
+  // 关闭后马上重新打开也一样，旧跳转的序号已经不在了。
+  stateJumpSeq++;
   settingsView.classList.add("hidden");
   // 设置页里也能改当前模型，回到聊天界面时把工具条上的显示对齐
   loadModelSwitcher();
@@ -4538,6 +4954,7 @@ function retranslate() {
     const nav = $(".settings-nav-item.active");
     if (nav && nav.dataset.section === "access") loadAccessState();
     if (nav && nav.dataset.section === "state") loadState();
+    if (nav && nav.dataset.section === "day") loadDay(daySelected);
     // 用量报表里几乎全是拼出来的文字：有上一份数据就地重画，没有再去取。
     if (nav && nav.dataset.section === "usage") {
       if (lastUsage) renderUsage(lastUsage);

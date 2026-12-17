@@ -281,8 +281,45 @@ func (s *Server) status(w http.ResponseWriter, r *http.Request) {
 // 心里话这类私人文本，因此显式禁掉缓存，别让浏览器或中间层留着。
 func (s *Server) state(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
-	pinned := r.URL.Query().Get("pinned")
-	writeJSON(w, http.StatusOK, s.plugins.State(reqLang(r), pinned == "1" || pinned == "true"))
+	q := r.URL.Query()
+	// plugin / domain / section / row 用来按身份定向取一条记录（「她的一天」跳转定位用）：
+	// 整页快照被上限截断时目标可能不在里面，收窄后的查询不受整页截断影响。
+	// domain 出现即为限定（空串代表共享域），不出现才是不限域。
+	focus := plugin.StateFocus{Plugin: q.Get("plugin"), Section: q.Get("section"), RowID: q.Get("row")}
+	if q.Has("domain") {
+		d := q.Get("domain")
+		focus.Domain = &d
+	}
+	// pinned 先于定向收窄生效：pinned=1 与定向参数组合时仍只返回置顶块，
+	// 且行身份与编辑描述照样裁掉（与不带定向参数的 pinned 查询一致）。
+	pinned := q.Get("pinned")
+	pinnedOnly := pinned == "1" || pinned == "true"
+	if !focus.Empty() {
+		writeJSON(w, http.StatusOK, s.plugins.StateFocused(reqLang(r), pinnedOnly, focus))
+		return
+	}
+	writeJSON(w, http.StatusOK, s.plugins.State(reqLang(r), pinnedOnly))
+}
+
+// day 返回启用插件贡献的某一天记录（「她的一天」）。
+//
+// 和 state 一样只经内存下发、显式禁缓存：日记与生活事件里是私人文本。
+// date 缺省按服务器本地日期算今天；给了就必须是 YYYY-MM-DD，避免把任意串
+// 传给每个插件自己再判一次。
+func (s *Server) day(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
+	today := time.Now().Format("2006-01-02")
+	date := r.URL.Query().Get("date")
+	if date == "" {
+		date = today
+	}
+	if parsed, err := time.Parse("2006-01-02", date); err != nil || parsed.Format("2006-01-02") != date {
+		writeError(w, http.StatusBadRequest, i18n.T(reqLang(r), "server.err.bad_date", "日期格式应为 YYYY-MM-DD"))
+		return
+	}
+	snap := s.plugins.DayTimeline(reqLang(r), date)
+	snap.Today = today
+	writeJSON(w, http.StatusOK, snap)
 }
 
 // reqLang 判定这一次请求要用哪种语言展示插件元数据。
