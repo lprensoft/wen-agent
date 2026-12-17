@@ -150,3 +150,34 @@ func TestStatePinnedOnly(t *testing.T) {
 		t.Fatalf("全量 State = %+v", all)
 	}
 }
+
+// 整页快照被单插件字节上限截断时，按身份定向查询仍能取到被丢掉的块与行。
+func TestStateFocusedBypassesPluginCap(t *testing.T) {
+	m := NewManager(InitContext{}, "")
+	pluginSections := []StateSection{
+		{Key: "big", Title: "Big", Rows: []StateRow{{Value: strings.Repeat("x", 49130)}}},
+		{Key: "diary", Title: "Diary", Domain: "inner", Rows: []StateRow{
+			{ID: "2026-12-16", Value: "内人格的日记", Edits: []StateEdit{{Op: "edit", Label: "修改"}}},
+		}},
+	}
+	p := &statePlugin{fakePlugin: fakePlugin{name: "memory"}, sections: pluginSections}
+	if err := m.Register(p, PluginConfig{Enabled: true}); err != nil {
+		t.Fatal(err)
+	}
+	full := m.State("zh", false)
+	if len(full.Plugins) != 1 || !full.Plugins[0].Truncated || len(full.Plugins[0].Sections) != 1 {
+		t.Fatalf("整页快照 = %+v，期望第二块被上限截断", full)
+	}
+	domain := "inner"
+	focused := m.StateFocused("zh", StateFocus{Plugin: "memory", Domain: &domain, Section: "diary", RowID: "2026-12-16"})
+	if len(focused.Plugins) != 1 || len(focused.Plugins[0].Sections) != 1 {
+		t.Fatalf("定向查询 = %+v，期望取回 diary 块", focused)
+	}
+	sec := focused.Plugins[0].Sections[0]
+	if sec.Domain != "inner" || len(sec.Rows) != 1 || sec.Rows[0].ID != "2026-12-16" || len(sec.Rows[0].Edits) != 1 {
+		t.Fatalf("定向查询的行 = %+v", sec)
+	}
+	if len(p.sections[1].Rows) != 1 || len(p.sections[0].Rows) != 1 {
+		t.Errorf("定向查询改动了插件持有的切片：%+v", p.sections)
+	}
+}

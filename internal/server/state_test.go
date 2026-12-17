@@ -84,6 +84,53 @@ func TestStateHandlerPinned(t *testing.T) {
 	}
 }
 
+func TestStateHandlerFocused(t *testing.T) {
+	m := plugin.NewManager(plugin.InitContext{}, "")
+	p := &stateTestPlugin{name: "memory", sections: []plugin.StateSection{
+		{Key: "diary", Title: "日记", Domain: "", Rows: []plugin.StateRow{{ID: "2026-12-16", Value: "共享的日记"}}},
+		{Key: "diary", Title: "日记", Domain: "inner", Rows: []plugin.StateRow{
+			{ID: "2026-12-16", Value: "内人格的日记"},
+			{ID: "2026-12-15", Value: "内人格前一天"},
+		}},
+	}}
+	if err := m.Register(p, plugin.PluginConfig{Enabled: true}); err != nil {
+		t.Fatal(err)
+	}
+	s := &Server{plugins: m}
+
+	rec := httptest.NewRecorder()
+	s.state(rec, httptest.NewRequest("GET", "/api/state?plugin=memory&domain=inner&section=diary&row=2026-12-16&lang=zh", nil))
+	if rec.Code != 200 {
+		t.Fatalf("status = %d", rec.Code)
+	}
+	var body plugin.StateSnapshot
+	if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
+		t.Fatal(err)
+	}
+	if len(body.Plugins) != 1 || len(body.Plugins[0].Sections) != 1 {
+		t.Fatalf("body = %+v", body)
+	}
+	sec := body.Plugins[0].Sections[0]
+	if sec.Domain != "inner" || len(sec.Rows) != 1 || sec.Rows[0].Value != "内人格的日记" {
+		t.Fatalf("定向查询的块 = %+v", sec)
+	}
+
+	// domain 出现但为空串：限定到共享域，而不是不限域。
+	rec = httptest.NewRecorder()
+	s.state(rec, httptest.NewRequest("GET", "/api/state?plugin=memory&domain=&section=diary&row=2026-12-16", nil))
+	if rec.Code != 200 {
+		t.Fatalf("status = %d", rec.Code)
+	}
+	body = plugin.StateSnapshot{}
+	if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
+		t.Fatal(err)
+	}
+	if len(body.Plugins) != 1 || len(body.Plugins[0].Sections) != 1 || body.Plugins[0].Sections[0].Domain != "" ||
+		len(body.Plugins[0].Sections[0].Rows) != 1 || body.Plugins[0].Sections[0].Rows[0].Value != "共享的日记" {
+		t.Fatalf("共享域定向查询 = %+v", body)
+	}
+}
+
 // stateEditTestPlugin 在只读测试插件之上记录一次修正请求。
 type stateEditTestPlugin struct {
 	stateTestPlugin

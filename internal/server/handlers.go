@@ -281,7 +281,20 @@ func (s *Server) status(w http.ResponseWriter, r *http.Request) {
 // 心里话这类私人文本，因此显式禁掉缓存，别让浏览器或中间层留着。
 func (s *Server) state(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
-	pinned := r.URL.Query().Get("pinned")
+	q := r.URL.Query()
+	// plugin / domain / section / row 用来按身份定向取一条记录（「她的一天」跳转定位用）：
+	// 整页快照被上限截断时目标可能不在里面，收窄后的查询不受整页截断影响。
+	// domain 出现即为限定（空串代表共享域），不出现才是不限域。
+	focus := plugin.StateFocus{Plugin: q.Get("plugin"), Section: q.Get("section"), RowID: q.Get("row")}
+	if q.Has("domain") {
+		d := q.Get("domain")
+		focus.Domain = &d
+	}
+	if !focus.Empty() {
+		writeJSON(w, http.StatusOK, s.plugins.StateFocused(reqLang(r), focus))
+		return
+	}
+	pinned := q.Get("pinned")
 	writeJSON(w, http.StatusOK, s.plugins.State(reqLang(r), pinned == "1" || pinned == "true"))
 }
 

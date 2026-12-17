@@ -60,6 +60,22 @@ func NewStateQuery(lang string, pinnedOnly bool, now time.Time) StateQuery {
 	return StateQuery{Lang: lang, PinnedOnly: pinnedOnly, queriedAt: now}
 }
 
+// StateFocus 把一次状态查询收窄到某个插件的某个可见域、某个块或某一行。
+// 各字段留空表示这一维不限制；Domain 为 nil 表示不限域，指向空串表示共享域。
+// 界面按身份定位一条可修改的记录时用它绕过整页上限，避免快照被截断后找不到目标。
+// 过滤由核心在调用插件之后执行，对所有 StateReporter 一视同仁。
+type StateFocus struct {
+	Plugin  string
+	Domain  *string
+	Section string
+	RowID   string
+}
+
+// Empty 报告 focus 是否没有限定任何一维。
+func (f StateFocus) Empty() bool {
+	return f.Plugin == "" && f.Domain == nil && f.Section == "" && f.RowID == ""
+}
+
 // StateSection 是状态页上的一块，通常对应插件里的一个概念。
 type StateSection struct {
 	Key     string     `json:"key"`               // 插件内唯一；用于调试与将来的折叠状态持久化
@@ -150,14 +166,30 @@ const (
 // 与 List / StatusLines 一样：锁内只取插件实例，锁外再调插件代码；单个插件
 // panic 只少一块，不影响整页。分类的译名在管理侧完成，与 /api/plugins 同源。
 func (m *Manager) State(lang string, pinnedOnly bool) StateSnapshot {
+	return m.state(lang, pinnedOnly, StateFocus{})
+}
+
+// StateFocused 按 StateFocus 收窄一次状态查询：只返回命中的插件、块与行。
+// 收窄发生在核心的硬上限之前，因此整页快照被截断时仍能取到目标那一行。
+func (m *Manager) StateFocused(lang string, focus StateFocus) StateSnapshot {
+	return m.state(lang, false, focus)
+}
+
+func (m *Manager) state(lang string, pinnedOnly bool, focus StateFocus) StateSnapshot {
 	out := StateSnapshot{Plugins: []PluginState{}}
 	total := 0
 	for _, e := range enabledAs[StateReporter](m) {
+		if focus.Plugin != "" && e.name != focus.Plugin {
+			continue
+		}
 		var secs []StateSection
 		q := NewStateQuery(lang, pinnedOnly, time.Now())
 		safely(m.lang(), e.name, "State", func() { secs = e.impl.State(q) })
 		if pinnedOnly {
 			secs = pinnedSections(secs)
+		}
+		if !focus.Empty() {
+			secs = focusStateSections(secs, focus)
 		}
 		secs, truncated := clampState(secs)
 		if len(secs) == 0 {
@@ -186,6 +218,35 @@ func (m *Manager) State(lang string, pinnedOnly bool) StateSnapshot {
 			Sections:    secs,
 			Truncated:   truncated,
 		})
+	}
+	return out
+}
+
+// focusStateSections 按 StateFocus 收窄插件返回的块与行。
+// 不改插件持有的切片：命中行放进新切片，行号之外的块与行直接跳过。
+func focusStateSections(in []StateSection, f StateFocus) []StateSection {
+	out := make([]StateSection, 0, len(in))
+	for _, s := range in {
+		if f.Section != "" && s.Key != f.Section {
+			continue
+		}
+		if f.Domain != nil && s.Domain != *f.Domain {
+			continue
+		}
+		if f.RowID != "" {
+			rows := make([]StateRow, 0, len(s.Rows))
+			for _, r := range s.Rows {
+				if r.ID == f.RowID {
+					rows = append(rows, r)
+				}
+			}
+			if len(rows) == 0 {
+				continue
+			}
+			s.Rows = rows
+			s.More = 0
+		}
+		out = append(out, s)
 	}
 	return out
 }

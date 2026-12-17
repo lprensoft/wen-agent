@@ -1649,7 +1649,7 @@ async function openSettings() {
   // 否则刚聊完的记忆与现场会一直是上次打开时的那一份。
   const nav = $(".settings-nav-item.active");
   if (nav && nav.dataset.section === "state") loadState();
-  if (nav && nav.dataset.section === "day") loadDay(dayDate);
+  if (nav && nav.dataset.section === "day") loadDay(daySelected);
   if (nav && nav.dataset.section === "usage") loadUsage();
 }
 
@@ -2196,7 +2196,7 @@ $("#settings-nav").addEventListener("click", (e) => {
   showSettingsSection(btn.dataset.section);
   if (btn.dataset.section === "access") loadAccessState();
   if (btn.dataset.section === "state") loadState();
-  if (btn.dataset.section === "day") loadDay(dayDate);
+  if (btn.dataset.section === "day") loadDay(daySelected);
   if (btn.dataset.section === "usage") loadUsage();
 });
 
@@ -2216,7 +2216,10 @@ const DAY_SOURCE_KEYS = {
   memory: "settings.day.source.memory",
   life_event: "settings.day.source.life_event",
 };
-let dayDate = "";
+// daySelected 是用户当前选中的日期（输入框与翻页都按它算），不等请求成功就更新：
+// 连续点翻页时第二次也以刚选中的那一天为起点。dayLoaded 是当前画面那份快照的日期。
+let daySelected = "";
+let dayLoaded = "";
 // dayToday 是服务端的本地自然日：日期上限、哪一天算「今天」都由它定，
 // 不拿浏览器时区去猜——浏览器与服务器跨时区时两边会差出一天。
 let dayToday = "";
@@ -2264,9 +2267,9 @@ function daySourceLabel(source) {
 function syncDayControls() {
   if (dayDateInput) {
     if (dayToday) dayDateInput.max = dayToday;
-    dayDateInput.value = dayDate;
+    dayDateInput.value = daySelected;
   }
-  if (btnDayNext) btnDayNext.disabled = !dayDate || !dayToday || dayDate >= dayToday;
+  if (btnDayNext) btnDayNext.disabled = !daySelected || !dayToday || daySelected >= dayToday;
 }
 
 // loadDay 读取某一天：
@@ -2275,16 +2278,29 @@ function syncDayControls() {
 //   给了具体日期时按服务端今天钳回，未来日期不可查看。
 async function loadDay(date) {
   if (!dayEl) return;
-  let want = date === undefined ? dayDate : date;
-  if (want && !parseDateStr(want)) want = "";
-  if (want && dayToday && want > dayToday) want = dayToday;
+  const askToday = date === "";
+  let want = date === undefined ? daySelected : date;
+  if (askToday) {
+    // 让界面与后续翻页先指向已知的服务端今天；请求本身不带 date，跨午夜也能拿到新的今天。
+    if (dayToday) {
+      daySelected = dayToday;
+      syncDayControls();
+    }
+  } else {
+    if (want && !parseDateStr(want)) want = "";
+    if (want && dayToday && want > dayToday) want = dayToday;
+    // 选中日期先落地：等待响应期间再点前一天，起点是这次刚选的那天而不是上一份快照。
+    // 请求失败时也保留用户选中的这一天，刷新会重新请求它。
+    daySelected = want;
+    syncDayControls();
+  }
 
   const seq = ++dayReqSeq;
   dayEl.textContent = t("common.loading");
   dayMetaEl.classList.remove("error");
   dayMetaEl.textContent = "";
   try {
-    const url = want ? "/api/day?date=" + encodeURIComponent(want) : "/api/day";
+    const url = !askToday && want ? "/api/day?date=" + encodeURIComponent(want) : "/api/day";
     const res = await fetch(withLang(url));
     if (seq !== dayReqSeq) return;
     if (!res.ok) {
@@ -2295,7 +2311,8 @@ async function loadDay(date) {
     if (seq !== dayReqSeq) return;
     // 日期与「今天」都以服务端返回的为准，浏览器时区不同也不会翻到另一天。
     if (snap.today) dayToday = snap.today;
-    dayDate = snap.date || want || dayToday;
+    dayLoaded = snap.date || want || dayToday;
+    daySelected = dayLoaded;
     syncDayControls();
     renderDay(snap);
   } catch (e) {
@@ -2398,7 +2415,7 @@ function renderDay(snap) {
   }
 
   // 今天还没收束：已经有定时事件却还没有当日摘要时提示一句。
-  if (dayToday && dayDate === dayToday && timed.length && !summaries.length) {
+  if (dayToday && dayLoaded === dayToday && timed.length && !summaries.length) {
     const note = document.createElement("div");
     note.className = "state-more";
     note.textContent = t("settings.day.todayPending");
@@ -2433,8 +2450,39 @@ function renderDay(snap) {
   }
 }
 
+// findFocusedStateTarget 在一份状态快照里按插件、域、块 key 与行 ID 找目标。
+function findFocusedStateTarget(snap, ev, ref) {
+  const domain = ev.domain || "";
+  for (const p of (snap && snap.plugins) || []) {
+    if ((p.name || "") !== (ev.source || "")) continue;
+    for (const s of p.sections || []) {
+      if ((s.key || "") !== ref.section) continue;
+      if ((s.domain || "") !== domain) continue;
+      for (const r of s.rows || []) {
+        if ((r.id || "") !== (ref.row || "")) continue;
+        return { pluginName: p.name, section: s, row: r };
+      }
+    }
+  }
+  return null;
+}
+
+// fetchFocusedState 按身份定向读取状态页的一条记录：整页快照受上限截断时，
+// 目标那一块可能已被丢掉，收窄后的查询仍能取到它（核心在硬上限之前先按身份过滤）。
+async function fetchFocusedState(ev, ref) {
+  const params = new URLSearchParams();
+  params.set("plugin", ev.source || "");
+  params.set("domain", ev.domain || "");
+  params.set("section", ref.section);
+  if (ref.row) params.set("row", ref.row);
+  const res = await fetch(withLang("/api/state?" + params.toString()));
+  if (!res.ok) throw new Error(t("common.unknownError"));
+  return res.json();
+}
+
 // jumpToStateEdit 跳回角色状态页那一行并点开它的修改入口。
-// 先切栏目、重新取快照（刚在别处改过时旧 DOM 不能信），再按插件名、块 key 与行 ID 找。
+// 先切栏目、重新取快照（刚在别处改过时旧 DOM 不能信），再按插件名、块 key 与行 ID 找；
+// 找不到时按身份定向再取一次直接打开修改表单——整页截断不该让可改的条目失去入口。
 async function jumpToStateEdit(ev) {
   const ref = ev && ev.ref;
   if (!ref || !ref.section) return;
@@ -2454,6 +2502,17 @@ async function jumpToStateEdit(ev) {
     break;
   }
   if (!target) {
+    try {
+      const found = findFocusedStateTarget(await fetchFocusedState(ev, ref), ev, ref);
+      const edits = (found && found.row && found.row.edits) || [];
+      const edit = edits.find((e) => !e.danger);
+      if (found && edit) {
+        startStateEdit({ pluginName: found.pluginName, section: found.section, row: found.row, edit });
+        return;
+      }
+    } catch {
+      // 读取失败与确实不在可修改范围走同一条提示：这一条现在打不开。
+    }
     // 不在可修改的范围内（例如超出状态页保留条数的旧日记）：说出来，别装作已经跳过去。
     stateMetaEl.classList.add("error");
     stateMetaEl.textContent = t("settings.day.editNotFound");
@@ -2483,14 +2542,14 @@ if (dayDateInput) {
 }
 if (btnDayPrev) {
   btnDayPrev.addEventListener("click", () => {
-    const base = dayDate || dayToday;
+    const base = daySelected || dayToday;
     if (base) loadDay(shiftDateStr(base, -1));
   });
 }
 if (btnDayNext) {
   // 未来日期由 loadDay 钳回服务端的今天，按钮在今天就禁用。
   btnDayNext.addEventListener("click", () => {
-    const base = dayDate || dayToday;
+    const base = daySelected || dayToday;
     if (base) loadDay(shiftDateStr(base, 1));
   });
 }
@@ -2499,7 +2558,7 @@ if (btnDayToday) {
   btnDayToday.addEventListener("click", () => loadDay(""));
 }
 if (btnDayRefresh) {
-  btnDayRefresh.addEventListener("click", () => loadDay(dayDate));
+  btnDayRefresh.addEventListener("click", () => loadDay(daySelected));
 }
 
 // ---------- 访问控制 ----------
@@ -4861,7 +4920,7 @@ function retranslate() {
     const nav = $(".settings-nav-item.active");
     if (nav && nav.dataset.section === "access") loadAccessState();
     if (nav && nav.dataset.section === "state") loadState();
-    if (nav && nav.dataset.section === "day") loadDay(dayDate);
+    if (nav && nav.dataset.section === "day") loadDay(daySelected);
     // 用量报表里几乎全是拼出来的文字：有上一份数据就地重画，没有再去取。
     if (nav && nav.dataset.section === "usage") {
       if (lastUsage) renderUsage(lastUsage);
