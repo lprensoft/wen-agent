@@ -2033,6 +2033,7 @@ function stateEditOpen() {
 }
 
 function stateSectionActive() {
+  if (!settingsView || settingsView.classList.contains("hidden")) return false;
   const nav = $(".settings-nav-item.active");
   return !!nav && nav.dataset.section === "state";
 }
@@ -2660,6 +2661,9 @@ $("#btn-access-logout").addEventListener("click", async () => {
 });
 
 function closeSettings() {
+  // 关闭设置页让还在路上的「从时间线跳转编辑」作废：请求随后返回时不该在聊天界面上弹出表单，
+  // 关闭后马上重新打开也一样，旧跳转的序号已经不在了。
+  stateJumpSeq++;
   settingsView.classList.add("hidden");
   // 设置页里也能改当前模型，回到聊天界面时把工具条上的显示对齐
   loadModelSwitcher();
