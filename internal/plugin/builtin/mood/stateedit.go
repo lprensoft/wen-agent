@@ -5,7 +5,6 @@ import (
 	"slices"
 	"strconv"
 	"strings"
-	"time"
 
 	"wen/internal/i18n"
 	"wen/internal/plugin"
@@ -63,7 +62,7 @@ func (p *Plugin) EditState(req plugin.StateEditRequest) error {
 	case stateOpSet:
 		return p.setMood(req, store, s)
 	case stateOpReset:
-		if err := store.Clear(); err != nil {
+		if err := store.Clear(s.decayPerHour, p.nowTime()); err != nil {
 			i18n.Logf(p.langOf(), "log.mood.state_edit_failed", "状态页修改心情失败：%v", err)
 			return errors.New(i18n.T(req.Lang, "plugin.mood.state.err.save_failed", "保存心情失败，请稍后重试。"))
 		}
@@ -93,7 +92,7 @@ func (p *Plugin) setMood(req plugin.StateEditRequest, store *Store, s settings) 
 	if valuePtr == nil && reasonPtr == nil {
 		return nil
 	}
-	if _, err := store.SetFields(valuePtr, reasonPtr, s.decayPerHour, time.Now()); err != nil {
+	if _, err := store.SetFields(valuePtr, reasonPtr, s.decayPerHour, p.nowTime()); err != nil {
 		i18n.Logf(p.langOf(), "log.mood.state_edit_failed", "状态页修改心情失败：%v", err)
 		return errors.New(i18n.T(req.Lang, "plugin.mood.state.err.save_failed", "保存心情失败，请稍后重试。"))
 	}

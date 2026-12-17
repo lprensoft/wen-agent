@@ -44,8 +44,8 @@ func TestInitDefaultsAndReentrant(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if p.storeFor("") == old {
-		t.Error("重新 Init 后域库表应当被重建")
+	if p.storeFor("") != old {
+		t.Error("同一目录重新 Init 后域库应复用同一实例与写入锁")
 	}
 	if s := p.snapshot(); s.decayPerHour != 20 || s.maxDelta != 5 {
 		t.Errorf("新配置未生效: %+v", s)

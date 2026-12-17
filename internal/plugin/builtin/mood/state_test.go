@@ -183,13 +183,13 @@ func TestClearAndPersistence(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(dir, "mood.json.tmp")); !os.IsNotExist(err) {
 		t.Error("原子写留下了 .tmp 文件")
 	}
-	if err := s.Clear(); err != nil {
+	if err := s.Clear(0, base); err != nil {
 		t.Fatal(err)
 	}
 	if _, ok, _ := s.Current(0, base); ok {
 		t.Error("清空后仍读到记录")
 	}
-	if err := s.Clear(); err != nil {
+	if err := s.Clear(0, base); err != nil {
 		t.Errorf("重复清空报错: %v", err)
 	}
 }

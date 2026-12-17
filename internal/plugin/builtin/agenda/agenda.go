@@ -176,12 +176,7 @@ func (p *Plugin) Init(ictx plugin.InitContext, cfg map[string]any) error {
 
 	p.Stop() // 重入：先停上一轮时钟，避免两套并行
 
-	p.storesMu.Lock()
-	p.stores = map[string]*Store{}
-	p.storesMu.Unlock()
-
 	p.mu.Lock()
-	defer p.mu.Unlock()
 	p.lang = ictx.Lang
 	if ictx.Clock != nil {
 		p.now = ictx.Clock.Now
@@ -190,7 +185,9 @@ func (p *Plugin) Init(ictx plugin.InitContext, cfg map[string]any) error {
 	if p.manual {
 		p.startupGrace = 0
 	}
-	p.base = filepath.Join(ictx.StateDir, "agenda")
+	newBase := filepath.Join(ictx.StateDir, "agenda")
+	oldBase := p.base
+	p.base = newBase
 	p.autoPlan = plugin.CfgBool(cfg, "auto_plan", true)
 	p.runActivities = plugin.CfgBool(cfg, "run_activities", true)
 	p.dayStartHour = plugin.CfgInt(cfg, "day_start_hour", defDayStartHour)
@@ -214,12 +211,42 @@ func (p *Plugin) Init(ictx plugin.InitContext, cfg map[string]any) error {
 	}
 	p.startedAt = p.now()
 
-	// 忙碌状态不落盘，权威在表里：重启后从「进行中且还没到点」的项重建
-	p.rebuildAvailabilityLocked()
+	lang := p.lang
+	nowFn := p.now
+	dayStartHour := p.dayStartHour
+	manual := p.manual
+	p.mu.Unlock()
 
+	// 同一目录的库在配置重载前后共用实例与写入锁：归档同步与正在执行的日程编辑
+	// 因此串行，不会拿旧计划覆盖新归档；只有目录换了才重建。
+	p.storesMu.Lock()
+	if p.stores == nil || oldBase != newBase {
+		p.stores = map[string]*Store{}
+	}
+	p.storesMu.Unlock()
+	p.configureStores(lang, nowFn, dayStartHour)
+
+	now := nowFn()
+	// 忙碌状态不落盘，权威在表里：重启后从「进行中且还没到点」的项重建。
+	// 必须先释放 p.mu：读表要拿各域库自己的锁，而 storeFor 还要拿 p.mu 的读锁。
+	p.rebuildAvailability(newBase, now, dayStartHour)
+
+	// 归档在启动时也同步一次：老版本留下的今日表补进 history，过期归档当场清掉。
+	for _, tag := range plugin.ReadDomains(newBase, plugin.Scope{}) {
+		st := p.storeFor(tag)
+		if st == nil {
+			continue
+		}
+		st.SyncArchive(now)
+	}
+
+	// 循环起在锁内，与 cancel 的记录是同一步：分成两步的话，中间来一次 Stop
+	// 会看到 cancel 还是 nil，于是这个刚起来的循环就没人停得掉了。
+	p.mu.Lock()
+	defer p.mu.Unlock()
 	p.ctx, p.cancel = context.WithCancel(context.Background())
 	p.wake = make(chan struct{}, 1)
-	if p.manual {
+	if manual {
 		return nil // 手动时间线：不启循环，RunBackground 显式驱动
 	}
 	p.wg.Add(1)
@@ -324,10 +351,22 @@ func (s settings) today(now time.Time) time.Time { return logicalDay(now, s.dayS
 // 同一条规则）。后台轮次的域由会话当前人格裁决，因此开始 / 结束轮次里的工具按 id
 // 在可读域里找这一项、写回它所在的域；找不到就报「没有这一项」，派发记录不回滚。
 
+// configureStores 把新配置同步给已经建好的库；库的字段由它自己的锁保护。
+// 调用方不能持有 p.mu：这里会拿各域库的锁。
+func (p *Plugin) configureStores(lang string, now func() time.Time, dayStartHour int) {
+	p.storesMu.Lock()
+	defer p.storesMu.Unlock()
+	for _, st := range p.stores {
+		st.configure(lang, now, dayStartHour)
+	}
+}
+
 // storeFor 返回某个可见域的库（惰性创建）。未初始化时返回 nil。
 func (p *Plugin) storeFor(tag string) *Store {
 	p.mu.RLock()
 	base := p.base
+	now := p.now
+	dayStartHour := p.dayStartHour
 	p.mu.RUnlock()
 	if base == "" {
 		return nil
@@ -341,6 +380,8 @@ func (p *Plugin) storeFor(tag string) *Store {
 		return s
 	}
 	s := NewStore(p.langOf(), plugin.DomainDir(base, tag))
+	s.now = now
+	s.dayStartHour = dayStartHour
 	p.stores[tag] = s
 	return s
 }
@@ -417,16 +458,20 @@ func setAvailability(it *Item, day time.Time, dayStartHour int, now time.Time) {
 
 func clearAvailability() { availability.Clear(availabilitySource) }
 
-// rebuildAvailabilityLocked 在启动时从各域的表重建忙碌状态：进行中、还没到点的项。
-// 多个域都有时取档位最高的（公告板每个来源只有一条）。调用方需持有 p.mu。
-func (p *Plugin) rebuildAvailabilityLocked() {
+// rebuildAvailability 在启动时从各域的表重建忙碌状态：进行中、还没到点的项。
+// 多个域都有时取档位最高的（公告板每个来源只有一条）。读表走各域共用的库，
+// 调用方不能持有 p.mu。
+func (p *Plugin) rebuildAvailability(base string, now time.Time, dayStartHour int) {
 	clearAvailability()
-	now := p.now()
-	day := logicalDay(now, p.dayStartHour)
+	day := logicalDay(now, dayStartHour)
 	var best *Item
 	var bestLvl availability.Level
-	for _, tag := range plugin.ReadDomains(p.base, plugin.Scope{}) {
-		pl, err := NewStore(p.lang, plugin.DomainDir(p.base, tag)).LoadPlan()
+	for _, tag := range plugin.ReadDomains(base, plugin.Scope{}) {
+		st := p.storeFor(tag)
+		if st == nil {
+			continue
+		}
+		pl, err := st.LoadPlan()
 		if err != nil || pl.Date != day.Format(dateLayout) {
 			continue
 		}
@@ -435,7 +480,7 @@ func (p *Plugin) rebuildAvailabilityLocked() {
 			if it.Status != statusOngoing || it.WithUser {
 				continue
 			}
-			if _, end := it.span(day, p.dayStartHour); !end.After(now) {
+			if _, end := it.span(day, dayStartHour); !end.After(now) {
 				continue
 			}
 			lvl, _ := availability.ParseLevel(it.Busy)
@@ -446,7 +491,7 @@ func (p *Plugin) rebuildAvailabilityLocked() {
 		}
 	}
 	if best != nil {
-		setAvailability(best, day, p.dayStartHour, now)
+		setAvailability(best, day, dayStartHour, now)
 	}
 }
 

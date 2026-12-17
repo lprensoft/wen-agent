@@ -121,3 +121,70 @@ func TestInitTrimsExpiredEvents(t *testing.T) {
 		t.Fatalf("初始化后盘上的过期事件未清理：%+v", st.Events)
 	}
 }
+
+// 重启后事件仍在；状态文件损坏时插件照常启动、DayEvents 返回空而不是崩掉。
+func TestDayEventsAfterRestartAndCorruptState(t *testing.T) {
+	now := time.Date(2026, 12, 17, 12, 0, 0, 0, time.Local)
+	dir := t.TempDir()
+	raw, err := json.Marshal(state{Events: []Event{
+		{ID: "1", At: now.Add(-time.Hour), Kind: "朋友的消息", Text: "重启前的事", Read: []string{}},
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "state.json"), raw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	p := New()
+	if err := p.Init(plugin.InitContext{StateDir: dir, Lang: "zh", Clock: clock.NewManual(now)}, nil); err != nil {
+		t.Fatal(err)
+	}
+	got := p.DayEvents(plugin.DayQuery{Lang: "zh", Date: now.Format(dateLayout)})
+	if len(got) != 1 || got[0].Text != "重启前的事" {
+		t.Fatalf("重启后 DayEvents = %+v", got)
+	}
+
+	if err := os.WriteFile(filepath.Join(dir, "state.json"), []byte("{坏掉的状态"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	p2 := New()
+	if err := p2.Init(plugin.InitContext{StateDir: dir, Lang: "zh", Clock: clock.NewManual(now)}, nil); err != nil {
+		t.Fatalf("坏状态文件不该让插件起不来: %v", err)
+	}
+	if got := p2.DayEvents(plugin.DayQuery{Lang: "zh", Date: now.Format(dateLayout)}); len(got) != 0 {
+		t.Fatalf("坏状态文件仍返回事件: %+v", got)
+	}
+}
+
+// 每次落盘都执行保留期清理：心跳概率未中等分支触发保存时，盘上不能留下过期事件。
+func TestSaveStateTrimsExpiredEvents(t *testing.T) {
+	now := time.Date(2026, 12, 17, 12, 0, 0, 0, time.Local)
+	dir := t.TempDir()
+	p := New()
+	p.lang = "zh"
+	p.clock = clock.NewManual(now)
+	p.base = dir
+	p.st.Events = []Event{
+		{ID: "old", At: now.AddDate(0, 0, -(eventRetentionDays + 1)), Kind: "一通电话", Text: "过期的事", Read: []string{}},
+		{ID: "fresh", At: now.Add(-time.Hour), Kind: "一通电话", Text: "刚刚", Read: []string{}},
+	}
+	p.saveState()
+
+	disk, err := os.ReadFile(filepath.Join(dir, "state.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var st state
+	if err := json.Unmarshal(disk, &st); err != nil {
+		t.Fatal(err)
+	}
+	if len(st.Events) != 1 || st.Events[0].ID != "fresh" {
+		t.Fatalf("落盘后盘上的过期事件未清理：%+v", st.Events)
+	}
+	p.mu.RLock()
+	inMem := append([]Event(nil), p.st.Events...)
+	p.mu.RUnlock()
+	if len(inMem) != 1 || inMem[0].ID != "fresh" {
+		t.Fatalf("落盘后内存里的过期事件未清理：%+v", inMem)
+	}
+}

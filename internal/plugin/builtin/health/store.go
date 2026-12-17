@@ -2,16 +2,58 @@ package health
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"wen/internal/atomicfile"
+	"wen/internal/i18n"
 	"wen/internal/prompt"
 )
+
+// errHistoryCorrupt 标出 history.json 内容损坏；读取时的临时 I/O 错误不带这个
+// 标记，处理方式相反：临时读不到时保留原文件、等下次重试，不能从空表覆盖。
+var errHistoryCorrupt = errors.New("health history corrupt")
+
+var historyKeySeq uint64
+
+// newHistoryKey 给一次新病程生成跨清除周期唯一的身份：清掉身体状况后序号会
+// 从 1 重新开始，但旧历史可能还在，历史去重不能只看序号。
+func newHistoryKey() string {
+	return fmt.Sprintf("%x-%x", time.Now().UnixNano(), atomic.AddUint64(&historyKeySeq, 1))
+}
+
+const (
+	// historyRetentionDays 是病程记录保留的天数，与「她的一天」回看窗口对齐。
+	historyRetentionDays = 90
+	maxHistoryEntries    = 600
+
+	historyDateLayout = "2006-01-02"
+	historyOnset      = "onset"
+	historyRecovered  = "recovered"
+)
+
+// HistoryEntry 是一条病程记录：登记时记发作，标记痊愈或走完病程时记痊愈。
+// ConditionID 是这次病程的稳定身份，与 Kind 一起确定一条记录；写入失败后重试
+// 或读取路径补记时据此去重，不再依赖发生时刻。
+type HistoryEntry struct {
+	ConditionID string    `json:"condition_id,omitempty"`
+	At          time.Time `json:"at"`
+	Kind        string    `json:"kind"`
+	Name        string    `json:"name"`
+	Peak        int       `json:"peak,omitempty"`
+	Care        string    `json:"care,omitempty"`
+}
+
+type historyFile struct {
+	Entries []HistoryEntry `json:"entries"`
+}
 
 // file 是一个可见域落盘的全部内容。
 type file struct {
@@ -20,6 +62,10 @@ type file struct {
 	// 上一次痊愈的时刻与那条状况的名字：冷却与「刚病好」的提示都从这里算。
 	LastRecovered time.Time `json:"last_recovered"`
 	LastName      string    `json:"last_name,omitempty"`
+	// Pending 是已经发生在身体上、却还没确认写进 history.json 的病程记录。它与
+	// 状况一起原子落盘：历史写失败时留在这里由读取路径展示、下次写入补记，写成功
+	// 后再清掉，因此结算移走的状况也不会丢失发作与痊愈记录。
+	Pending []HistoryEntry `json:"pending_history,omitempty"`
 }
 
 // Limits 是登记时的硬约束，来自插件配置。
@@ -110,7 +156,7 @@ func (s *Store) Add(name, severity string, onset time.Time, days int, care strin
 	if err != nil {
 		return Condition{}, err
 	}
-	settle(&f, now)
+	recs := settle(&f, now)
 
 	if !f.LastRecovered.IsZero() && lim.Cooldown > 0 {
 		if since := now.Sub(f.LastRecovered); since >= 0 && since < lim.Cooldown {
@@ -141,6 +187,7 @@ func (s *Store) Add(name, severity string, onset time.Time, days int, care strin
 	f.Seq++
 	c := Condition{
 		ID:         fmt.Sprintf("%d", f.Seq),
+		HistoryKey: newHistoryKey(),
 		Name:       name,
 		Peak:       peak,
 		Onset:      onset,
@@ -148,11 +195,18 @@ func (s *Store) Add(name, severity string, onset time.Time, days int, care strin
 		Care:       care,
 		ProgressAt: onset,
 		Cued:       !onset.After(now), // 此刻就发作的不需要开口理由：模型正在这一轮里
+		// 此刻就发作算已经发生，当场记历史；预计稍后发作的等到了发作时刻再记。
+		OnsetRecorded: !onset.After(now),
+	}
+	if c.OnsetRecorded {
+		recs = append(recs, onsetEntry(c))
 	}
 	f.Conditions = append(f.Conditions, c)
+	f.Pending = trimHistoryEntries(append(f.Pending, recs...), now)
 	if err := s.save(f); err != nil {
 		return Condition{}, err
 	}
+	s.flushHistoryLocked(&f, now)
 	return c, nil
 }
 
@@ -194,7 +248,7 @@ func (s *Store) Apply(name string, u Update, now time.Time, lim Limits) (Conditi
 	if err != nil {
 		return Condition{}, nil, err
 	}
-	settle(&f, now)
+	recs := settle(&f, now)
 
 	i, err := pick(s.lang, f.Conditions, name)
 	if err != nil {
@@ -204,11 +258,19 @@ func (s *Store) Apply(name string, u Update, now time.Time, lim Limits) (Conditi
 	var changes []string
 
 	if u.Recovered {
+		// 还没发作就标记痊愈：这只是取消了还没发生的事，不记痊愈历史，也不进入
+		// 病后冷却——那一场从头到尾没有发生。
+		pendingCancel := now.Before(c.Onset)
 		f.Conditions = append(f.Conditions[:i], f.Conditions[i+1:]...)
-		f.LastRecovered, f.LastName = now, c.Name
+		if !pendingCancel {
+			f.LastRecovered, f.LastName = now, c.Name
+			recs = append(recs, recoveryEntry(c, now))
+		}
+		f.Pending = trimHistoryEntries(append(f.Pending, recs...), now)
 		if err := s.save(f); err != nil {
 			return Condition{}, nil, err
 		}
+		s.flushHistoryLocked(&f, now)
 		c.Progress, c.ProgressAt = 1, now
 		return c, []string{prompt.T(s.lang, "prompt.health.change.recovered", "已痊愈")}, nil
 	}
@@ -244,9 +306,11 @@ func (s *Store) Apply(name string, u Update, now time.Time, lim Limits) (Conditi
 		}
 	}
 	f.Conditions[i] = c
+	f.Pending = trimHistoryEntries(append(f.Pending, recs...), now)
 	if err := s.save(f); err != nil {
 		return Condition{}, nil, err
 	}
+	s.flushHistoryLocked(&f, now)
 	return c, changes, nil
 }
 
@@ -286,23 +350,57 @@ func (s *Store) Clear() ([]string, error) {
 	if err := os.Remove(s.path); err != nil && !os.IsNotExist(err) {
 		return nil, fmt.Errorf(prompt.T(s.lang, "prompt.health.store.clear_failed", "清除身体状况失败: %w"), err)
 	}
+	// 病程历史也属于「全部身体状况」：清除后「她的一天」里不该还留着之前的病程。
+	if err := os.Remove(s.historyPath()); err != nil && !os.IsNotExist(err) {
+		// 身体状况文件已经删掉：仍把 ids 交回去，调用方要撤回这些状况的开口理由。
+		return ids, fmt.Errorf(prompt.T(s.lang, "prompt.health.store.clear_failed", "清除身体状况失败: %w"), err)
+	}
 	return ids, nil
 }
 
-// settle 把已走完病程的状况折进「上次痊愈」并移出列表。调用方持锁，且只在写入
-// 路径上落盘。
-func settle(f *file, now time.Time) {
+// onsetEntry 把一条已发作状况的发作记录做成历史条目，严重度与处理方式取发作
+// 当下的值，之后改动处理方式也不会改写已经发生的这一条。
+func onsetEntry(c Condition) HistoryEntry {
+	return HistoryEntry{ConditionID: historyKeyOf(c), At: c.Onset, Kind: historyOnset, Name: c.Name, Peak: c.Peak, Care: c.Care}
+}
+
+// recoveryEntry 把一条状况的痊愈记录做成历史条目。
+func recoveryEntry(c Condition, at time.Time) HistoryEntry {
+	return HistoryEntry{ConditionID: historyKeyOf(c), At: at, Kind: historyRecovered, Name: c.Name, Peak: c.Peak, Care: c.Care}
+}
+
+// historyKeyOf 是这次病程在历史里的身份；旧文件没有 HistoryKey 时退回状况 ID。
+func historyKeyOf(c Condition) string {
+	if c.HistoryKey != "" {
+		return c.HistoryKey
+	}
+	return c.ID
+}
+
+// settle 把到点发作的状况记成发生（返回发作记录），把已走完病程的状况折进
+// 「上次痊愈」并移出列表（返回痊愈记录）。返回的条目由调用方并入待写队列，与
+// 状况一起保存后再写历史。调用方持锁，且只在写入路径上落盘。
+func settle(f *file, now time.Time) []HistoryEntry {
+	var done []HistoryEntry
 	kept := f.Conditions[:0]
-	for _, c := range f.Conditions {
+	for i := range f.Conditions {
+		c := f.Conditions[i]
+		if !c.OnsetRecorded && !now.Before(c.Onset) {
+			done = append(done, onsetEntry(c))
+			c.OnsetRecorded = true
+		}
 		if c.progressAt(now) >= 1 {
-			if at := c.recoveryAt(); at.After(f.LastRecovered) {
+			at := c.recoveryAt()
+			if at.After(f.LastRecovered) {
 				f.LastRecovered, f.LastName = at, c.Name
 			}
+			done = append(done, recoveryEntry(c, at))
 			continue
 		}
 		kept = append(kept, c)
 	}
 	f.Conditions = kept
+	return done
 }
 
 // pick 按名字找状况；名字为空且只有一条时默认指它。
@@ -413,4 +511,267 @@ func (s *Store) save(f file) error {
 		return fmt.Errorf(prompt.T(s.lang, "prompt.health.store.save_failed", "保存身体状况失败: %w"), err)
 	}
 	return nil
+}
+
+// ---------- 病程历史 ----------
+
+func (s *Store) historyPath() string { return filepath.Join(s.dir, "history.json") }
+
+func (s *Store) loadHistory() (historyFile, error) {
+	var f historyFile
+	raw, err := os.ReadFile(s.historyPath())
+	if err != nil {
+		if os.IsNotExist(err) {
+			return f, nil
+		}
+		return f, err
+	}
+	if err := json.Unmarshal(raw, &f); err != nil {
+		return historyFile{}, fmt.Errorf("%w: %v", errHistoryCorrupt, err)
+	}
+	return f, nil
+}
+
+func (s *Store) saveHistory(f historyFile) error {
+	raw, err := json.MarshalIndent(f, "", "  ")
+	if err != nil {
+		return err
+	}
+	if err := os.MkdirAll(s.dir, 0o700); err != nil {
+		return err
+	}
+	path := s.historyPath()
+	tmp := path + ".tmp"
+	if err := os.WriteFile(tmp, raw, 0o600); err != nil {
+		return err
+	}
+	if err := atomicfile.Rename(tmp, path); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	return nil
+}
+
+// flushHistoryLocked 把状态文件里待写的病程记录并入历史，成功后再清掉这批记录。
+// 调用方需持有 s.mu。历史写失败时待写记录仍留在已保存的状态里，读取路径继续
+// 展示，下一次写入或启动时重试；历史按病程身份去重，重试不会产生重复条目。
+func (s *Store) flushHistoryLocked(f *file, now time.Time) {
+	if len(f.Pending) == 0 {
+		return
+	}
+	hf, err := s.loadHistory()
+	if err != nil {
+		i18n.Logf(s.lang, "log.health.history_corrupt", "health: 读取健康状况历史失败: %v", err)
+		if !errors.Is(err, errHistoryCorrupt) {
+			// 文件被短暂占用等 I/O 错误：原文件还在，这次先不写，待写队列留到下次。
+			return
+		}
+		hf = historyFile{}
+	}
+	for _, e := range f.Pending {
+		if historyHas(hf.Entries, e) {
+			continue
+		}
+		hf.Entries = append(hf.Entries, e)
+	}
+	hf.Entries = trimHistoryEntries(hf.Entries, now)
+	if err := s.saveHistory(hf); err != nil {
+		i18n.Logf(s.lang, "log.health.history_save_failed", "health: 保存健康状况历史失败: %v", err)
+		return
+	}
+	// 历史已经落盘：从磁盘上的最新状态里只删掉刚写成功的这批待写记录。不能直接
+	// 保存手里的 f——配置重载或另一个实例可能已经改过状态（比如标记痊愈），
+	// 拿旧快照整份覆盖会把新状态退回去。
+	flushed := f.Pending
+	cur, err := s.load()
+	if err != nil {
+		i18n.Logf(s.lang, "log.health.pending_clear_failed", "health: 清理待写病程记录失败: %v", err)
+		return
+	}
+	cur.Pending = trimHistoryEntries(removeHistoryEntries(cur.Pending, flushed), now)
+	if err := s.save(cur); err != nil {
+		i18n.Logf(s.lang, "log.health.pending_clear_failed", "health: 清理待写病程记录失败: %v", err)
+		return
+	}
+	*f = cur
+}
+
+// removeHistoryEntries 从列表里去掉与 drop 中按病程身份匹配的条目。
+func removeHistoryEntries(entries, drop []HistoryEntry) []HistoryEntry {
+	if len(entries) == 0 || len(drop) == 0 {
+		return entries
+	}
+	kept := make([]HistoryEntry, 0, len(entries))
+	for _, e := range entries {
+		if !historyHas(drop, e) {
+			kept = append(kept, e)
+		}
+	}
+	return kept
+}
+
+// FlushPending 在启动或配置重载时补写上次没写成功的病程记录。
+// 先把过期待写条目从状态文件里裁掉并落盘：即使历史仍不可写，过期记录也不会
+// 一直积在 health.json 里。
+func (s *Store) FlushPending(now time.Time) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	f, err := s.load()
+	if err != nil || len(f.Pending) == 0 {
+		return
+	}
+	trimmed := trimHistoryEntries(f.Pending, now)
+	if len(trimmed) != len(f.Pending) {
+		f.Pending = trimmed
+		if err := s.save(f); err != nil {
+			i18n.Logf(s.lang, "log.health.pending_clear_failed", "health: 清理待写病程记录失败: %v", err)
+		}
+	}
+	if len(f.Pending) > 0 {
+		s.flushHistoryLocked(&f, now)
+	}
+}
+
+// historyHas 判断同一条病程记录是否已经出现在列表里：同一个 ConditionID 的
+// 同种记录唯一，重试发生在不同时刻也认得出来；旧数据没有 ConditionID 时退回
+// 同名且同发生时刻。
+func historyHas(entries []HistoryEntry, e HistoryEntry) bool {
+	for _, x := range entries {
+		if x.Kind != e.Kind {
+			continue
+		}
+		if x.ConditionID != "" && e.ConditionID != "" {
+			if x.ConditionID == e.ConditionID {
+				return true
+			}
+			continue
+		}
+		if x.Name == e.Name && x.At.Equal(e.At) {
+			return true
+		}
+	}
+	return false
+}
+
+// History 只读地返回本域的病程记录副本。
+func (s *Store) History() ([]HistoryEntry, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	f, err := s.loadHistory()
+	if err != nil {
+		return nil, err
+	}
+	out := make([]HistoryEntry, len(f.Entries))
+	copy(out, f.Entries)
+	return out, nil
+}
+
+// DayEntries 在同一把锁内取出一份一致的病程快照：已写入历史、状态文件里待写的
+// 队列，以及磁盘上还没落盘的发作与自然痊愈。三次分开读取会在写入发生时漏掉事件。
+// 读取路径不写盘，返回的条目由调用方按当天过滤。
+func (s *Store) DayEntries(now time.Time) (entries []HistoryEntry, historyErr, stateErr error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	hf, err := s.loadHistory()
+	if err != nil {
+		historyErr = err
+	} else {
+		entries = append(entries, hf.Entries...)
+	}
+	f, err := s.load()
+	if err != nil {
+		stateErr = err
+		return entries, historyErr, stateErr
+	}
+	entries = appendHistoryEntries(entries, f.Pending...)
+	for _, c := range f.Conditions {
+		if !c.OnsetRecorded && !now.Before(c.Onset) {
+			entries = appendHistoryEntries(entries, onsetEntry(c))
+		}
+		if c.progressAt(now) >= 1 {
+			entries = appendHistoryEntries(entries, recoveryEntry(c, c.recoveryAt()))
+		}
+	}
+	return entries, historyErr, stateErr
+}
+
+// Completed 只读地给出磁盘上已走完病程、但还没被写入路径折算掉的状况，
+// 按预计痊愈时刻变成痊愈记录。
+func (s *Store) Completed(now time.Time) ([]HistoryEntry, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	f, err := s.load()
+	if err != nil {
+		return nil, err
+	}
+	var out []HistoryEntry
+	for _, c := range f.Conditions {
+		if c.progressAt(now) >= 1 {
+			out = append(out, recoveryEntry(c, c.recoveryAt()))
+		}
+	}
+	return out, nil
+}
+
+// retentionCutoffDay 返回按本地自然日算的保留期截止日。查询与清理共用同一口径：
+// 边界那天整天的记录都保留，不会出现「重启前看得到、重启后消失」。
+func retentionCutoffDay(now time.Time) string {
+	return now.AddDate(0, 0, -historyRetentionDays).Format(historyDateLayout)
+}
+
+// withinHistoryRetention 判断一条记录是否还在保留期内（按自然日）。
+func withinHistoryRetention(e HistoryEntry, cutoffDay string) bool {
+	return !e.At.IsZero() && e.At.Format(historyDateLayout) >= cutoffDay
+}
+
+// trimHistoryEntries 按保留期与条数上限裁剪病程记录；历史文件与待写队列共用
+// 同一口径，避免长期写不进历史时队列在磁盘上无限堆积。
+func trimHistoryEntries(entries []HistoryEntry, now time.Time) []HistoryEntry {
+	cutoffDay := retentionCutoffDay(now)
+	kept := make([]HistoryEntry, 0, len(entries))
+	for _, e := range entries {
+		if !withinHistoryRetention(e, cutoffDay) {
+			continue
+		}
+		kept = append(kept, e)
+	}
+	sort.SliceStable(kept, func(i, j int) bool { return kept[i].At.Before(kept[j].At) })
+	if len(kept) > maxHistoryEntries {
+		kept = kept[len(kept)-maxHistoryEntries:]
+	}
+	return kept
+}
+
+// UnrecordedOnsets 只读地给出已经到点发作、但还没写进历史的状况对应的发作记录。
+// 读取路径不写盘：延迟发作刚发生时靠它补上那一条，等写入路径补记后不再重复。
+func (s *Store) UnrecordedOnsets(now time.Time) ([]HistoryEntry, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	f, err := s.load()
+	if err != nil {
+		return nil, err
+	}
+	var out []HistoryEntry
+	for _, c := range f.Conditions {
+		if !c.OnsetRecorded && !now.Before(c.Onset) {
+			out = append(out, onsetEntry(c))
+		}
+	}
+	return out, nil
+}
+
+// PruneHistory 清掉保留期外的病程记录；文件损坏时保留原样并返回错误。
+func (s *Store) PruneHistory(now time.Time) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	f, err := s.loadHistory()
+	if err != nil {
+		return err
+	}
+	kept := trimHistoryEntries(f.Entries, now)
+	if len(kept) == len(f.Entries) {
+		return nil
+	}
+	f.Entries = kept
+	return s.saveHistory(f)
 }

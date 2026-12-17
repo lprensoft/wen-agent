@@ -280,7 +280,13 @@ func (t *setPlanTool) Execute(ctx context.Context, args json.RawMessage) (string
 				}
 			}
 		}
-		pl.Date, pl.Weekday, pl.PlannedAt = today, weekdayName(s.lang, day), now
+		// 重排是一张新表：即使时钟被固定在同一个时刻（手动时间线），创建身份也要
+		// 变大，否则归档会把重排后的项当成上一张表的同一项而沿用旧的绝对时刻。
+		plannedAt := now
+		if !plannedAt.After(pl.PlannedAt) {
+			plannedAt = pl.PlannedAt.Add(time.Nanosecond)
+		}
+		pl.Date, pl.Weekday, pl.PlannedAt = today, weekdayName(s.lang, day), plannedAt
 		pl.Note = squash(a.Note)
 		pl.Items = items
 		return true, nil

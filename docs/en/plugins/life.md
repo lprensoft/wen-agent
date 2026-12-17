@@ -121,6 +121,7 @@ A character should have a day of its own outside your conversations, but the mod
 | `max_inject_bytes` | 2048 | The combined byte limit on both injected blocks |
 
 - **Character state page**: today's plan with each item's time and status, plus upcoming commitments; cancelled items are omitted. Unfinished items can have their title, time and place edited, or be cancelled there.
+- **Kept for the Her day page**: each day's plan is mirrored to `history/<date>.json` in its domain directory whenever it is saved, keeping the last 90 days, with expired archives removed on save and at start-up. Each item appears on the local calendar day it actually starts (an early-morning item before `day_start_hour` belongs to the next day), and the archive also records each item's absolute start time so later changes to `day_start_hour` do not move already archived days; cancelled items are omitted, and an unfinished item of today carries a ref back to its row on the Character state page for editing, while past days are read-only. One corrupt archive skips only that day and does not affect the others.
 
 ## Life events (life_event plugin)
 
@@ -244,6 +245,7 @@ The character's state should be changed by interaction and should also settle on
 | `max_delta_per_call` | 30 | The cap on the absolute value of one adjustment. Lower it to make feelings change gradually, so one sentence cannot go from happy to devastated |
 
 - **Character state page and chat strip**: mood and its cause; set them to a value there or reset. The strip at the top of the chat shows the mood summary.
+- **Kept for the Her day page**: one entry is recorded only when the mood changes band (the bands before and after plus the cause at the time), keeping the last 90 days and at most 600 entries, with expired entries removed at start-up. Each entry is contributed to the Her day page by the local calendar day it happened, worded in the current language as a band change; manual edits on the state page are recorded as well, and a corrupt history file is logged and restarted empty without affecting the current mood.
 
 ## Health (health plugin)
 
@@ -254,7 +256,7 @@ People catch a chill now and then, get headaches, eat something bad; a character
 - **There is an aftermath**: during the cooldown, "still a bit weak" is injected; for an equally long stretch after the cooldown, "catching cold easily lately" is, with susceptibility based only on what the plugin itself knows (having just recovered). Triggers like weather and fatigue are for the model to judge from context.
 - **Only everyday ailments**: the criteria draw a red line — nothing requiring emergency care or hospitalization, and no using illness for drama. Its effects on mood and fatigue are not coupled in code; the criteria ask the model to express them with `adjust_mood` / `adjust_body_state` while registering. Guidance on being quiet and low on energy while ill is appended to the state block rather than made into a new mechanism.
 - **Tools**: `set_condition` (record the name, the worst tier it will reach, how many hours until onset, how many days it runs and how it is being handled) and `update_condition` (change the treatment, adjust the severity, mark recovery). Stored once per visibility scope.
-- **Status line and one-click clear**: while something is going on, `/status` gains a line "🤒 Body: …", and the gear on the settings page has "clear all conditions", which clears the recovery record along with it so the cooldown lifts, covering the separate copies each persona keeps. It cannot be undone.
+- **Status line and one-click clear**: while something is going on, `/status` gains a line "🤒 Body: …", and the gear on the settings page has "clear all conditions", which clears the recovery record and the course history along with it so the cooldown lifts, covering the separate copies each persona keeps. It cannot be undone.
 
 | Setting | Default | Description |
 |---|---|---|
@@ -263,6 +265,7 @@ People catch a chill now and then, get headaches, eat something bad; a character
 | `max_severity` | Miserable | The severity ceiling: a little under the weather / miserable / laid up. Anything the model reports above it is clamped and the model is told |
 
 - **Character state page**: conditions still running their course and how they are being handled; severity and care can be changed or the condition marked recovered there. A legacy client that submits severity alone is taken at its word; a full-form submission whose severity no longer matches the current band cannot be told apart from the course itself having crossed a band, so the page is asked to refresh.
+- **Kept for the Her day page**: an onset is recorded at registration only when the condition starts right away (with severity and care); a delayed onset is recorded once its time comes, using the severity and care in effect then, and a condition cancelled before onset leaves neither an onset nor a recovery entry. A recovery is recorded when marked recovered by hand; a natural recovery not yet settled by a write is derived from the running course at query time without writing anything, then stored as history when the next write settles it, so it is never duplicated. Records keep the last 90 days, at most 600 entries, filtered and pruned by local calendar day (the whole boundary day is kept); each appears on its local calendar day, and when either the history or the condition file is unreadable it is logged and degraded while the other side keeps showing.
 
 ## Presence (presence plugin)
 

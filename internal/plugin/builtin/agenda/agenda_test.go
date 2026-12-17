@@ -1088,6 +1088,31 @@ func TestInitReentrant(t *testing.T) {
 	h.p.Stop()
 }
 
+// 配置重载复用同一目录的库与写入锁：归档同步与在途日程编辑因此串行，
+// 新配置（语言、时钟、日界线）也同步进库里。
+func TestInitReusesStoresOnReload(t *testing.T) {
+	h := newHarness(t, false, map[string]any{"day_start_hour": 4})
+	h.clk.set(at(14, 0))
+	old := h.p.storeFor("")
+	dir := filepath.Dir(h.p.base)
+	if err := h.p.Init(plugin.InitContext{StateDir: dir, Sessions: h.sessions, Lang: "en"}, map[string]any{"day_start_hour": 0}); err != nil {
+		t.Fatal(err)
+	}
+	h.p.Stop()
+	if h.p.storeFor("") != old {
+		t.Fatal("同一目录重新 Init 后域库应复用同一实例与写入锁")
+	}
+	old.mu.Lock()
+	gotLang, gotHour, gotNow := old.lang, old.dayStartHour, old.clockNow()
+	old.mu.Unlock()
+	if gotLang != "en" || gotHour != 0 {
+		t.Fatalf("重载后库配置未更新: lang=%q dayStartHour=%d", gotLang, gotHour)
+	}
+	if !gotNow.Equal(h.clk.now()) {
+		t.Fatalf("重载后库时钟未更新: %v", gotNow)
+	}
+}
+
 func TestStatusLines(t *testing.T) {
 	h := newHarness(t, false, nil)
 	if got := h.p.StatusLines(""); len(got) != 1 || got[0] != "📅 日程：今天尚未排表" {

@@ -64,7 +64,10 @@ const (
 // Progress / ProgressAt 是病程进度的折算基准：改处理方式时先把进度折算到此刻再
 // 换速率，读取路径只折算不回写。刚登记时基准就是发作时刻、进度为 0。
 type Condition struct {
-	ID         string    `json:"id"`
+	ID string `json:"id"`
+	// HistoryKey 是这次病程在病程历史里的稳定身份。序号会在清除后复用，历史
+	// 去重与补记认的是这个键，不是 ID。
+	HistoryKey string    `json:"history_key,omitempty"`
 	Name       string    `json:"name"`
 	Peak       int       `json:"peak"`  // 峰值严重度 0-100
 	Onset      time.Time `json:"onset"` // 预计（或实际）发作时刻
@@ -73,6 +76,9 @@ type Condition struct {
 	Progress   float64   `json:"progress"`
 	ProgressAt time.Time `json:"progress_at"`
 	Cued       bool      `json:"cued,omitempty"` // 发作的开口理由是否已投递（或已错过）
+	// OnsetRecorded 表示这次发作已经写进病程历史。立即发作的状况登记当下就记；
+	// 预计稍后发作的先留 false，到点后由写入路径补记，读取路径据此补上还没落盘的发作。
+	OnsetRecorded bool `json:"onset_recorded,omitempty"`
 }
 
 // 阶段。
