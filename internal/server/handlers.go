@@ -290,12 +290,15 @@ func (s *Server) state(w http.ResponseWriter, r *http.Request) {
 		d := q.Get("domain")
 		focus.Domain = &d
 	}
+	// pinned 先于定向收窄生效：pinned=1 与定向参数组合时仍只返回置顶块，
+	// 且行身份与编辑描述照样裁掉（与不带定向参数的 pinned 查询一致）。
+	pinned := q.Get("pinned")
+	pinnedOnly := pinned == "1" || pinned == "true"
 	if !focus.Empty() {
-		writeJSON(w, http.StatusOK, s.plugins.StateFocused(reqLang(r), focus))
+		writeJSON(w, http.StatusOK, s.plugins.StateFocused(reqLang(r), pinnedOnly, focus))
 		return
 	}
-	pinned := q.Get("pinned")
-	writeJSON(w, http.StatusOK, s.plugins.State(reqLang(r), pinned == "1" || pinned == "true"))
+	writeJSON(w, http.StatusOK, s.plugins.State(reqLang(r), pinnedOnly))
 }
 
 // day 返回启用插件贡献的某一天记录（「她的一天」）。

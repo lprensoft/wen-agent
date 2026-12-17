@@ -170,9 +170,11 @@ func (m *Manager) State(lang string, pinnedOnly bool) StateSnapshot {
 }
 
 // StateFocused 按 StateFocus 收窄一次状态查询：只返回命中的插件、块与行。
+// pinnedOnly 与 State 同一语义，且先于定向收窄执行：置顶查询仍会丢掉非置顶块、
+// 裁掉行身份与编辑描述，定向参数不能把置顶响应里本不该有的东西捞回来。
 // 收窄发生在核心的硬上限之前，因此整页快照被截断时仍能取到目标那一行。
-func (m *Manager) StateFocused(lang string, focus StateFocus) StateSnapshot {
-	return m.state(lang, false, focus)
+func (m *Manager) StateFocused(lang string, pinnedOnly bool, focus StateFocus) StateSnapshot {
+	return m.state(lang, pinnedOnly, focus)
 }
 
 func (m *Manager) state(lang string, pinnedOnly bool, focus StateFocus) StateSnapshot {

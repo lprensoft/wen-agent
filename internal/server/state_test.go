@@ -131,6 +131,71 @@ func TestStateHandlerFocused(t *testing.T) {
 	}
 }
 
+func TestStateHandlerFocusedPinned(t *testing.T) {
+	m := plugin.NewManager(plugin.InitContext{}, "")
+	p := &stateTestPlugin{name: "mixed", sections: []plugin.StateSection{
+		{Key: "on", Title: "置顶", Domain: "", Pinned: true, Summary: "pinned", Rows: []plugin.StateRow{
+			{ID: "r1", Value: "置顶行", Edits: []plugin.StateEdit{{Op: "edit", Label: "修改"}}},
+		}},
+		{Key: "off", Title: "非置顶", Domain: "", Rows: []plugin.StateRow{
+			{ID: "r2", Value: "非置顶行", Edits: []plugin.StateEdit{{Op: "edit", Label: "修改"}}},
+		}},
+		{Key: "on", Title: "置顶", Domain: "inner", Pinned: true, Summary: "inner pinned", Rows: []plugin.StateRow{
+			{ID: "r3", Value: "内域置顶行", Edits: []plugin.StateEdit{{Op: "edit", Label: "修改"}}},
+		}},
+	}}
+	if err := m.Register(p, plugin.PluginConfig{Enabled: true}); err != nil {
+		t.Fatal(err)
+	}
+	s := &Server{plugins: m}
+
+	get := func(path string) plugin.StateSnapshot {
+		t.Helper()
+		rec := httptest.NewRecorder()
+		s.state(rec, httptest.NewRequest("GET", path, nil))
+		if rec.Code != 200 {
+			t.Fatalf("%s status = %d", path, rec.Code)
+		}
+		var body plugin.StateSnapshot
+		if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
+			t.Fatal(err)
+		}
+		return body
+	}
+
+	// pinned=1 与 plugin 组合：仍只返回置顶块，且行身份与编辑描述被裁掉。
+	body := get("/api/state?pinned=1&plugin=mixed")
+	if len(body.Plugins) != 1 || len(body.Plugins[0].Sections) != 2 {
+		t.Fatalf("pinned + plugin = %+v", body)
+	}
+	for _, sec := range body.Plugins[0].Sections {
+		if sec.Key != "on" {
+			t.Fatalf("pinned + plugin 带出了非置顶块：%+v", sec)
+		}
+		for _, row := range sec.Rows {
+			if row.ID != "" || len(row.Edits) != 0 {
+				t.Fatalf("pinned + plugin 未裁掉行身份或编辑描述：%+v", row)
+			}
+		}
+	}
+
+	// pinned=true 与 domain= 组合：限定到共享域，并且只认置顶块。
+	body = get("/api/state?pinned=true&plugin=mixed&domain=")
+	if len(body.Plugins) != 1 || len(body.Plugins[0].Sections) != 1 ||
+		body.Plugins[0].Sections[0].Domain != "" || body.Plugins[0].Sections[0].Key != "on" {
+		t.Fatalf("pinned + domain= = %+v", body)
+	}
+	if rows := body.Plugins[0].Sections[0].Rows; len(rows) != 1 || rows[0].ID != "" || len(rows[0].Edits) != 0 {
+		t.Fatalf("pinned + domain= 未裁掉行身份或编辑描述：%+v", rows)
+	}
+
+	// pinned 下按行号定向：行身份已裁掉，不能借 row 把行或编辑描述捞回来。
+	body = get("/api/state?pinned=1&plugin=mixed&section=on&row=r1")
+	if len(body.Plugins) != 0 {
+		t.Fatalf("pinned + row = %+v，期望为空", body)
+	}
+}
+
 // stateEditTestPlugin 在只读测试插件之上记录一次修正请求。
 type stateEditTestPlugin struct {
 	stateTestPlugin

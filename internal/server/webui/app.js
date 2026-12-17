@@ -2023,8 +2023,23 @@ const stateEditSaveBtn = $("#btn-state-edit-save");
 let stateEditPending = null;
 // 一次只放行一个修正：连点保存等于把同一次改动发两遍，第二次通常只会报「已经不在了」。
 let stateEditSaving = false;
+// stateJumpSeq 丢弃过期的「从时间线跳转编辑」：每次跳转取一个序号，用户打开别的编辑、
+// 切换栏目或再次跳转都会让它过期，迟到的定向查询不能再盖掉当前表单。
+let stateJumpSeq = 0;
+
+function stateEditOpen() {
+  if (stateEditPending || stateEditSaving) return true;
+  return !!(stateEditModal && !stateEditModal.classList.contains("hidden"));
+}
+
+function stateSectionActive() {
+  const nav = $(".settings-nav-item.active");
+  return !!nav && nav.dataset.section === "state";
+}
 
 function startStateEdit(payload) {
+  // 任何一次打开编辑都会让还在路上的跳转作废，别让旧响应替换用户正在填的表单。
+  stateJumpSeq++;
   if (stateEditSaving) return;
   if (!payload.edit.fields || !payload.edit.fields.length) {
     if (payload.edit.confirm && !window.confirm(payload.edit.confirm)) return;
@@ -2182,6 +2197,8 @@ if (chatStateEl) {
 
 // 左侧栏目与右侧 section 按 data-section 对应
 function showSettingsSection(name) {
+  // 切栏目让还在路上的跳转作废：离开状态页后迟到的定向查询不该弹出编辑表单。
+  stateJumpSeq++;
   for (const b of document.querySelectorAll(".settings-nav-item")) {
     b.classList.toggle("active", b.dataset.section === name);
   }
@@ -2476,20 +2493,27 @@ async function fetchFocusedState(ev, ref) {
   params.set("section", ref.section);
   if (ref.row) params.set("row", ref.row);
   const res = await fetch(withLang("/api/state?" + params.toString()));
-  if (!res.ok) throw new Error(t("common.unknownError"));
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({}));
+    throw new Error(err.error || "HTTP " + res.status);
+  }
   return res.json();
 }
 
 // jumpToStateEdit 跳回角色状态页那一行并点开它的修改入口。
 // 先切栏目、重新取快照（刚在别处改过时旧 DOM 不能信），再按插件名、块 key 与行 ID 找；
 // 找不到时按身份定向再取一次直接打开修改表单——整页截断不该让可改的条目失去入口。
+// 每次跳转记一个序号：用户中途切走栏目、打开别的编辑或再次跳转，旧响应一律作废。
 async function jumpToStateEdit(ev) {
   const ref = ev && ev.ref;
   if (!ref || !ref.section) return;
   showSettingsSection("state");
+  const seq = ++stateJumpSeq;
   await loadState();
+  if (seq !== stateJumpSeq || !stateSectionActive()) return;
   // 快照都没取到就别再报「这一条不可修改」：页面已经显示读取失败。
   if (stateLoadFailed) return;
+  if (stateEditOpen()) return;
   let target = null;
   for (const row of document.querySelectorAll("#settings-state .state-row")) {
     if (row.dataset.plugin !== (ev.source || "")) continue;
@@ -2502,18 +2526,24 @@ async function jumpToStateEdit(ev) {
     break;
   }
   if (!target) {
+    let snap;
     try {
-      const found = findFocusedStateTarget(await fetchFocusedState(ev, ref), ev, ref);
-      const edits = (found && found.row && found.row.edits) || [];
-      const edit = edits.find((e) => !e.danger);
-      if (found && edit) {
-        startStateEdit({ pluginName: found.pluginName, section: found.section, row: found.row, edit });
-        return;
-      }
-    } catch {
-      // 读取失败与确实不在可修改范围走同一条提示：这一条现在打不开。
+      snap = await fetchFocusedState(ev, ref);
+    } catch (e) {
+      if (seq !== stateJumpSeq || !stateSectionActive()) return;
+      stateMetaEl.classList.add("error");
+      stateMetaEl.textContent = t("settings.day.editLoadFailed", { msg: e.message || t("common.unknownError") });
+      return;
     }
-    // 不在可修改的范围内（例如超出状态页保留条数的旧日记）：说出来，别装作已经跳过去。
+    if (seq !== stateJumpSeq || !stateSectionActive() || stateEditOpen()) return;
+    const found = findFocusedStateTarget(snap, ev, ref);
+    const edits = (found && found.row && found.row.edits) || [];
+    const edit = edits.find((e) => !e.danger);
+    if (found && edit) {
+      startStateEdit({ pluginName: found.pluginName, section: found.section, row: found.row, edit });
+      return;
+    }
+    // 读取成功但没有这条可修改的记录（例如超出状态页保留条数的旧日记）：说出来，别装作已经跳过去。
     stateMetaEl.classList.add("error");
     stateMetaEl.textContent = t("settings.day.editNotFound");
     return;

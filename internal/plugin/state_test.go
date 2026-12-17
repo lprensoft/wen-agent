@@ -169,7 +169,7 @@ func TestStateFocusedBypassesPluginCap(t *testing.T) {
 		t.Fatalf("整页快照 = %+v，期望第二块被上限截断", full)
 	}
 	domain := "inner"
-	focused := m.StateFocused("zh", StateFocus{Plugin: "memory", Domain: &domain, Section: "diary", RowID: "2026-12-16"})
+	focused := m.StateFocused("zh", false, StateFocus{Plugin: "memory", Domain: &domain, Section: "diary", RowID: "2026-12-16"})
 	if len(focused.Plugins) != 1 || len(focused.Plugins[0].Sections) != 1 {
 		t.Fatalf("定向查询 = %+v，期望取回 diary 块", focused)
 	}
@@ -179,5 +179,47 @@ func TestStateFocusedBypassesPluginCap(t *testing.T) {
 	}
 	if len(p.sections[1].Rows) != 1 || len(p.sections[0].Rows) != 1 {
 		t.Errorf("定向查询改动了插件持有的切片：%+v", p.sections)
+	}
+}
+
+// 定向查询与 pinned 组合时仍遵守置顶规则：只留置顶块，行身份与编辑描述照样裁掉。
+func TestStateFocusedPinnedOnly(t *testing.T) {
+	m := NewManager(InitContext{}, "")
+	p := &statePlugin{fakePlugin: fakePlugin{name: "mixed"}, sections: []StateSection{
+		{Key: "on", Title: "On", Pinned: true, Domain: "inner", Summary: "pinned", Rows: []StateRow{
+			{ID: "r1", Meta: "m", Value: "显示", Edits: []StateEdit{{Op: "edit", Label: "修改"}}},
+		}},
+		{Key: "off", Title: "Off", Domain: "inner", Rows: []StateRow{
+			{ID: "r2", Value: "隐藏", Edits: []StateEdit{{Op: "edit", Label: "修改"}}},
+		}},
+	}}
+	if err := m.Register(p, PluginConfig{Enabled: true}); err != nil {
+		t.Fatal(err)
+	}
+	domain := "inner"
+	pinned := m.StateFocused("zh", true, StateFocus{Plugin: "mixed", Domain: &domain})
+	if len(pinned.Plugins) != 1 || len(pinned.Plugins[0].Sections) != 1 {
+		t.Fatalf("pinned 定向查询 = %+v", pinned)
+	}
+	sec := pinned.Plugins[0].Sections[0]
+	if sec.Key != "on" || len(sec.Rows) != 1 || sec.Rows[0].ID != "" || len(sec.Rows[0].Edits) != 0 {
+		t.Fatalf("pinned 定向查询的块 = %+v", sec)
+	}
+	// 置顶查询里行身份已经被裁掉，再按行号定向也不该把行捞回来。
+	byRow := m.StateFocused("zh", true, StateFocus{Plugin: "mixed", Domain: &domain, Section: "on", RowID: "r1"})
+	if len(byRow.Plugins) != 0 {
+		t.Fatalf("pinned 按行定向查询 = %+v，期望为空", byRow)
+	}
+	// 指向非置顶块也不该返回内容。
+	off := m.StateFocused("zh", true, StateFocus{Plugin: "mixed", Domain: &domain, Section: "off"})
+	if len(off.Plugins) != 0 {
+		t.Fatalf("pinned 指向非置顶块 = %+v，期望为空", off)
+	}
+	// 不带 pinned 的定向查询仍拿得到行与编辑描述。
+	all := m.StateFocused("zh", false, StateFocus{Plugin: "mixed", Domain: &domain, Section: "on", RowID: "r1"})
+	if len(all.Plugins) != 1 || len(all.Plugins[0].Sections) != 1 ||
+		len(all.Plugins[0].Sections[0].Rows) != 1 || all.Plugins[0].Sections[0].Rows[0].ID != "r1" ||
+		len(all.Plugins[0].Sections[0].Rows[0].Edits) != 1 {
+		t.Fatalf("非 pinned 定向查询 = %+v", all)
 	}
 }
