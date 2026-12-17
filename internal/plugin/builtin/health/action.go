@@ -20,7 +20,7 @@ func (p *Plugin) Actions() []plugin.ActionDef {
 	return []plugin.ActionDef{{
 		Key:         actionClear,
 		Label:       "清除全部身体状况",
-		Description: "抹掉记下的全部状况与痊愈记录（冷却随之解除），包括各人格分开保存的那几份。不可撤销。",
+		Description: "抹掉记下的全部状况、痊愈记录与病程历史（冷却随之解除），包括各人格分开保存的那几份。不可撤销。",
 	}}
 }
 
@@ -43,12 +43,14 @@ func (p *Plugin) StartAction(_ context.Context, key string) error {
 			continue
 		}
 		ids, err := store.Clear()
+		// 身体状况已经删掉、只剩历史删不掉时 Clear 也会交回 ids：这些开口理由
+		// 照样要撤回，不能等下一次清除（那时文件已经不在了，取不到旧 id）。
+		for _, id := range ids {
+			dropCue(tag, id) // 还没说出口的「开始发作了」随记录一起作废
+		}
 		if err != nil {
 			failed = append(failed, err.Error())
 			continue
-		}
-		for _, id := range ids {
-			dropCue(tag, id) // 还没说出口的「开始发作了」随记录一起作废
 		}
 		cleared++
 	}

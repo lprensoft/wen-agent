@@ -30,12 +30,12 @@ func (p *Plugin) StartAction(_ context.Context, key string) error {
 	if key != actionReset {
 		return plugin.UnknownAction(p.langOf(), key)
 	}
-	p.mu.RLock()
-	base := p.base
-	p.mu.RUnlock()
+	s := p.snapshot()
+	base := s.base
 	if base == "" {
 		return errNotReady(p.langOf())
 	}
+	now := p.nowTime()
 
 	// Scope 取零值：Write 为空、Read 为 nil，ReadDomains 因此枚举磁盘上已存在的
 	// 全部域，正好是「全部重置」需要的范围。
@@ -46,7 +46,7 @@ func (p *Plugin) StartAction(_ context.Context, key string) error {
 		if store == nil {
 			continue
 		}
-		if err := store.Clear(); err != nil {
+		if err := store.Clear(s.decayPerHour, now); err != nil {
 			failed = append(failed, err.Error())
 			continue
 		}

@@ -129,21 +129,43 @@ func (p *Plugin) Init(ictx plugin.InitContext, cfg map[string]any) error {
 	p.clock = ictx.Clock
 	p.clockMu.Unlock()
 
-	p.storesMu.Lock()
-	p.stores = map[string]*Store{}
-	p.storesMu.Unlock()
-
+	newBase := filepath.Join(ictx.StateDir, "health")
+	lang := ictx.Lang
 	p.mu.Lock()
-	defer p.mu.Unlock()
-	p.lang = ictx.Lang
+	oldBase := p.base
+	p.lang = lang
 	p.manual = ictx.ManualTime
-	p.base = filepath.Join(ictx.StateDir, "health")
+	p.base = newBase
 	p.cooldown = time.Duration(plugin.CfgInt(cfg, "cooldown_days", defaultCooldownDays)) * 24 * time.Hour
 	p.maxConditions = plugin.CfgInt(cfg, "max_conditions", defaultMaxConditions)
 	p.maxPeak = capFor(plugin.CfgString(cfg, "max_severity", capModerate))
+	p.mu.Unlock()
+
+	// 同一目录的库在配置重载前后共用实例与写入锁：旧实例的在途写入与新实例的
+	// 操作因此串行，不会拿旧快照覆盖新状态；只有目录换了才重建。
+	p.storesMu.Lock()
+	if p.stores == nil || oldBase != newBase {
+		p.stores = map[string]*Store{}
+	}
+	p.storesMu.Unlock()
+
+	// 启动与配置重载时顺手补写上次没写成功的病程记录，并清掉保留期外的记录。
+	now := p.nowTime()
+	for _, tag := range plugin.ReadDomains(newBase, plugin.Scope{}) {
+		st := p.storeFor(tag)
+		if st == nil {
+			continue
+		}
+		if err := st.PruneHistory(now); err != nil {
+			i18n.Logf(lang, "log.health.history_read_failed", "health: 读取健康状况历史失败（域 %q）: %v", tag, err)
+		}
+		st.FlushPending(now)
+	}
 
 	// 循环起在锁内，与 cancel 的记录是同一步：分成两步的话，中间来一次 Stop
 	// 会看到 cancel 还是 nil，于是这个刚起来的循环就没人停得掉了。
+	p.mu.Lock()
+	defer p.mu.Unlock()
 	var ctx context.Context
 	ctx, p.cancel = context.WithCancel(context.Background())
 	if p.manual {

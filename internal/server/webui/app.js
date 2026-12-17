@@ -1644,13 +1644,14 @@ async function openSettings() {
   settingsPluginsEl.textContent = t("common.loading");
   loadModels();
   loadEmbedding();
-  await loadSettingsPlugins();
   // 关闭设置不会重置当前栏目：再次打开时若还停在角色状态，要重新取快照，
-  // 否则刚聊完的记忆与现场会一直是上次打开时的那一份。
+  // 否则刚聊完的记忆与现场会一直是上次打开时的那一份。先于插件列表启动：
+  // 切换人格后重开设置时，旧人格的时间线与状态不该留在屏幕上等插件清单请求完成。
   const nav = $(".settings-nav-item.active");
   if (nav && nav.dataset.section === "state") loadState();
-  if (nav && nav.dataset.section === "day") loadDay(daySelected);
+  if (nav && nav.dataset.section === "day") loadSelectedDay();
   if (nav && nav.dataset.section === "usage") loadUsage();
+  await loadSettingsPlugins();
 }
 
 async function loadSettingsPlugins() {
@@ -1966,6 +1967,8 @@ function renderStateEdits(section, pluginName, row) {
     const btn = document.createElement("button");
     btn.type = "button";
     btn.className = "btn-ghost state-edit-btn" + (edit.danger ? " danger" : "");
+    // 只有带字段的编辑才打开表单；无字段的操作点了就立即执行，跳转不能代按。
+    if (edit.fields && edit.fields.length) btn.dataset.hasFields = "1";
     btn.textContent = edit.label || edit.op;
     btn.addEventListener("click", () => startStateEdit({ pluginName, section, row, edit }));
     box.append(btn);
@@ -2214,7 +2217,7 @@ $("#settings-nav").addEventListener("click", (e) => {
   showSettingsSection(btn.dataset.section);
   if (btn.dataset.section === "access") loadAccessState();
   if (btn.dataset.section === "state") loadState();
-  if (btn.dataset.section === "day") loadDay(daySelected);
+  if (btn.dataset.section === "day") loadSelectedDay();
   if (btn.dataset.section === "usage") loadUsage();
 });
 
@@ -2233,11 +2236,17 @@ const btnDayRefresh = $("#btn-day-refresh");
 const DAY_SOURCE_KEYS = {
   memory: "settings.day.source.memory",
   life_event: "settings.day.source.life_event",
+  agenda: "settings.day.source.agenda",
+  mood: "settings.day.source.mood",
+  health: "settings.day.source.health",
 };
 // daySelected 是用户当前选中的日期（输入框与翻页都按它算），不等请求成功就更新：
 // 连续点翻页时第二次也以刚选中的那一天为起点。dayLoaded 是当前画面那份快照的日期。
 let daySelected = "";
 let dayLoaded = "";
+// dayWantToday 记住用户点的是「今天」：跨午夜后服务端今天变了，请求失败时不能退回旧日期，
+// 刷新会继续问服务端今天，直到成功或用户明确选了别的日期。
+let dayWantToday = false;
 // dayToday 是服务端的本地自然日：日期上限、哪一天算「今天」都由它定，
 // 不拿浏览器时区去猜——浏览器与服务器跨时区时两边会差出一天。
 let dayToday = "";
@@ -2290,6 +2299,11 @@ function syncDayControls() {
   if (btnDayNext) btnDayNext.disabled = !daySelected || !dayToday || daySelected >= dayToday;
 }
 
+// loadSelectedDay 重新读取当前这一天；仍挂着「要今天」的意图时继续让服务端按它的今天返回。
+function loadSelectedDay() {
+  return loadDay(dayWantToday ? "" : daySelected);
+}
+
 // loadDay 读取某一天：
 //   date 省略（undefined）沿用当前选中的一天；
 //   date 为空串表示让服务端按它的今天来（首次打开与「今天」按钮）；
@@ -2299,6 +2313,7 @@ async function loadDay(date) {
   const askToday = date === "";
   let want = date === undefined ? daySelected : date;
   if (askToday) {
+    dayWantToday = true;
     // 让界面与后续翻页先指向已知的服务端今天；请求本身不带 date，跨午夜也能拿到新的今天。
     if (dayToday) {
       daySelected = dayToday;
@@ -2308,7 +2323,8 @@ async function loadDay(date) {
     if (want && !parseDateStr(want)) want = "";
     if (want && dayToday && want > dayToday) want = dayToday;
     // 选中日期先落地：等待响应期间再点前一天，起点是这次刚选的那天而不是上一份快照。
-    // 请求失败时也保留用户选中的这一天，刷新会重新请求它。
+    // 请求失败时也保留用户选中的这一天，刷新会重新请求它。明确选了日期就不再挂「要今天」。
+    dayWantToday = false;
     daySelected = want;
     syncDayControls();
   }
@@ -2331,6 +2347,7 @@ async function loadDay(date) {
     if (snap.today) dayToday = snap.today;
     dayLoaded = snap.date || want || dayToday;
     daySelected = dayLoaded;
+    dayWantToday = false;
     syncDayControls();
     renderDay(snap);
   } catch (e) {
@@ -2392,7 +2409,8 @@ function renderDay(snap) {
   if (!events.length) {
     const empty = document.createElement("div");
     empty.className = "state-empty";
-    empty.textContent = t("settings.day.empty");
+    // 全部被上限丢掉时与「这一天确实没有记录」不是一回事。
+    empty.textContent = snap && snap.truncated ? t("settings.day.truncated") : t("settings.day.empty");
     dayEl.append(empty);
     return;
   }
@@ -2501,6 +2519,18 @@ async function fetchFocusedState(ev, ref) {
   return res.json();
 }
 
+// editHasFields 判断一个编辑入口是否会打开表单；没有字段的编辑点了就立即执行。
+function editHasFields(edit) {
+  return !!(edit && edit.fields && edit.fields.length);
+}
+
+// pickJumpEdit 为跳转挑一个可安全自动打开的表单入口：只选带字段的编辑，
+// 同时满足时优先非危险操作。无字段的操作（确认后直接执行）一律不代按。
+function pickJumpEdit(edits) {
+  const withFields = (edits || []).filter(editHasFields);
+  return withFields.find((e) => !e.danger) || withFields[0] || null;
+}
+
 // jumpToStateEdit 跳回角色状态页那一行并点开它的修改入口。
 // 先切栏目、重新取快照（刚在别处改过时旧 DOM 不能信），再按插件名、块 key 与行 ID 找；
 // 找不到时按身份定向再取一次直接打开修改表单——整页截断不该让可改的条目失去入口。
@@ -2539,7 +2569,7 @@ async function jumpToStateEdit(ev) {
     if (seq !== stateJumpSeq || !stateSectionActive() || stateEditOpen()) return;
     const found = findFocusedStateTarget(snap, ev, ref);
     const edits = (found && found.row && found.row.edits) || [];
-    const edit = edits.find((e) => !e.danger);
+    const edit = pickJumpEdit(edits);
     if (found && edit) {
       startStateEdit({ pluginName: found.pluginName, section: found.section, row: found.row, edit });
       return;
@@ -2558,11 +2588,16 @@ async function jumpToStateEdit(ev) {
   target.scrollIntoView({ block: "center", behavior: "smooth" });
   target.classList.add("state-jump-highlight");
   setTimeout(() => target.classList.remove("state-jump-highlight"), 2000);
-  const btn = target.querySelector(".state-row-actions .state-edit-btn:not(.danger)");
+  const btns = [...target.querySelectorAll(".state-row-actions .state-edit-btn[data-has-fields='1']")];
+  const btn = btns.find((b) => !b.classList.contains("danger")) || btns[0];
   if (btn) {
     btn.focus({ preventScroll: true });
     btn.click();
+    return;
   }
+  // 这一行只有不带字段的操作（点了会直接执行）：不代按，告诉用户没有可修改入口。
+  stateMetaEl.classList.add("error");
+  stateMetaEl.textContent = t("settings.day.editNotFound");
 }
 
 if (dayDateInput) {
@@ -2589,7 +2624,7 @@ if (btnDayToday) {
   btnDayToday.addEventListener("click", () => loadDay(""));
 }
 if (btnDayRefresh) {
-  btnDayRefresh.addEventListener("click", () => loadDay(daySelected));
+  btnDayRefresh.addEventListener("click", () => loadSelectedDay());
 }
 
 // ---------- 访问控制 ----------
@@ -4954,7 +4989,7 @@ function retranslate() {
     const nav = $(".settings-nav-item.active");
     if (nav && nav.dataset.section === "access") loadAccessState();
     if (nav && nav.dataset.section === "state") loadState();
-    if (nav && nav.dataset.section === "day") loadDay(daySelected);
+    if (nav && nav.dataset.section === "day") loadSelectedDay();
     // 用量报表里几乎全是拼出来的文字：有上一份数据就地重画，没有再去取。
     if (nav && nav.dataset.section === "usage") {
       if (lastUsage) renderUsage(lastUsage);

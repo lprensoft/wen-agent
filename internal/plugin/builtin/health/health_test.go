@@ -67,8 +67,8 @@ func TestInitDefaultsReentrantAndStop(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if p.storeFor("") == old {
-		t.Error("重新 Init 后域库表应当被重建")
+	if p.storeFor("") != old {
+		t.Error("同一目录重新 Init 后域库应复用同一实例与写入锁")
 	}
 	if s := p.snapshot(); s.cooldown != 3*24*time.Hour || s.maxConditions != 1 || s.maxPeak != 100 {
 		t.Errorf("新配置未生效: %+v", s)
@@ -328,5 +328,60 @@ func TestClearActionWipesAllDomainsAndCooldown(t *testing.T) {
 	}
 	if _, err := p.ActionState("nope"); err == nil {
 		t.Error("未知操作应报错")
+	}
+}
+
+// 清除时身体状况已删掉但历史删不掉：Clear 也要交回待撤回的 id，还没说出口的
+// 发作理由随之作废，不能等下一次清除（那时 health.json 已不在，取不到旧 id）。
+func TestClearPartialFailureStillDropsCue(t *testing.T) {
+	drainCues()
+	defer drainCues()
+	p := newTestPlugin(t, nil)
+	ctx := context.Background()
+	store := p.storeFor("")
+	now := time.Now()
+	if _, err := store.Add("头疼", sevMild.ZH(), now.Add(-time.Hour), 1, careTough, now.Add(-30*24*time.Hour), Limits{}); err != nil {
+		t.Fatal(err)
+	}
+	p.postDueCues(now)
+	if !cue.Pending(now) {
+		t.Fatal("应先投递")
+	}
+	// 历史路径被非空目录占住：health.json 能删掉，history 删不掉。
+	if err := os.MkdirAll(filepath.Join(store.historyPath(), "keep"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := p.StartAction(ctx, actionClear); err == nil {
+		t.Fatal("历史删不掉时操作应报错")
+	}
+	if cue.Pending(now) {
+		t.Error("清除部分失败时仍未说出口的发作理由应撤回")
+	}
+	if err := os.RemoveAll(store.historyPath()); err != nil {
+		t.Fatal(err)
+	}
+	if err := p.StartAction(ctx, actionClear); err != nil {
+		t.Fatalf("历史恢复可删后再次清除应成功: %v", err)
+	}
+
+	// Clear 本身在历史删不掉时也要把已删状况的 id 交回给调用方。
+	p2 := newTestPlugin(t, nil)
+	st2 := p2.storeFor("")
+	now2 := time.Now()
+	if _, err := st2.Add("头疼", sevMild.ZH(), now2, 1, careTough, now2, Limits{}); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(st2.historyPath()); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(st2.historyPath(), "keep"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	ids, err := st2.Clear()
+	if err == nil {
+		t.Fatal("历史删不掉时应报错")
+	}
+	if len(ids) != 1 || ids[0] != "1" {
+		t.Fatalf("清除部分失败应仍交回已删状况的 id: %v", ids)
 	}
 }

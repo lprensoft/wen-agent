@@ -24,6 +24,7 @@ import (
 	"time"
 
 	"wen/internal/atomicfile"
+	"wen/internal/i18n"
 	"wen/internal/prompt"
 )
 
@@ -43,6 +44,9 @@ const (
 	// 兑现。给一天宽限，之后自动转为没做成并停止注入——一条永远挂着的待办，
 	// 就是换了个载体的同一种病。
 	promiseGraceDays = 1
+
+	// historyRetentionDays 是日程归档保留的天数：与「她的一天」的回看窗口对齐。
+	historyRetentionDays = 90
 )
 
 // 答应过的事的状态。dropped 是「不作数了」：说好的事被双方取消，与没做成不同。
@@ -225,10 +229,28 @@ type Store struct {
 	// lang 是进程语言。这个库的错误会经工具返回给模型，因此要跟着语言走。
 	lang string
 	dir  string
+	// now 供归档清理判断保留期；测试里可换成手动时间线上的钟。
+	now func() time.Time
+	// dayStartHour 是归档时换算绝对开始时刻用的日界线，必须与当时生效的配置一致。
+	dayStartHour int
 }
 
 // NewStore 建立指向 dir 的日程库。
-func NewStore(lang, dir string) *Store { return &Store{lang: lang, dir: dir} }
+func NewStore(lang, dir string) *Store {
+	return &Store{lang: lang, dir: dir, now: time.Now, dayStartHour: defDayStartHour}
+}
+
+// configure 更新库的运行配置（语言、时钟、日界线），由库自己的锁保护：
+// 配置重载复用同一个库，不能让在途操作看到半新半旧的字段。
+func (s *Store) configure(lang string, now func() time.Time, dayStartHour int) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.lang = lang
+	if now != nil {
+		s.now = now
+	}
+	s.dayStartHour = dayStartHour
+}
 
 func (s *Store) planPath() string        { return filepath.Join(s.dir, "plan.json") }
 func (s *Store) commitmentsPath() string { return filepath.Join(s.dir, "commitments.json") }
@@ -273,7 +295,13 @@ func (s *Store) savePlan(pl Plan) error {
 	if pl.Items == nil {
 		pl.Items = []Item{}
 	}
-	return s.writeJSON(s.planPath(), pl)
+	if err := s.writeJSON(s.planPath(), pl); err != nil {
+		return err
+	}
+	now := s.clockNow()
+	s.archivePlan(pl, now)
+	s.pruneHistory(now)
+	return nil
 }
 
 // UpdatePlan 在锁内读-改-写：mutate 返回 false 表示没有改动、不落盘。
@@ -417,7 +445,7 @@ func (s *Store) writeJSON(path string, v any) error {
 	if err != nil {
 		return fmt.Errorf(prompt.T(s.lang, "prompt.agenda.store.save_failed", "保存日程失败: %w"), err)
 	}
-	if err := os.MkdirAll(s.dir, 0o700); err != nil {
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		return fmt.Errorf(prompt.T(s.lang, "prompt.agenda.store.mkdir_failed", "创建日程目录失败: %w"), err)
 	}
 	tmp := path + ".tmp"
@@ -429,6 +457,170 @@ func (s *Store) writeJSON(path string, v any) error {
 		return fmt.Errorf(prompt.T(s.lang, "prompt.agenda.store.save_failed", "保存日程失败: %w"), err)
 	}
 	return nil
+}
+
+// ---------- 日程归档 ----------
+
+// historyDir 是归档目录：每天一张表镜像成 history/<日期>.json，供「她的一天」回看。
+func (s *Store) historyDir() string { return filepath.Join(s.dir, "history") }
+
+func (s *Store) historyPath(date string) string {
+	return filepath.Join(s.historyDir(), date+".json")
+}
+
+func (s *Store) clockNow() time.Time {
+	if s.now != nil {
+		return s.now()
+	}
+	return time.Now()
+}
+
+// archivedPlan 是归档文件里的一天的表：整张表加上每项保存时的绝对开始时刻。
+// 绝对开始时刻单独存一份，日界线（day_start_hour）以后改了，历史日程也不会跟着
+// 换日期；没有这个字段的老归档退回按查询时的配置重算。
+type archivedPlan struct {
+	Plan
+	Starts map[string]time.Time `json:"starts,omitempty"`
+}
+
+// existingArchive 读同一天已有的归档，用来判断新保存的表还是不是同一张表、
+// 哪一项的时间没被改过。文件不存在或内容损坏时返回 false；文件被占用等临时读取
+// 错误单独返回 error——不能当作「没有归档」按当前日界线重写。
+func (s *Store) existingArchive(date string) (archivedPlan, bool, error) {
+	raw, err := os.ReadFile(s.historyPath(date))
+	if err != nil {
+		if os.IsNotExist(err) {
+			return archivedPlan{}, false, nil
+		}
+		return archivedPlan{}, false, err
+	}
+	var ar archivedPlan
+	if err := json.Unmarshal(raw, &ar); err != nil {
+		return archivedPlan{}, false, nil
+	}
+	return ar, true, nil
+}
+
+// archivePlan 把一张表镜像到归档目录。归档只是回看用的副本，写失败不阻塞表本身
+// 保存；过期清理由调用方单独调用 pruneHistory，当前归档被占用时也不会拖住清理。
+// 调用方需持有 s.mu。
+func (s *Store) archivePlan(pl Plan, now time.Time) {
+	if pl.Date == "" {
+		return
+	}
+	day, err := time.ParseInLocation(dateLayout, pl.Date, now.Location())
+	if err != nil {
+		return
+	}
+	prev, prevOK, err := s.existingArchive(pl.Date)
+	if err != nil {
+		// 已有归档只是短暂读不到（被占用等）：不能当作不存在按当前日界线重写，
+		// 否则会把历史事项的日期改掉。跳过本次归档写入，等下次保存或启动再同步。
+		i18n.Logf(s.lang, "log.agenda.history_read_failed", "agenda: 读取日程归档失败: %v", err)
+		return
+	}
+	// 只有同一张表（创建身份一致）的同一项才沿用首次归档时的绝对开始时刻：
+	// 重排后的新表即使复用了相同的项序号与开始字面量，也是另一件事，得按当前
+	// 日界线重新换算。
+	samePlan := prevOK && planVersion(prev.Plan) == planVersion(pl)
+	prevTexts := make(map[string]string, len(prev.Items))
+	if samePlan {
+		for _, it := range prev.Items {
+			prevTexts[it.ID] = it.Start
+		}
+	}
+	ar := archivedPlan{Plan: pl, Starts: make(map[string]time.Time, len(pl.Items))}
+	for i := range pl.Items {
+		it := &pl.Items[i]
+		if samePlan && prevTexts[it.ID] == it.Start {
+			if st, ok := prev.Starts[it.ID]; ok && !st.IsZero() {
+				// 同一项的时间没改：沿用首次归档时的绝对开始时刻，配置改了也不让历史漂移。
+				ar.Starts[it.ID] = st
+				continue
+			}
+		}
+		if start, _ := it.span(day, s.dayStartHour); !start.IsZero() {
+			ar.Starts[it.ID] = start
+		}
+	}
+	if err := s.writeJSON(s.historyPath(pl.Date), ar); err != nil {
+		i18n.Logf(s.lang, "log.agenda.history_write_failed", "agenda: 写入日程归档失败: %v", err)
+	}
+}
+
+// pruneHistory 删掉超过保留期的归档文件。文件名就是日期，字符串比较即先后；
+// 不认识的临时文件与目录一概不碰。
+//
+// 保留期比查询窗口多留一天：逻辑日 D 的表里可能写着 D+1 凌晨（day_start_hour 之前）
+// 的项，它属于 D+1 那一天。按 D < 查询截止日 直接删的话，边界日 D+1 的凌晨项会
+// 连同前一天的表一起消失，所以这里多留一天，由查询按事件实际开始的自然日过滤。
+// 调用方需持有 s.mu。
+func (s *Store) pruneHistory(now time.Time) {
+	des, err := os.ReadDir(s.historyDir())
+	if err != nil {
+		return
+	}
+	cutoff := now.AddDate(0, 0, -(historyRetentionDays + 1)).Format(dateLayout)
+	loc := now.Location()
+	for _, de := range des {
+		if de.IsDir() || !strings.HasSuffix(de.Name(), ".json") {
+			continue
+		}
+		date := strings.TrimSuffix(de.Name(), ".json")
+		if _, err := time.ParseInLocation(dateLayout, date, loc); err != nil {
+			continue
+		}
+		if date >= cutoff {
+			continue
+		}
+		if err := os.Remove(filepath.Join(s.historyDir(), de.Name())); err != nil {
+			i18n.Logf(s.lang, "log.agenda.history_prune_failed", "agenda: 清理日程归档失败: %v", err)
+		}
+	}
+}
+
+// SyncArchive 在启动或重载时把现有的表补进归档并清理过期文件。上线前的老表
+// 没有归档，重启时补一次镜像，当天仍能在「她的一天」里看到。
+func (s *Store) SyncArchive(now time.Time) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	pl, err := s.loadPlan()
+	if err != nil {
+		i18n.Logf(s.lang, "log.agenda.read_plan_failed", "agenda: 读取日程表失败: %v", err)
+	} else if pl.Date != "" {
+		s.archivePlan(pl, now)
+	}
+	// 过期清理由这里独立执行：当前归档读不到或写不进时，旧归档照样要清掉。
+	s.pruneHistory(now)
+}
+
+// HistoryArchives 只读地返回归档目录里能解开的全部表（含每项的绝对开始时刻）。
+// 单个坏文件跳过并记日志，不影响同一目录里的其它日子——坏一份归档不该让整页历史消失。
+func (s *Store) HistoryArchives() []archivedPlan {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	des, err := os.ReadDir(s.historyDir())
+	if err != nil {
+		return nil
+	}
+	var out []archivedPlan
+	for _, de := range des {
+		if de.IsDir() || !strings.HasSuffix(de.Name(), ".json") {
+			continue
+		}
+		raw, err := os.ReadFile(filepath.Join(s.historyDir(), de.Name()))
+		if err != nil {
+			i18n.Logf(s.lang, "log.agenda.history_read_failed", "agenda: 读取日程归档失败: %v", err)
+			continue
+		}
+		var ar archivedPlan
+		if err := json.Unmarshal(raw, &ar); err != nil {
+			i18n.Logf(s.lang, "log.agenda.history_read_failed", "agenda: 读取日程归档失败: %v", err)
+			continue
+		}
+		out = append(out, ar)
+	}
+	return out
 }
 
 // ---------- 日期与时刻 ----------

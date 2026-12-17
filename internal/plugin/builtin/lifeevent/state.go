@@ -76,13 +76,17 @@ func (p *Plugin) loadState() {
 //
 // 整个过程串行：取快照、写临时文件、替换文件都在一把专门的锁里。事件收尾与排期
 // 判断可能并发调它，两次保存各写各的临时文件时，旧的快照可能最后落盘把新状态盖掉。
+// 保留期在统一落盘路径上生效：不管哪条分支触发保存（例如心跳概率未中、按上限
+// 排到次日），写出去的文件与内存里的表都不带过期事件。
 func (p *Plugin) saveState() {
 	p.saveMu.Lock()
 	defer p.saveMu.Unlock()
 
-	p.mu.RLock()
+	now := p.nowTime()
+	p.mu.Lock()
+	p.st.Events = trimEvents(p.st.Events, now)
 	b, err := json.MarshalIndent(p.st, "", "  ")
-	p.mu.RUnlock()
+	p.mu.Unlock()
 	if err != nil {
 		return
 	}

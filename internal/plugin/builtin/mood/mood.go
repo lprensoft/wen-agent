@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"path/filepath"
 	"sync"
+	"time"
 
 	"wen/internal/clock"
 	"wen/internal/i18n"
@@ -20,6 +21,9 @@ const (
 // Plugin 是 mood 系统插件。
 type Plugin struct {
 	mu sync.RWMutex
+
+	clockMu sync.Mutex
+	clock   clock.Clock
 
 	lang         string // 进程语言，注入片段与工具文本据此取用
 	base         string // 基准心情库目录（= 共享域）
@@ -78,16 +82,41 @@ func (p *Plugin) Init(ictx plugin.InitContext, cfg map[string]any) error {
 			"没有可用的持久化目录，无法保存心情"))
 	}
 
-	p.storesMu.Lock()
-	p.stores = map[string]*Store{}
-	p.storesMu.Unlock()
+	p.clockMu.Lock()
+	p.clock = ictx.Clock
+	p.clockMu.Unlock()
 
+	newBase := filepath.Join(ictx.StateDir, "mood")
+	lang := ictx.Lang
 	p.mu.Lock()
-	defer p.mu.Unlock()
-	p.lang = ictx.Lang
-	p.base = filepath.Join(ictx.StateDir, "mood")
+	oldBase := p.base
+	p.lang = lang
+	p.base = newBase
 	p.decayPerHour = plugin.CfgInt(cfg, "decay_per_hour", defaultDecayPerHour)
 	p.maxDelta = plugin.CfgInt(cfg, "max_delta_per_call", defaultMaxDelta)
+	p.mu.Unlock()
+
+	// 同一目录的库在配置重载前后共用实例与写入锁，避免旧实例的在途写入与
+	// 新实例的操作各写各的；只有目录换了才重建。
+	p.storesMu.Lock()
+	if p.stores == nil || oldBase != newBase {
+		p.stores = map[string]*Store{}
+	}
+	p.storesMu.Unlock()
+
+	// 启动与配置重载时顺手清掉保留期外的心情历史：长期没有新的心情变化时，
+	// 旧条目不会因为只在写入时清理而一直留在盘上。时间取注入钟，手动时间线
+	// 下才不会被系统时间当成过期记录删掉。
+	now := p.nowTime()
+	for _, tag := range plugin.ReadDomains(newBase, plugin.Scope{}) {
+		st := p.storeFor(tag)
+		if st == nil {
+			continue
+		}
+		if err := st.PruneHistory(now); err != nil {
+			i18n.Logf(lang, "log.mood.history_read_failed", "mood: 读取心情历史失败（域 %q）: %v", tag, err)
+		}
+	}
 	return nil
 }
 
@@ -116,6 +145,17 @@ func (p *Plugin) snapshot() settings {
 func (p *Plugin) SystemPrompt() string {
 	lang := p.langOf()
 	return guideFor(lang) + "\n\n" + effectFor(lang)
+}
+
+// nowTime 返回心情插件视角的「现在」：注入钟优先，否则系统时间。
+func (p *Plugin) nowTime() time.Time {
+	p.clockMu.Lock()
+	c := p.clock
+	p.clockMu.Unlock()
+	if c != nil {
+		return c.Now()
+	}
+	return time.Now()
 }
 
 // langOf 取进程语言。SystemPrompt 与 storeFor 在快照之外单独取一次，
