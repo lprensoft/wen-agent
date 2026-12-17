@@ -111,6 +111,10 @@
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M22 12h-4l-3 9L9 3l-3 9H2"/></svg>
           <span data-i18n="settings.nav.state"></span>
         </button>
+        <button class="settings-nav-item" data-section="day">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg>
+          <span data-i18n="settings.nav.day"></span>
+        </button>
         <button class="settings-nav-item" data-section="plugins">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M6 4h3a3 3 0 0 0 6 0h3a2 2 0 0 1 2 2v3a3 3 0 0 0 0 6v3a2 2 0 0 1-2 2h-3a3 3 0 0 1-6 0H6a2 2 0 0 1-2-2v-3a3 3 0 0 1 0-6V6a2 2 0 0 1 2-2z"/></svg>
           <span data-i18n="settings.nav.plugins"></span>
@@ -167,6 +171,20 @@
             <button id="btn-state-refresh" class="btn-ghost" type="button" data-i18n="settings.state.refresh"></button>
           </div>
           <div id="settings-state" class="state-groups"></div>
+        </section>
+        <section class="settings-section hidden" id="section-day">
+          <h3 data-i18n="settings.day.title"></h3>
+          <p class="settings-desc" data-i18n="settings.day.desc"></p>
+          <div class="day-toolbar">
+            <button id="btn-day-prev" class="btn-ghost day-nav-btn" type="button" data-i18n-title="settings.day.prev" data-i18n-aria-label="settings.day.prev">‹</button>
+            <input type="date" id="day-date" class="day-date" data-i18n-aria-label="settings.day.dateLabel">
+            <button id="btn-day-next" class="btn-ghost day-nav-btn" type="button" data-i18n-title="settings.day.next" data-i18n-aria-label="settings.day.next">›</button>
+            <button id="btn-day-today" class="btn-ghost" type="button" data-i18n="settings.day.today"></button>
+            <span class="day-toolbar-gap"></span>
+            <span id="day-meta" class="state-meta"></span>
+            <button id="btn-day-refresh" class="btn-ghost" type="button" data-i18n="settings.day.refresh"></button>
+          </div>
+          <div id="settings-day" class="day-view"></div>
         </section>
         <section class="settings-section hidden" id="section-plugins">
           <h3 data-i18n="settings.plugins.title"></h3>

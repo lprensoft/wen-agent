@@ -1649,6 +1649,7 @@ async function openSettings() {
   // 否则刚聊完的记忆与现场会一直是上次打开时的那一份。
   const nav = $(".settings-nav-item.active");
   if (nav && nav.dataset.section === "state") loadState();
+  if (nav && nav.dataset.section === "day") loadDay(dayDate);
   if (nav && nav.dataset.section === "usage") loadUsage();
 }
 
@@ -1877,6 +1878,8 @@ function renderStatePlugins(plugins) {
 function renderStateSection(s, pluginName, showDomain = false) {
   const det = document.createElement("details");
   det.className = "state-block";
+  det.dataset.sectionKey = s.key || "";
+  det.dataset.domain = s.domain || "";
   const rows = s.rows || [];
   det.open = (!s.collapsed && rows.length <= 8) || s.key === lastStateEditKey;
 
@@ -1959,6 +1962,9 @@ function renderStateEdits(section, pluginName, row) {
 function renderStateRow(r, section, pluginName) {
   const row = document.createElement("div");
   row.className = "state-row";
+  // 供「她的一天」跳转定位：插件名 + 块 key + 行 ID，与服务端快照里的身份一致。
+  row.dataset.plugin = pluginName;
+  if (r.id) row.dataset.rowId = r.id;
   if (r.tone === "muted" || r.tone === "warn") row.classList.add("tone-" + r.tone);
 
   if (r.meta) {
@@ -2176,8 +2182,288 @@ $("#settings-nav").addEventListener("click", (e) => {
   showSettingsSection(btn.dataset.section);
   if (btn.dataset.section === "access") loadAccessState();
   if (btn.dataset.section === "state") loadState();
+  if (btn.dataset.section === "day") loadDay(dayDate);
   if (btn.dataset.section === "usage") loadUsage();
 });
+
+// ---------- 她的一天 ----------
+//
+// 按日汇总：内容由各插件经 DayTimelineReporter 提供，服务端已按请求语言译好静态
+// 文字并按时间排好。与角色状态页一样只读；带 ref 的条目可跳回状态页修改。
+
+const dayEl = $("#settings-day");
+const dayMetaEl = $("#day-meta");
+const dayDateInput = $("#day-date");
+const btnDayPrev = $("#btn-day-prev");
+const btnDayNext = $("#btn-day-next");
+const btnDayToday = $("#btn-day-today");
+const btnDayRefresh = $("#btn-day-refresh");
+const DAY_SOURCE_KEYS = {
+  memory: "settings.day.source.memory",
+  life_event: "settings.day.source.life_event",
+};
+let dayDate = "";
+// dayReqSeq 丢弃迟到的响应：连点前一天时后到的旧请求不能盖掉新选的那一天。
+let dayReqSeq = 0;
+
+function pad2(n) {
+  return String(n).padStart(2, "0");
+}
+
+// 日期一律按浏览器本地自然日处理，与插件按事件本地时刻过滤的口径一致。
+function dateStrOf(d) {
+  return d.getFullYear() + "-" + pad2(d.getMonth() + 1) + "-" + pad2(d.getDate());
+}
+
+function todayStr() {
+  return dateStrOf(new Date());
+}
+
+function parseDateStr(s) {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(s || "")) return null;
+  const [y, m, d] = s.split("-").map(Number);
+  const dt = new Date(y, m - 1, d);
+  if (dt.getFullYear() !== y || dt.getMonth() !== m - 1 || dt.getDate() !== d) return null;
+  return dt;
+}
+
+function shiftDateStr(s, delta) {
+  const dt = parseDateStr(s) || new Date();
+  dt.setDate(dt.getDate() + delta);
+  return dateStrOf(dt);
+}
+
+function timeStrOf(iso) {
+  if (!iso) return "";
+  const dt = new Date(iso);
+  if (Number.isNaN(dt.getTime())) return "";
+  return pad2(dt.getHours()) + ":" + pad2(dt.getMinutes());
+}
+
+function daySourceLabel(source) {
+  const key = DAY_SOURCE_KEYS[source];
+  return key ? t(key) : source || "";
+}
+
+// loadDay 读取某一天。date 为空时沿用当前选中的日期（或今天）；未来日期钳回今天。
+async function loadDay(date) {
+  if (!dayEl) return;
+  const today = todayStr();
+  let want = date || dayDate || today;
+  if (!parseDateStr(want)) want = today;
+  if (want > today) want = today;
+  dayDate = want;
+  if (dayDateInput) {
+    dayDateInput.max = today;
+    dayDateInput.value = dayDate;
+  }
+  if (btnDayNext) btnDayNext.disabled = dayDate >= today;
+
+  const seq = ++dayReqSeq;
+  dayEl.textContent = t("common.loading");
+  dayMetaEl.classList.remove("error");
+  dayMetaEl.textContent = "";
+  try {
+    const res = await fetch(withLang("/api/day?date=" + encodeURIComponent(dayDate)));
+    if (seq !== dayReqSeq) return;
+    if (!res.ok) {
+      const err = await res.json().catch(() => ({}));
+      throw new Error(err.error || t("common.unknownError"));
+    }
+    const snap = await res.json();
+    if (seq !== dayReqSeq) return;
+    renderDay(snap);
+  } catch (e) {
+    if (seq !== dayReqSeq) return;
+    dayEl.textContent = t("settings.day.loadFailed", { msg: e.message });
+  }
+}
+
+// renderDayEvent 渲染一张条目卡片。内容可能来自用户与模型，一律 textContent。
+function renderDayEvent(ev, showTime = false) {
+  const card = document.createElement("div");
+  card.className = "day-card";
+  if (ev.tone === "muted" || ev.tone === "warn") card.classList.add("tone-" + ev.tone);
+
+  const head = document.createElement("div");
+  head.className = "day-card-head";
+  if (showTime && ev.at) {
+    const time = document.createElement("span");
+    time.className = "day-time-inline";
+    time.textContent = timeStrOf(ev.at);
+    head.append(time);
+  }
+  const tag = document.createElement("span");
+  tag.className = "day-tag";
+  tag.textContent = ev.kind === "diary" ? t("settings.day.diaryTitle") : daySourceLabel(ev.source);
+  head.append(tag);
+  if (ev.ref && ev.ref.section) {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "btn-ghost state-edit-btn day-edit-btn";
+    btn.textContent = t("settings.day.editInState");
+    btn.addEventListener("click", () => jumpToStateEdit(ev));
+    head.append(btn);
+  }
+  card.append(head);
+
+  if (ev.text) {
+    const text = document.createElement("div");
+    text.className = "day-text";
+    text.textContent = ev.text;
+    card.append(text);
+  }
+  if (ev.detail) {
+    const detail = document.createElement("div");
+    detail.className = "day-detail";
+    detail.textContent = ev.detail;
+    card.append(detail);
+  }
+  return card;
+}
+
+function renderDay(snap) {
+  if (!dayEl) return;
+  const events = (snap && snap.events) || [];
+  dayEl.textContent = "";
+  dayMetaEl.classList.remove("error");
+  dayMetaEl.textContent = t("settings.day.count", { n: events.length });
+
+  if (!events.length) {
+    const empty = document.createElement("div");
+    empty.className = "state-empty";
+    empty.textContent = t("settings.day.empty");
+    dayEl.append(empty);
+    return;
+  }
+
+  // 当前人格只展开自己的域（没有当前人格时只认共享域），其余故事线默认折叠。
+  const domain = currentDomain;
+  const primary = [];
+  const others = [];
+  for (const ev of events) {
+    const mine = domain === "" ? !ev.domain : ev.domain === domain;
+    if (mine) primary.push(ev);
+    else others.push(ev);
+  }
+  // 无时刻的条目（已收束日记）是当日摘要，放在时间线之上。
+  const summaries = primary.filter((ev) => !ev.at);
+  const timed = primary.filter((ev) => !!ev.at);
+
+  if (summaries.length) {
+    const box = document.createElement("div");
+    box.className = "day-summary";
+    for (const ev of summaries) box.append(renderDayEvent(ev));
+    dayEl.append(box);
+  }
+
+  if (timed.length) {
+    const timeline = document.createElement("div");
+    timeline.className = "day-timeline";
+    for (const ev of timed) {
+      const row = document.createElement("div");
+      row.className = "day-item";
+      const time = document.createElement("div");
+      time.className = "day-time";
+      time.textContent = timeStrOf(ev.at);
+      row.append(time, renderDayEvent(ev));
+      timeline.append(row);
+    }
+    dayEl.append(timeline);
+  }
+
+  // 今天还没收束：已经有定时事件却还没有日记时说明日记明天才补上。
+  if (dayDate === todayStr() && timed.length && !summaries.length) {
+    const note = document.createElement("div");
+    note.className = "state-more";
+    note.textContent = t("settings.day.todayPending");
+    dayEl.append(note);
+  }
+
+  if (others.length) {
+    const det = document.createElement("details");
+    det.className = "state-others";
+    const domains = [...new Set(others.map((ev) => ev.domain || ""))];
+    const sum = document.createElement("summary");
+    sum.textContent = t("settings.day.others", { n: domains.length });
+    det.append(sum);
+    for (const d of domains) {
+      const title = document.createElement("div");
+      title.className = "state-group-title day-others-title";
+      title.textContent = d ? t("settings.state.domain", { name: d }) : t("settings.state.shared");
+      det.append(title);
+      for (const ev of others) {
+        if ((ev.domain || "") !== d) continue;
+        det.append(renderDayEvent(ev, true));
+      }
+    }
+    dayEl.append(det);
+  }
+
+  if (snap && snap.truncated) {
+    const note = document.createElement("div");
+    note.className = "state-more";
+    note.textContent = t("settings.day.truncated");
+    dayEl.append(note);
+  }
+}
+
+// jumpToStateEdit 跳回角色状态页那一行并点开它的修改入口。
+// 先切栏目、重新取快照（刚在别处改过时旧 DOM 不能信），再按插件名、块 key 与行 ID 找。
+async function jumpToStateEdit(ev) {
+  const ref = ev && ev.ref;
+  if (!ref || !ref.section) return;
+  showSettingsSection("state");
+  await loadState();
+  let target = null;
+  for (const row of document.querySelectorAll("#settings-state .state-row")) {
+    if (row.dataset.plugin !== (ev.source || "")) continue;
+    if (row.dataset.rowId !== (ref.row || "")) continue;
+    const block = row.closest(".state-block");
+    if (!block || block.dataset.sectionKey !== ref.section) continue;
+    // 同一天可能在多个可见域里各有一条，按条目自己的域挑，别命中另一个人格的同名行。
+    if (block.dataset.domain !== (ev.domain || "")) continue;
+    target = row;
+    break;
+  }
+  if (!target) {
+    // 不在可修改的范围内（例如超出状态页保留条数的旧日记）：说出来，别装作已经跳过去。
+    stateMetaEl.classList.add("error");
+    stateMetaEl.textContent = t("settings.day.editNotFound");
+    return;
+  }
+  let det = target.closest("details");
+  while (det) {
+    det.open = true;
+    const parent = det.parentElement;
+    det = parent ? parent.closest("details") : null;
+  }
+  target.scrollIntoView({ block: "center", behavior: "smooth" });
+  target.classList.add("state-jump-highlight");
+  setTimeout(() => target.classList.remove("state-jump-highlight"), 2000);
+  const btn = target.querySelector(".state-row-actions .state-edit-btn:not(.danger)");
+  if (btn) {
+    btn.focus({ preventScroll: true });
+    btn.click();
+  }
+}
+
+if (dayDateInput) {
+  dayDateInput.addEventListener("change", () => loadDay(dayDateInput.value));
+}
+if (btnDayPrev) {
+  btnDayPrev.addEventListener("click", () => loadDay(shiftDateStr(dayDate || todayStr(), -1)));
+}
+if (btnDayNext) {
+  // 未来日期由 loadDay 钳回今天，按钮在今天就禁用。
+  btnDayNext.addEventListener("click", () => loadDay(shiftDateStr(dayDate || todayStr(), 1)));
+}
+if (btnDayToday) {
+  btnDayToday.addEventListener("click", () => loadDay(todayStr()));
+}
+if (btnDayRefresh) {
+  btnDayRefresh.addEventListener("click", () => loadDay(dayDate || todayStr()));
+}
 
 // ---------- 访问控制 ----------
 
@@ -4538,6 +4824,7 @@ function retranslate() {
     const nav = $(".settings-nav-item.active");
     if (nav && nav.dataset.section === "access") loadAccessState();
     if (nav && nav.dataset.section === "state") loadState();
+    if (nav && nav.dataset.section === "day") loadDay(dayDate);
     // 用量报表里几乎全是拼出来的文字：有上一份数据就地重画，没有再去取。
     if (nav && nav.dataset.section === "usage") {
       if (lastUsage) renderUsage(lastUsage);

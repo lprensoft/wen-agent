@@ -285,6 +285,24 @@ func (s *Server) state(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, s.plugins.State(reqLang(r), pinned == "1" || pinned == "true"))
 }
 
+// day 返回启用插件贡献的某一天记录（「她的一天」）。
+//
+// 和 state 一样只经内存下发、显式禁缓存：日记与生活事件里是私人文本。
+// date 缺省按服务器本地日期算今天；给了就必须是 YYYY-MM-DD，避免把任意串
+// 传给每个插件自己再判一次。
+func (s *Server) day(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
+	date := r.URL.Query().Get("date")
+	if date == "" {
+		date = time.Now().Format("2006-01-02")
+	}
+	if parsed, err := time.Parse("2006-01-02", date); err != nil || parsed.Format("2006-01-02") != date {
+		writeError(w, http.StatusBadRequest, i18n.T(reqLang(r), "server.err.bad_date", "日期格式应为 YYYY-MM-DD"))
+		return
+	}
+	writeJSON(w, http.StatusOK, s.plugins.DayTimeline(reqLang(r), date))
+}
+
 // reqLang 判定这一次请求要用哪种语言展示插件元数据。
 //
 // 按请求判定而不是存在服务端：同一个服务可能同时连着一个中文浏览器和一个英文
