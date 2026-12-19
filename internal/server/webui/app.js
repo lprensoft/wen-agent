@@ -2258,7 +2258,10 @@ async function sendMessageNow(targetSession, retry = null) {
       addSysBlock(t("chat.autoCompacted"));
     } else if (settleError) {
       await syncCurrentSession(true); // 强制重画，清掉半截输出并回收其他端落盘的内容
-      if (canRestoreDraft) {
+      if (deletedSessions.has(target)) {
+        // 等待同步期间会话被删除：草稿不再保存，直接释放本轮附件的 Blob URL。
+        for (const f of files) releaseFileURL(f.url);
+      } else if (canRestoreDraft) {
         // 草稿按目标会话保存，并只在仍停留在这个会话时挂出恢复入口；之后
         // 历史重绘会自动重新挂载，不会被轮询重画清掉。
         saveFailedDraft(target, { text, images, files, error: settleError });
