@@ -1074,7 +1074,7 @@ function historyFp(msgs) {
   return msgs.length + "|" + (last ? last.ts : "");
 }
 
-async function syncCurrentSession() {
+async function syncCurrentSession(force = false) {
   if (!currentSession || busy) return;
   const sid = currentSession;
   try {
@@ -1091,7 +1091,9 @@ async function syncCurrentSession() {
       markRead(sid, readMarkOf(data));
     }
     const fp = historyFp(data.messages);
-    if (fp === renderedFp) return;
+    // force=true 用于失败收尾：即使指纹没变也要按服务端历史重画，清掉界面上
+    // 可能残留的半截回复与残缺工具块，并补上其他客户端已经落盘的新消息。
+    if (!force && fp === renderedFp) return;
     // 重画前记住用户是不是在底部：在底部就继续跟随新内容，上翻阅读时保留位置并提示。
     const wasNearBottom = followStick;
     const prevTop = messagesEl.scrollTop;
@@ -1875,7 +1877,9 @@ async function sendMessageNow(targetSession, retry = null) {
   };
 
   let aborted = false; // 用户点了停止，结束后按落盘内容重载历史
-  let streamError = null; // 网络或流在中途断开：结果未知，结束后按服务端历史对齐
+  // 结果不确定或不可重试的失败：收尾时强制按服务端历史重画，再保留这条错误提示。
+  let settleError = null;
+  let sawTerminal = false; // 本轮是否收到过 done 或 error 终止帧
 
   let assistantBubble = null; // 惰性创建，收到第一个 delta 才建
   let assistantRaw = "";      // 当前气泡的原始 Markdown 文本
@@ -1933,10 +1937,11 @@ async function sendMessageNow(targetSession, retry = null) {
       signal: chatAbort.signal,
     });
     if (!res.ok) {
-      // 请求在进入轮次之前就被拒绝：服务端没有执行任何副作用，可按原内容安全重发。
+      // 反向代理可能在请求已经被后端处理后返回 502/504，不能把所有非 2xx 都
+      // 当成「没执行」：只有在服务端明确给出可重试标记时才放重试按钮。结果
+      // 不确定的失败交给收尾的强制历史同步，之后按轮询回收服务端结果。
       const err = await res.json().catch(() => ({}));
-      markFailedTurn();
-      addError(t("chat.requestFailed", { msg: err.error || `HTTP ${res.status}` }), () => retryFailedTurn(retryOf));
+      settleError = t("chat.requestFailed", { msg: err.error || `HTTP ${res.status}` });
       return;
     }
 
@@ -2017,26 +2022,38 @@ async function sendMessageNow(targetSession, retry = null) {
         }
         compactBlock = null;
       } else if (ev.type === "error") {
+        sawTerminal = true;
         sawError = true;
-        markFailedTurn();
-        addError(
-          t("chat.error", { msg: ev.error || t("common.unknownError") }),
-          ev.retryable ? () => retryFailedTurn(ev.retry_of || "") : null,
-        );
+        if (ev.retryable) {
+          markFailedTurn();
+          addError(
+            t("chat.error", { msg: ev.error || t("common.unknownError") }),
+            () => retryFailedTurn(ev.retry_of || ""),
+          );
+        } else {
+          // 不可重试的失败（如过期重试被拒）也要按服务端历史对齐：其他客户端
+          // 可能已经完成这一轮，不能只刷新指纹把新消息藏起来。
+          settleError = t("chat.error", { msg: ev.error || t("common.unknownError") });
+        }
       } else if (ev.type === "done") {
+        sawTerminal = true;
         finishBubble();
         finishThinking();
         // 一次没有任何正文的成功轮次：不提示的话界面完全静默，像什么都没发生
         if (!sawText && !sawMedia && !sawError) addSysBlock(t("chat.noText"));
       }
     }
+    if (!settleError && !sawTerminal) {
+      // 流正常结束却没有 done / error 终止帧：多半是代理或网络提前断开，不能当成功。
+      settleError = t("chat.requestFailed", { msg: t("chat.streamInterrupted") });
+    }
   } catch (e) {
     if (e.name === "AbortError") {
       aborted = true; // 中断 SSE 即取消服务端本轮 ctx，生成随之终止
-    } else {
+    } else if (!settleError && !sawTerminal) {
       // 网络或流中途断开时不知道服务端是否仍在执行或已经完成：不提供一键重试，
-      // 结束时按服务端历史重新对齐，回收已经落盘的结果并避免重复副作用。
-      streamError = e;
+      // 结束时按服务端历史强制对齐，回收已经落盘的结果并避免重复副作用。
+      settleError = t("chat.requestFailed", { msg: e.message || t("common.unknownError") });
     }
   } finally {
     finishBubble();
@@ -2049,9 +2066,9 @@ async function sendMessageNow(targetSession, retry = null) {
     } else if (autoCompacted) {
       await selectSession(currentSession, true); // 重载压缩后的历史
       addSysBlock(t("chat.autoCompacted"));
-    } else if (streamError) {
-      await syncCurrentSession();
-      addError(t("chat.requestFailed", { msg: streamError.message || t("common.unknownError") }), null);
+    } else if (settleError) {
+      await syncCurrentSession(true); // 强制重画，清掉半截输出并回收其他端落盘的内容
+      addError(settleError, null);
     } else {
       refreshFp(); // 本轮内容已在流式过程中上屏，只校准指纹防止轮询重画
     }

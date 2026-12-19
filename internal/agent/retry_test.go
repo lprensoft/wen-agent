@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -46,6 +47,35 @@ func (p *scriptedProvider) ChatStream(_ context.Context, req llm.ChatRequest) (<
 		}
 	}()
 	return ch, nil
+}
+
+func countDirEntries(t *testing.T, dir string) int {
+	t.Helper()
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return 0
+		}
+		t.Fatal(err)
+	}
+	return len(entries)
+}
+
+// removeSessionPlugin 在裁决可见域时删掉会话文件，用来模拟附件写完后、
+// 用户消息落盘失败的场景。
+type removeSessionPlugin struct {
+	path string
+	once sync.Once
+}
+
+func (p *removeSessionPlugin) Name() string                                  { return "remove_session_plugin" }
+func (p *removeSessionPlugin) Description() string                           { return "测试：删除会话文件" }
+func (p *removeSessionPlugin) Init(plugin.InitContext, map[string]any) error { return nil }
+func (p *removeSessionPlugin) SystemPrompt() string                          { return "" }
+func (p *removeSessionPlugin) Tools() []plugin.Tool                          { return nil }
+func (p *removeSessionPlugin) DecideScope(context.Context, plugin.TurnEvent) (plugin.Scope, error) {
+	p.once.Do(func() { _ = os.Remove(p.path) })
+	return plugin.Scope{}, nil
 }
 
 func newRetryAgent(t *testing.T, p llm.Provider, ps ...plugin.Plugin) (*Agent, *session.Store, string, string) {
@@ -251,6 +281,145 @@ func TestRunRetryRejectsChangedTail(t *testing.T) {
 	if p.calls != 1 {
 		t.Fatalf("被拒绝的重试不该调用模型，实际 %d 次", p.calls)
 	}
+}
+
+func TestTryWithSessionIdleSkipsBusySession(t *testing.T) {
+	ag, _, id, _ := newRetryAgent(t, &scriptedProvider{})
+	ran := false
+	ok, err := ag.TryWithSessionIdle(id, func() error {
+		ran = true
+		return nil
+	})
+	if err != nil || !ok || !ran {
+		t.Fatalf("空闲会话应执行: ok=%v ran=%v err=%v", ok, ran, err)
+	}
+	ran = false
+	l := ag.turnLock(id)
+	l.Lock()
+	ok, err = ag.TryWithSessionIdle(id, func() error {
+		ran = true
+		return nil
+	})
+	l.Unlock()
+	if err != nil || ok || ran {
+		t.Fatalf("忙碌会话应跳过: ok=%v ran=%v err=%v", ok, ran, err)
+	}
+}
+
+func TestRunRetryRejectsMissingAttachment(t *testing.T) {
+	p := &scriptedProvider{steps: []providerStep{
+		{events: []llm.StreamEvent{{Type: llm.EventError, Err: &llm.APIError{Status: 500, Body: "down"}}}},
+	}}
+	ag, store, id, dir := newRetryAgent(t, p)
+	var fail Event
+	ag.RunWithMedia(plugin.WithInteractive(context.Background()), id, "看图",
+		[]llm.ImagePart{{MediaType: "image/png", Data: []byte("fake-png")}},
+		[]llm.FilePart{{Name: "报告.txt", MediaType: "text/plain", Data: []byte("hello")}},
+		func(ev Event) {
+			if ev.Type == EventError {
+				fail = ev
+			}
+		})
+	if !fail.Retryable || fail.RetryOf == "" {
+		t.Fatalf("首次失败应可重试: %+v", fail)
+	}
+	_, hist, err := store.Get(id)
+	if err != nil || len(hist) != 1 || len(hist[0].Images) != 1 || len(hist[0].Files) != 1 {
+		t.Fatalf("首次失败应留下原用户消息: %+v, err=%v", hist, err)
+	}
+	// 移走原图与文件，重试必须明确报错而不是带着缺失附件请求模型。
+	if err := os.Remove(filepath.Join(dir, id, "images", hist[0].Images[0].Name)); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(filepath.Join(dir, id, "files", hist[0].Files[0].Stored)); err != nil {
+		t.Fatal(err)
+	}
+	var got Event
+	ag.RunRetry(plugin.WithInteractive(context.Background()), id, fail.RetryOf, func(ev Event) {
+		if ev.Type == EventError {
+			got = ev
+		}
+	})
+	if got.Type != EventError || got.Retryable || got.RetryOf != "" {
+		t.Fatalf("附件缺失应拒绝重试且不再给重试入口: %+v", got)
+	}
+	if !strings.Contains(got.Error, "附件") {
+		t.Fatalf("错误提示应说明附件缺失: %q", got.Error)
+	}
+	if p.calls != 1 {
+		t.Fatalf("附件缺失不该调用模型，实际 %d 次", p.calls)
+	}
+	_, after, err := store.Get(id)
+	if err != nil || len(after) != 1 {
+		t.Fatalf("拒绝重试不该改动历史: %d 条, err=%v", len(after), err)
+	}
+}
+
+func TestAttachmentRollbackOnFailure(t *testing.T) {
+	t.Run("图片保存中途失败", func(t *testing.T) {
+		p := &scriptedProvider{}
+		ag, store, id, dir := newRetryAgent(t, p)
+		var got Event
+		ag.RunWithMedia(plugin.WithInteractive(context.Background()), id, "两图",
+			[]llm.ImagePart{
+				{MediaType: "image/png", Data: []byte("first")},
+				{MediaType: "unsupported", Data: []byte("second")},
+			},
+			nil,
+			func(ev Event) {
+				if ev.Type == EventError {
+					got = ev
+				}
+			})
+		if got.Type != EventError {
+			t.Fatalf("第二张图片保存失败应报错: %+v", got)
+		}
+		if n := countDirEntries(t, filepath.Join(dir, id, "images")); n != 0 {
+			t.Fatalf("已保存的图片应回滚，实际残留 %d 份", n)
+		}
+		if _, hist, err := store.Get(id); err != nil || len(hist) != 0 {
+			t.Fatalf("消息不应落盘: %d 条, err=%v", len(hist), err)
+		}
+		if p.calls != 0 {
+			t.Fatalf("失败轮次不该调用模型: %d 次", p.calls)
+		}
+	})
+
+	t.Run("用户消息追加失败", func(t *testing.T) {
+		dir := t.TempDir()
+		store, err := session.NewStore(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		meta, err := store.Create()
+		if err != nil {
+			t.Fatal(err)
+		}
+		plug := &removeSessionPlugin{path: filepath.Join(dir, meta.ID+".jsonl")}
+		p := &scriptedProvider{}
+		ag := New(p, newTestManager(t, plug), store, Options{Model: "test", MaxTurns: 4})
+		var got Event
+		ag.RunWithMedia(plugin.WithInteractive(context.Background()), meta.ID, "带附件",
+			[]llm.ImagePart{{MediaType: "image/png", Data: []byte("png")}},
+			[]llm.FilePart{{Name: "a.txt", MediaType: "text/plain", Data: []byte("file")}},
+			func(ev Event) {
+				if ev.Type == EventError {
+					got = ev
+				}
+			})
+		if got.Type != EventError {
+			t.Fatalf("用户消息追加失败应报错: %+v", got)
+		}
+		if n := countDirEntries(t, filepath.Join(dir, meta.ID, "images")); n != 0 {
+			t.Fatalf("图片应回滚，实际残留 %d 份", n)
+		}
+		if n := countDirEntries(t, filepath.Join(dir, meta.ID, "files")); n != 0 {
+			t.Fatalf("文件应回滚，实际残留 %d 份", n)
+		}
+		if p.calls != 0 {
+			t.Fatalf("失败轮次不该调用模型: %d 次", p.calls)
+		}
+	})
 }
 
 func TestRunFailureNotRetryableAfterToolRan(t *testing.T) {

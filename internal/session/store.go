@@ -2,6 +2,7 @@ package session
 
 import (
 	"bufio"
+	"bytes"
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
@@ -16,6 +17,7 @@ import (
 	"time"
 
 	"wen/internal/atomicfile"
+	"wen/internal/llm"
 	"wen/internal/privatefs"
 )
 
@@ -274,7 +276,28 @@ func (s *Store) Append(id string, msg StoredMessage) error {
 	l := s.lock(id)
 	l.Lock()
 	defer l.Unlock()
+	return appendLocked(id, p, msg)
+}
 
+// AppendInteractive 追加一条真人交互产生的消息，并在同一把会话锁内一并更新
+// LastActiveAt。先写活跃时间再追加消息：即使中途失败也只会把会话标成「已活跃」，
+// 不会留下一条真人消息却仍被条件清理当成从未交互的后台会话。
+func (s *Store) AppendInteractive(id string, msg StoredMessage, activeAt time.Time) error {
+	p, err := s.path(id)
+	if err != nil {
+		return err
+	}
+	l := s.lock(id)
+	l.Lock()
+	defer l.Unlock()
+	if err := updateMetaLocked(p, func(m *Meta) { m.LastActiveAt = &activeAt }); err != nil {
+		return err
+	}
+	return appendLocked(id, p, msg)
+}
+
+// appendLocked 在已持有会话锁的情况下追加一行消息。
+func appendLocked(id, p string, msg StoredMessage) error {
 	if _, err := os.Stat(p); err != nil {
 		return fmt.Errorf("session %s: %w", id, err)
 	}
@@ -358,6 +381,33 @@ func (s *Store) PutFile(id, name string, data []byte) (string, error) {
 		return "", err
 	}
 	return stored, nil
+}
+
+// RemoveImage 删除会话里的一张图片，用于用户消息未成功落盘前的回滚。
+// 名字规则与 ImagePath 一致；本来就不存在按已删除处理，空目录顺手收掉。
+func (s *Store) RemoveImage(id, name string) error {
+	p, err := s.ImagePath(id, name)
+	if err != nil {
+		return err
+	}
+	if err := os.Remove(p); err != nil && !os.IsNotExist(err) {
+		return err
+	}
+	_ = os.Remove(filepath.Dir(p))
+	return nil
+}
+
+// RemoveFile 删除会话里的一份普通文件，规则同 RemoveImage。
+func (s *Store) RemoveFile(id, name string) error {
+	p, err := s.FilePath(id, name)
+	if err != nil {
+		return err
+	}
+	if err := os.Remove(p); err != nil && !os.IsNotExist(err) {
+		return err
+	}
+	_ = os.Remove(filepath.Dir(p))
+	return nil
 }
 
 // ReadFile 读取会话里一份普通文件的原始字节。
@@ -471,6 +521,16 @@ func (s *Store) DeleteBackground(id string) (bool, error) {
 	if meta.CreatedBy == "" || meta.LastActiveAt != nil || meta.ArchivedAt != nil {
 		return false, nil
 	}
+	human, err := hasForegroundMessage(p)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return false, nil
+		}
+		return false, err
+	}
+	if human {
+		return false, nil
+	}
 	if err := os.Remove(p); err != nil {
 		if os.IsNotExist(err) {
 			return false, nil
@@ -483,6 +543,38 @@ func (s *Store) DeleteBackground(id string) (bool, error) {
 	delete(s.locks, id)
 	s.mu.Unlock()
 	return true, nil
+}
+
+// hasForegroundMessage 报告会话里有没有真人从界面或通道发来的普通用户消息。
+// 条件清理多看一眼它：活跃时间若因磁盘故障没写成，也不会把已有真人对话的
+// 会话当成从未交互的后台会话删掉。调用方持有会话锁。
+func hasForegroundMessage(p string) (bool, error) {
+	f, err := os.Open(p)
+	if err != nil {
+		return false, err
+	}
+	defer f.Close()
+	sc := bufio.NewScanner(f)
+	sc.Buffer(make([]byte, 0, 64*1024), 16*1024*1024)
+	first := true
+	for sc.Scan() {
+		line := bytes.TrimSpace(sc.Bytes())
+		if len(line) == 0 {
+			continue
+		}
+		if first {
+			first = false
+			continue // 第一行是 meta
+		}
+		var m StoredMessage
+		if err := json.Unmarshal(line, &m); err != nil {
+			continue // 与 Get 一样跳过损坏行
+		}
+		if m.Role == llm.RoleUser && m.Kind == "" && m.Origin == "" {
+			return true, nil
+		}
+	}
+	return false, sc.Err()
 }
 
 // SetTitleTagged 更新标题并记下它所属的可见域标签。
@@ -518,7 +610,11 @@ func (s *Store) updateMeta(id string, mutate func(*Meta)) error {
 	l := s.lock(id)
 	l.Lock()
 	defer l.Unlock()
+	return updateMetaLocked(p, mutate)
+}
 
+// updateMetaLocked 在已持有会话锁的情况下改写 meta 行。
+func updateMetaLocked(p string, mutate func(*Meta)) error {
 	raw, err := os.ReadFile(p)
 	if err != nil {
 		return err

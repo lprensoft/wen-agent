@@ -10,7 +10,9 @@ import (
 	"testing"
 	"time"
 
+	"wen/internal/agent"
 	"wen/internal/llm"
+	"wen/internal/plugin"
 	"wen/internal/session"
 )
 
@@ -187,7 +189,9 @@ func TestCleanupBackgroundSessions(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	srv := &Server{store: store}
+	pm := plugin.NewManager(plugin.InitContext{}, "")
+	ag := agent.New(nil, pm, store, agent.Options{})
+	srv := &Server{store: store, agent: ag}
 	rec := httptest.NewRecorder()
 	// 把全部会话 id 都提交上去：服务端仍须按条件只删那个后台候选。
 	body := `{"ids":["` + foreground.ID + `","` + bg.ID + `","` + active.ID + `","` + archived.ID + `","20200101-000000-abcdef"]}`

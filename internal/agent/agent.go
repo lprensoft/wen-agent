@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -484,6 +485,25 @@ func retryStaleError(lang string) error {
 	return errors.New(i18n.T(lang, "agent.err.retry_stale", "这一轮对话已经变化，无法重试，请重新发送"))
 }
 
+func retryAttachmentMissingError(lang string) error {
+	return errors.New(i18n.T(lang, "agent.err.retry_attachment_missing", "重试失败：原消息的附件已丢失，请重新发送"))
+}
+
+// TryWithSessionIdle 在会话空闲时执行 fn，并在执行期间持有该会话的轮次锁；
+// 会话正有轮次执行时直接跳过并返回 false。清理会话这类不该打断进行中轮次的
+// 操作经它与轮次串行化，避免刚落下真人消息的会话被并发删除。
+func (a *Agent) TryWithSessionIdle(sessionID string, fn func() error) (bool, error) {
+	l := a.turnLock(sessionID)
+	if !l.TryLock() {
+		return false, nil
+	}
+	defer l.Unlock()
+	if err := fn(); err != nil {
+		return true, err
+	}
+	return true, nil
+}
+
 // RunTurn 供插件以编程方式发起一轮完整对话（经 InitContext.RunTurn 暴露），返回助手的最终文本。
 // 后台轮次不排队：会话忙时立即返回 plugin.ErrSessionBusy，由发起方决定跳过或重试——
 // 后台任务堆在锁上排队只会在解锁瞬间连环轰炸会话。
@@ -570,6 +590,7 @@ func (a *Agent) run(ctx context.Context, sessionID string, in turnInput, attempt
 	// 消息（非一次性输入、非后台发起）且时间戳完全一致。找到后把它从历史里
 	// 摘出来当成本轮输入，连同原附件引用一起复用；不匹配则拒绝，绝不改动历史。
 	var reused *session.StoredMessage
+	var reusedImages []llm.ImagePart
 	if retryOf != "" {
 		ts, perr := time.Parse(time.RFC3339Nano, retryOf)
 		if perr != nil || len(history) == 0 {
@@ -587,6 +608,40 @@ func (a *Agent) run(ctx context.Context, sessionID string, in turnInput, attempt
 		files = nil
 		history = history[:len(history)-1]
 		attempt.userTS = last.TS.Format(time.RFC3339Nano)
+		// 重试要发给模型的附件必须真的读得到：缺图少文件会让同一句话的含义
+		// 悄悄变掉，因此不沿用历史组装的「读不到就跳过」，而是明确报错。
+		if len(last.Images) > 0 {
+			reusedImages = make([]llm.ImagePart, 0, len(last.Images))
+			for _, img := range last.Images {
+				if img.Name == "" {
+					attempt.retryStale = true
+					return "", retryAttachmentMissingError(opts.Lang)
+				}
+				data, rerr := a.store.ReadImage(sessionID, img.Name)
+				if rerr != nil {
+					attempt.retryStale = true
+					return "", retryAttachmentMissingError(opts.Lang)
+				}
+				img.Data = data
+				reusedImages = append(reusedImages, img)
+			}
+		}
+		for _, f := range last.Files {
+			if f.Stored == "" {
+				attempt.retryStale = true
+				return "", retryAttachmentMissingError(opts.Lang)
+			}
+			path, ferr := a.store.FilePath(sessionID, f.Stored)
+			if ferr != nil {
+				attempt.retryStale = true
+				return "", retryAttachmentMissingError(opts.Lang)
+			}
+			info, serr := os.Stat(path)
+			if serr != nil || info.IsDir() {
+				attempt.retryStale = true
+				return "", retryAttachmentMissingError(opts.Lang)
+			}
+		}
 	}
 
 	// 裁决本轮可见域。一轮只裁一次并全程从 ctx 取：若在工具执行阶段再裁一次，
@@ -649,6 +704,21 @@ func (a *Agent) run(ctx context.Context, sessionID string, in turnInput, attempt
 	// 复用原消息的附件引用，不重新落盘，否则每重试一次就多一份孤儿附件。
 	var refs []llm.ImagePart
 	var fileRefs []llm.FilePart
+	// 记录本轮新建的附件；用户消息成功落盘前任何一步失败都统一删掉，避免
+	// 留下无人引用的孤儿文件（重试时前端会按原内容重新上传一份）。
+	var createdImages, createdFiles []string
+	attachmentsKept := false
+	defer func() {
+		if attachmentsKept {
+			return
+		}
+		for _, name := range createdImages {
+			_ = a.store.RemoveImage(sessionID, name)
+		}
+		for _, name := range createdFiles {
+			_ = a.store.RemoveFile(sessionID, name)
+		}
+	}()
 	if reused != nil {
 		refs = reused.Images
 		fileRefs = reused.Files
@@ -659,12 +729,15 @@ func (a *Agent) run(ctx context.Context, sessionID string, in turnInput, attempt
 			if err != nil {
 				return "", fmt.Errorf("%s: %w", i18n.T(opts.Lang, "agent.err.save_image", "保存聊天图片失败"), err)
 			}
+			createdImages = append(createdImages, name)
 			refs = append(refs, llm.ImagePart{Name: name, MediaType: img.MediaType, Size: len(img.Data)})
 		}
 		// 文件同样先落盘，消息里只留引用。路径不落盘：每次组装上下文时按当前
 		// 会话目录解析，导出/导入或搬机器后仍然指向正确位置。
+		var savedFiles []string
 		var err error
-		fileRefs, err = a.saveFiles(sessionID, files, opts.Lang)
+		fileRefs, savedFiles, err = a.saveFiles(sessionID, files, opts.Lang)
+		createdFiles = append(createdFiles, savedFiles...)
 		if err != nil {
 			return "", err
 		}
@@ -676,14 +749,23 @@ func (a *Agent) run(ctx context.Context, sessionID string, in turnInput, attempt
 	}
 	if reused == nil {
 		userTS := clock.Now(ctx)
-		if err := a.appendKindAt(sessionID, userMsg, scope.Write, origin, userKind, userTS); err != nil {
+		if plugin.IsInteractive(ctx) {
+			// 只有真人交互的轮次才算「活跃」：机器自发的轮次若也计入，
+			// 以最近活跃会话为落点的后台功能会不断自我续命。消息与活跃时间
+			// 在同一次会话锁内写完，条件清理不会只看到半截状态。
+			stored := session.StoredMessage{Message: userMsg, Kind: userKind, Tag: scope.Write, Origin: origin, TS: userTS}
+			if err := a.store.AppendInteractive(sessionID, stored, startedAt); err != nil {
+				return "", err
+			}
+		} else if err := a.appendKindAt(sessionID, userMsg, scope.Write, origin, userKind, userTS); err != nil {
 			return "", err
 		}
 		attempt.userTS = userTS.Format(time.RFC3339Nano)
 	}
-	// 只有真人交互的轮次才算「活跃」：机器自发的轮次若也计入，
-	// 以最近活跃会话为落点的后台功能会不断自我续命。
-	if plugin.IsInteractive(ctx) {
+	// 消息已经落盘（或重试复用原消息），附件从此归会话所有，失败也不能回滚。
+	attachmentsKept = true
+	// 重试没有新消息要追加，但真人点下重试同样算一次交互。
+	if reused != nil && plugin.IsInteractive(ctx) {
 		_ = a.store.SetLastActive(sessionID, startedAt)
 	}
 
@@ -762,9 +844,7 @@ func (a *Agent) run(ctx context.Context, sessionID string, in turnInput, attempt
 	// 本轮状态块拼在用户输入前面，落盘的那条（userMsg）保持原样不受影响
 	wireUser := userMsg
 	if reused != nil {
-		// 原图片只在磁盘上留了引用，发给模型前按需读回字节。
-		wireUser.Images = append([]llm.ImagePart(nil), reused.Images...)
-		a.hydrateImages(sessionID, &wireUser, opts.Lang)
+		wireUser.Images = reusedImages
 	} else if len(images) > 0 {
 		wireUser.Images = make([]llm.ImagePart, len(refs))
 		for i, img := range images {
@@ -1226,16 +1306,18 @@ func (a *Agent) hydrateImages(sessionID string, m *llm.Message, lang string) {
 
 // saveFiles 把本轮文件写进会话附件目录，返回只含落盘引用的副本。落盘名是
 // 相对会话的，路径在组装上下文时才解析，导出/导入或换机器后仍然有效。
-func (a *Agent) saveFiles(sessionID string, files []llm.FilePart, lang string) ([]llm.FilePart, error) {
+func (a *Agent) saveFiles(sessionID string, files []llm.FilePart, lang string) ([]llm.FilePart, []string, error) {
 	if len(files) == 0 {
-		return nil, nil
+		return nil, nil, nil
 	}
 	refs := make([]llm.FilePart, 0, len(files))
+	created := make([]string, 0, len(files))
 	for _, f := range files {
 		stored, err := a.store.PutFile(sessionID, f.Name, f.Data)
 		if err != nil {
-			return nil, fmt.Errorf("%s: %w", i18n.T(lang, "agent.err.save_file", "保存聊天文件失败"), err)
+			return nil, created, fmt.Errorf("%s: %w", i18n.T(lang, "agent.err.save_file", "保存聊天文件失败"), err)
 		}
+		created = append(created, stored)
 		refs = append(refs, llm.FilePart{
 			Name:      f.FileName(),
 			Stored:    stored,
@@ -1243,7 +1325,7 @@ func (a *Agent) saveFiles(sessionID string, files []llm.FilePart, lang string) (
 			Size:      len(f.Data),
 		})
 	}
-	return refs, nil
+	return refs, created, nil
 }
 
 // fileNote 按当前会话目录把文件引用解析成绝对路径，生成给模型看的说明。

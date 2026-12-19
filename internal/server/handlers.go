@@ -178,12 +178,22 @@ func (s *Server) cleanupBackground(w http.ResponseWriter, r *http.Request) {
 			continue
 		}
 		seen[id] = true
-		ok, err := s.store.DeleteBackground(id)
+		deletedOK := false
+		// 与 Agent 共用会话轮次锁：正在跑轮次的会话直接跳过，不能一边追加
+		// 真人消息一边把会话删掉。
+		ran, err := s.agent.TryWithSessionIdle(id, func() error {
+			ok, derr := s.store.DeleteBackground(id)
+			if derr != nil {
+				return derr
+			}
+			deletedOK = ok
+			return nil
+		})
 		if err != nil {
 			failed++
 			continue
 		}
-		if ok {
+		if ran && deletedOK {
 			deleted = append(deleted, id)
 		}
 	}

@@ -145,6 +145,7 @@
       "chat.error": "出错了：{msg}",
       "chat.noText": "（本轮没有文本回复）",
       "chat.requestFailed": "请求失败：{msg}",
+      "chat.streamInterrupted": "连接意外中断，回复可能不完整。",
       "chat.stopped": "⏹ 已停止生成",
       "chat.autoCompacted": "✅ 会话已自动压缩",
 
@@ -607,6 +608,7 @@
       "chat.error": "Something went wrong: {msg}",
       "chat.noText": "(no text in this reply)",
       "chat.requestFailed": "Request failed: {msg}",
+      "chat.streamInterrupted": "The connection ended unexpectedly; the reply may be incomplete.",
       "chat.stopped": "⏹ Generation stopped",
       "chat.autoCompacted": "✅ The conversation was compacted",
 
