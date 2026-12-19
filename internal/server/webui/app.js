@@ -1593,6 +1593,14 @@ function detachFileCards(url) {
   }
 }
 
+// 释放一份本地附件的 Blob URL：先让仍引用它的文件卡片降级为纯展示，再撤销
+// URL，避免页面上留下点开就失败的下载链接。
+function releaseFileURL(url) {
+  if (!url) return;
+  detachFileCards(url);
+  URL.revokeObjectURL(url);
+}
+
 // 放弃草稿或会话被删除时调用：除了丢掉 Base64 数据，也释放草稿附件创建的
 // Blob URL，避免大附件留在内存里直到页面刷新。
 function releaseFailedDraft(sessionId) {
@@ -1600,9 +1608,7 @@ function releaseFailedDraft(sessionId) {
   if (!draft) return;
   failedDrafts.delete(sessionId);
   for (const f of draft.files || []) {
-    if (!f.url) continue;
-    detachFileCards(f.url);
-    URL.revokeObjectURL(f.url);
+    releaseFileURL(f.url);
   }
   if (currentSession === sessionId) renderFailedDraft();
 }
@@ -1814,7 +1820,7 @@ function renderPendingFiles() {
     remove.title = t("common.delete");
     remove.setAttribute("aria-label", t("common.delete") + " " + file.name);
     remove.addEventListener("click", () => {
-      if (file.url) URL.revokeObjectURL(file.url);
+      releaseFileURL(file.url);
       pendingFiles.splice(index, 1);
       renderPendingFiles();
     });
@@ -2240,8 +2246,10 @@ async function sendMessageNow(targetSession, retry = null) {
     setSending(false);
     chatAbort = null;
     if (deletedSessions.has(target)) {
-      // 目标会话已被删除：不重载历史、不追加提示（包括已取消请求的「已停止」），
-      // 更不把失败草稿或错误块写回已删会话。
+      // 目标会话已被删除：本轮附件不会再进入失败草稿，直接释放它们的 Blob URL；
+      // 不重载历史、不追加提示（包括已取消请求的「已停止」），更不把失败草稿
+      // 或错误块写回已删会话。
+      for (const f of files) releaseFileURL(f.url);
     } else if (aborted) {
       await selectSession(currentSession, true); // 半截生成不落盘，按磁盘内容重载对齐
       addSysBlock(t("chat.stopped"));
