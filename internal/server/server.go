@@ -93,6 +93,7 @@ func (s *Server) Handler() http.Handler {
 
 	mux.HandleFunc("GET /api/sessions", s.listSessions)
 	mux.HandleFunc("POST /api/sessions", s.createSession)
+	mux.HandleFunc("POST /api/sessions/cleanup-background", s.cleanupBackground)
 	mux.HandleFunc("GET /api/sessions/{id}", s.getSession)
 	mux.HandleFunc("PUT /api/sessions/{id}", s.updateSession)
 	mux.HandleFunc("GET /api/sessions/{id}/images/{name}", s.sessionImage)

@@ -4,6 +4,8 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -145,6 +147,75 @@ func TestUpdateSessionFields(t *testing.T) {
 	}
 	if rec := do("20200101-000000-abcdef", `{"pinned":true}`); rec.Code != http.StatusNotFound {
 		t.Errorf("不存在的会话: status = %d, want 404", rec.Code)
+	}
+}
+
+func TestCleanupBackgroundSessions(t *testing.T) {
+	dir := t.TempDir()
+	store, err := session.NewStore(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	create := func() session.Meta {
+		t.Helper()
+		meta, err := store.Create()
+		if err != nil {
+			t.Fatal(err)
+		}
+		return meta
+	}
+	foreground := create()
+	bg := create()
+	if err := store.SetCreatedBy(bg.ID, "heartbeat"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.PutFile(bg.ID, "a.txt", []byte("x")); err != nil {
+		t.Fatal(err)
+	}
+	active := create()
+	if err := store.SetCreatedBy(active.ID, "heartbeat"); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.SetLastActive(active.ID, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	archived := create()
+	if err := store.SetCreatedBy(archived.ID, "heartbeat"); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.SetArchived(archived.ID, true); err != nil {
+		t.Fatal(err)
+	}
+
+	srv := &Server{store: store}
+	rec := httptest.NewRecorder()
+	// 把全部会话 id 都提交上去：服务端仍须按条件只删那个后台候选。
+	body := `{"ids":["` + foreground.ID + `","` + bg.ID + `","` + active.ID + `","` + archived.ID + `","20200101-000000-abcdef"]}`
+	req := httptest.NewRequest(http.MethodPost, "/api/sessions/cleanup-background", strings.NewReader(body))
+	srv.cleanupBackground(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("清理失败: %d %s", rec.Code, rec.Body.String())
+	}
+	var resp struct {
+		Deleted []string `json:"deleted"`
+		Failed  int      `json:"failed"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+		t.Fatal(err)
+	}
+	if resp.Failed != 0 || len(resp.Deleted) != 1 || resp.Deleted[0] != bg.ID {
+		t.Fatalf("只应删除那个后台候选会话: %+v", resp)
+	}
+	if _, _, err := store.Get(bg.ID); err == nil {
+		t.Error("后台候选会话应已删除")
+	}
+	if _, err := os.Stat(filepath.Join(dir, bg.ID)); !os.IsNotExist(err) {
+		t.Errorf("后台候选会话的附件目录应一并删除（err=%v）", err)
+	}
+	for _, id := range []string{foreground.ID, active.ID, archived.ID} {
+		if _, _, err := store.Get(id); err != nil {
+			t.Errorf("会话 %s 不应被清理: %v", id, err)
+		}
 	}
 }
 

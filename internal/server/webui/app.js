@@ -779,6 +779,8 @@ async function deleteSessionMeta(id) {
 }
 
 // 清理后台会话：只删「由插件创建且从未有真人交互」的条目——正是侧栏标「后台」的那批。
+// 确认框里的数量只是用户看到的预估；真正删除由服务端在会话锁内重新核对条件，
+// 避免确认期间有新消息落进的会话被按过期名单误删。
 async function cleanupBackgroundSessions() {
   const targets = sessionsCache.filter((m) => m.created_by && !m.last_active_at && !m.archived_at);
   if (!targets.length) return;
@@ -788,25 +790,34 @@ async function cleanupBackgroundSessions() {
     confirmLabel: t("session.cleanupAction"),
   });
   if (!ok) return;
-  let failed = 0;
-  for (const m of targets) {
-    try {
-      const res = await fetch(`/api/sessions/${encodeURIComponent(m.id)}`, { method: "DELETE" });
-      if (!res.ok) {
-        failed += 1;
-        continue;
-      }
-      if (currentSession === m.id) {
-        currentSession = null;
-        currentDomain = "";
-        clearMessages();
-        loadPinnedState();
-      }
-      forgetRead(m.id);
-      sessionTitles.delete(m.id);
-    } catch {
-      failed += 1;
+  let result;
+  try {
+    const res = await fetch("/api/sessions/cleanup-background", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ ids: targets.map((m) => m.id) }),
+    });
+    if (!res.ok) {
+      const err = await res.json().catch(() => ({}));
+      throw new Error(err.error || `HTTP ${res.status}`);
     }
+    result = await res.json();
+  } catch (err) {
+    addSysBlock(t("session.cleanupRequestFailed", { msg: err.message || t("common.unknownError") }));
+    await loadSessions();
+    return;
+  }
+  const deleted = Array.isArray(result.deleted) ? result.deleted : [];
+  const failed = Number(result.failed) || 0;
+  for (const id of deleted) {
+    if (currentSession === id) {
+      currentSession = null;
+      currentDomain = "";
+      clearMessages();
+      loadPinnedState();
+    }
+    forgetRead(id);
+    sessionTitles.delete(id);
   }
   if (failed) addSysBlock(t("session.cleanupFailed", { n: failed }));
   await loadSessions();
@@ -861,10 +872,13 @@ async function loadSessions() {
 function renderSessions() {
   sessionListEl.innerHTML = "";
 
-  // 首屏已有的会话按当前进度立基线，否则一升级满列表都是未读点。放到渲染之前、
-  // 对全部会话做（含归档与搜索过滤掉的），这样之后取消归档不会凭空冒出未读。
+  // 首屏已有的会话按当前进度立基线，否则一升级满列表都是未读点；已经有阅读
+  // 记录的会话保留原进度，不能用首屏快照覆盖掉离线期间积累的未读。放到渲染
+  // 之前、对全部会话做（含归档与搜索过滤掉的），这样之后取消归档不会凭空冒出未读。
   if (!readBaselineReady) {
-    for (const m of sessionsCache) setReadAt(m.id, parseTS(m.last_message_at));
+    for (const m of sessionsCache) {
+      if (readAtOf(m.id) === null) setReadAt(m.id, parseTS(m.last_message_at));
+    }
     readBaselineReady = true;
   }
 
@@ -1079,13 +1093,14 @@ async function syncCurrentSession() {
     const fp = historyFp(data.messages);
     if (fp === renderedFp) return;
     // 重画前记住用户是不是在底部：在底部就继续跟随新内容，上翻阅读时保留位置并提示。
-    const wasNearBottom = nearBottom();
+    const wasNearBottom = followStick;
     const prevTop = messagesEl.scrollTop;
     renderHistory(data.messages);
     renderedFp = fp;
     if (wasNearBottom) {
       scrollBottom();
     } else {
+      followStick = false;
       messagesEl.scrollTop = prevTop;
       if (scrollLatestBtn) scrollLatestBtn.classList.remove("hidden");
     }
@@ -1130,6 +1145,7 @@ document.addEventListener("visibilitychange", () => {
 
 function clearMessages() {
   messagesEl.textContent = "";
+  followStick = true;
   hideScrollLatest();
   const hint = document.createElement("div");
   hint.className = "empty-hint";
@@ -1146,6 +1162,11 @@ function hideHint() {
 // 距底部多少像素内算「贴着底」：用户上翻阅读时不再把人拽回底部。
 const NEAR_BOTTOM_PX = 80;
 
+// followStick 表示用户是否正在跟随最新内容，由滚动事件持续维护。内容插入后
+// 再量一次距底会被「一次追加超过阈值的大块内容」误判成上翻阅读，因此插入前
+// 的状态才是依据。
+let followStick = true;
+
 function nearBottom() {
   return messagesEl.scrollHeight - messagesEl.scrollTop - messagesEl.clientHeight <= NEAR_BOTTOM_PX;
 }
@@ -1156,13 +1177,14 @@ function hideScrollLatest() {
 
 // scrollBottom 用于「明确要求看最新」的场合：选中会话、发出自己的消息、点回到底部。
 function scrollBottom() {
+  followStick = true;
   messagesEl.scrollTop = messagesEl.scrollHeight;
   hideScrollLatest();
 }
 
-// followBottom 用于流式输出与后台新消息：贴着底就继续跟随，已经上翻时保留位置并亮出提示。
+// followBottom 用于流式输出与后台新消息：原本贴着底就继续跟随，已经上翻时保留位置并亮出提示。
 function followBottom() {
-  if (nearBottom()) {
+  if (followStick) {
     messagesEl.scrollTop = messagesEl.scrollHeight;
     hideScrollLatest();
   } else if (scrollLatestBtn) {
@@ -1174,7 +1196,8 @@ if (scrollLatestBtn) {
   scrollLatestBtn.addEventListener("click", () => scrollBottom());
 }
 messagesEl.addEventListener("scroll", () => {
-  if (nearBottom()) hideScrollLatest();
+  followStick = nearBottom();
+  if (followStick) hideScrollLatest();
 });
 
 function addBubble(role, text, images = [], files = []) {
@@ -1813,20 +1836,22 @@ async function sendMessage() {
 }
 
 async function sendMessageNow(targetSession, retry = null) {
-  const text = retry ? retry.text : inputEl.value.trim();
-  const images = retry ? retry.images : pendingImages.slice();
-  const files = retry ? retry.files : pendingFiles.slice();
+  const retrying = !!retry;
+  const retryOf = retrying ? (retry.retryOf || "") : "";
+  const text = retrying ? retry.text : inputEl.value.trim();
+  const images = retrying ? retry.images : pendingImages.slice();
+  const files = retrying ? retry.files : pendingFiles.slice();
   if ((!text && images.length === 0 && files.length === 0) || busy) return;
-  if (!retry && text.startsWith("/") && images.length === 0 && files.length === 0) {
+  if (!retrying && text.startsWith("/") && images.length === 0 && files.length === 0) {
     await handleCommand(text);
     return;
   }
-  let target = targetSession || (retry && retry.sessionId) || "";
+  let target = targetSession || (retrying && retry.sessionId) || "";
   if (!target) target = await newSession();
 
   chatAbort = new AbortController();
   setSending(true);
-  if (!retry) {
+  if (!retrying) {
     // 已经翻篇的报错不再允许重试：旧错误块留着文字，撤掉按钮，避免把旧输入
     // 又插进已经继续进行的对话里。
     for (const old of messagesEl.querySelectorAll(".msg-retry")) old.remove();
@@ -1850,6 +1875,7 @@ async function sendMessageNow(targetSession, retry = null) {
   };
 
   let aborted = false; // 用户点了停止，结束后按落盘内容重载历史
+  let streamError = null; // 网络或流在中途断开：结果未知，结束后按服务端历史对齐
 
   let assistantBubble = null; // 惰性创建，收到第一个 delta 才建
   let assistantRaw = "";      // 当前气泡的原始 Markdown 文本
@@ -1870,12 +1896,19 @@ async function sendMessageNow(targetSession, retry = null) {
     if (thinkingBlock) thinkingBlock.open = false;
     thinkingBlock = null;
   };
-  // 重试：先撤掉这一轮失败的残缺输出，再原样重发一次。失败那一轮的输入
-  // 已经在屏幕上，不再重复插用户气泡。
-  const retryFailedTurn = () => {
+  // 重试：先撤掉这一轮失败的残缺输出，再按服务端指回的原用户消息重试
+  // （retry_of 为空表示原消息还没落盘，按原内容重发）。失败那一轮的输入早已
+  // 在屏幕上，不再重复插用户气泡，也不再重新上传附件。
+  const retryFailedTurn = (retryOfValue) => {
     for (const n of failedTurnNodes) n.remove();
     failedTurnNodes = [];
-    sendMessageNow(target, { sessionId: target, text, images, files });
+    sendMessageNow(target, {
+      sessionId: target,
+      retryOf: retryOfValue || "",
+      text,
+      images,
+      files,
+    });
   };
 
   try {
@@ -1884,19 +1917,27 @@ async function sendMessageNow(targetSession, retry = null) {
       headers: { "Content-Type": "application/json" },
       // 提示词采集由界面开关驱动：关着时服务端不组装也不下发，
       // 代价是它只对开启之后的轮次生效，回溯不了之前的
-      body: JSON.stringify({
-        session_id: target,
-        message: text,
-        images: images.map((img) => ({ media_type: img.mediaType, data: img.dataBase64 })),
-        files: files.map((f) => ({ name: f.name, media_type: f.mediaType || "", data: f.dataBase64 })),
-        retry: !!retry,
-        debug_prompt: !!filters.prompt,
-      }),
+      body: JSON.stringify(retryOf
+        ? {
+          session_id: target,
+          retry_of: retryOf,
+          debug_prompt: !!filters.prompt,
+        }
+        : {
+          session_id: target,
+          message: text,
+          images: images.map((img) => ({ media_type: img.mediaType, data: img.dataBase64 })),
+          files: files.map((f) => ({ name: f.name, media_type: f.mediaType || "", data: f.dataBase64 })),
+          debug_prompt: !!filters.prompt,
+        }),
       signal: chatAbort.signal,
     });
     if (!res.ok) {
+      // 请求在进入轮次之前就被拒绝：服务端没有执行任何副作用，可按原内容安全重发。
       const err = await res.json().catch(() => ({}));
-      throw new Error(err.error || `HTTP ${res.status}`);
+      markFailedTurn();
+      addError(t("chat.requestFailed", { msg: err.error || `HTTP ${res.status}` }), () => retryFailedTurn(retryOf));
+      return;
     }
 
     for await (const ev of sseEvents(res.body)) {
@@ -1978,7 +2019,10 @@ async function sendMessageNow(targetSession, retry = null) {
       } else if (ev.type === "error") {
         sawError = true;
         markFailedTurn();
-        addError(t("chat.error", { msg: ev.error || t("common.unknownError") }), retryFailedTurn);
+        addError(
+          t("chat.error", { msg: ev.error || t("common.unknownError") }),
+          ev.retryable ? () => retryFailedTurn(ev.retry_of || "") : null,
+        );
       } else if (ev.type === "done") {
         finishBubble();
         finishThinking();
@@ -1990,8 +2034,9 @@ async function sendMessageNow(targetSession, retry = null) {
     if (e.name === "AbortError") {
       aborted = true; // 中断 SSE 即取消服务端本轮 ctx，生成随之终止
     } else {
-      markFailedTurn();
-      addError(t("chat.requestFailed", { msg: e.message }), retryFailedTurn);
+      // 网络或流中途断开时不知道服务端是否仍在执行或已经完成：不提供一键重试，
+      // 结束时按服务端历史重新对齐，回收已经落盘的结果并避免重复副作用。
+      streamError = e;
     }
   } finally {
     finishBubble();
@@ -2004,6 +2049,9 @@ async function sendMessageNow(targetSession, retry = null) {
     } else if (autoCompacted) {
       await selectSession(currentSession, true); // 重载压缩后的历史
       addSysBlock(t("chat.autoCompacted"));
+    } else if (streamError) {
+      await syncCurrentSession();
+      addError(t("chat.requestFailed", { msg: streamError.message || t("common.unknownError") }), null);
     } else {
       refreshFp(); // 本轮内容已在流式过程中上屏，只校准指纹防止轮询重画
     }
@@ -5544,13 +5592,14 @@ const composerBox = $(".composer-box");
 const chatEl = $(".chat");
 
 function syncComposerHeight() {
-  // 原本贴着底就继续贴着，不因输入框变高而"浮起"
-  const stuck = messagesEl.scrollHeight - messagesEl.scrollTop - messagesEl.clientHeight < 8;
+  // 原本贴着底就继续贴着，不因输入框变高而"浮起"；上翻阅读时保持原地，
+  // 不因为底部留白变化凭空亮出提示。
+  const stuck = followStick;
   chatEl.style.setProperty("--composer-h", composerBox.offsetHeight + 20 + "px"); // 20 = 卡片下方留白
   // 消息区为滚动条预留的宽度，输入框要让出同样一段才能与上方内容对齐。
   // 各系统与缩放比例下取值不同，只能实测
   chatEl.style.setProperty("--scrollbar-w", messagesEl.offsetWidth - messagesEl.clientWidth + "px");
-  if (stuck) followBottom();
+  if (stuck) scrollBottom();
 }
 
 // 输入时同步调用而不是只靠观察器：观察器要等到下一帧才回调，

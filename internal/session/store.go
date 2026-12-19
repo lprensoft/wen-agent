@@ -2,7 +2,6 @@ package session
 
 import (
 	"bufio"
-	"bytes"
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
@@ -17,7 +16,6 @@ import (
 	"time"
 
 	"wen/internal/atomicfile"
-	"wen/internal/llm"
 	"wen/internal/privatefs"
 )
 
@@ -451,56 +449,40 @@ func (s *Store) SetArchived(id string, archived bool) error {
 	})
 }
 
-// DropTrailingUserMessage 删掉会话末尾恰好匹配给定用户输入的那条消息：正文、
-// 图片数与文件数都一致，且它是最后一条有效消息。不匹配时什么都不做。读改写
-// 在同一把会话锁内完成，避免与并发追加竞争时覆盖别的消息。
-func (s *Store) DropTrailingUserMessage(id, text string, imageCount, fileCount int) error {
+// DeleteBackground 删除一个后台创建且从未有过真人交互的会话（连同附件目录）。
+// 条件在会话锁内重新读取 meta 后判定：期间若有人类消息落入或会话被归档，返回
+// false 且不删除，避免批量清理按过期名单误删正在使用的会话。
+func (s *Store) DeleteBackground(id string) (bool, error) {
 	p, err := s.path(id)
 	if err != nil {
-		return err
+		return false, err
 	}
 	l := s.lock(id)
 	l.Lock()
 	defer l.Unlock()
 
-	raw, err := os.ReadFile(p)
+	meta, err := s.readMeta(p)
 	if err != nil {
-		return err
-	}
-	lines := bytes.Split(raw, []byte("\n"))
-	idx := -1
-	var last StoredMessage
-	for i := len(lines) - 1; i >= 1; i-- {
-		line := bytes.TrimSpace(lines[i])
-		if len(line) == 0 {
-			continue
+		if os.IsNotExist(err) {
+			return false, nil
 		}
-		var m StoredMessage
-		if err := json.Unmarshal(line, &m); err != nil {
-			continue // 与 Get 一样跳过损坏行
+		return false, err
+	}
+	if meta.CreatedBy == "" || meta.LastActiveAt != nil || meta.ArchivedAt != nil {
+		return false, nil
+	}
+	if err := os.Remove(p); err != nil {
+		if os.IsNotExist(err) {
+			return false, nil
 		}
-		idx, last = i, m
-		break
+		return false, err
 	}
-	if idx < 0 || last.Role != llm.RoleUser || last.Kind != "" || last.Origin != "" {
-		return nil
-	}
-	if last.Content != text || len(last.Images) != imageCount || len(last.Files) != fileCount {
-		return nil
-	}
-	out := make([][]byte, 0, len(lines)-1)
-	out = append(out, lines[:idx]...)
-	out = append(out, lines[idx+1:]...)
-	data := bytes.Join(out, []byte("\n"))
-	if len(data) > 0 && data[len(data)-1] != '\n' {
-		data = append(data, '\n')
-	}
-	tmp := p + ".tmp"
-	if err := os.WriteFile(tmp, data, 0o600); err != nil {
-		return err
-	}
-	_ = os.Chmod(tmp, 0o600)
-	return atomicfile.Rename(tmp, p)
+	// 会话附件与正文同生命周期；删除会话时一并不能留下孤儿图片与文件。
+	_ = os.RemoveAll(filepath.Join(s.dir, id))
+	s.mu.Lock()
+	delete(s.locks, id)
+	s.mu.Unlock()
+	return true, nil
 }
 
 // SetTitleTagged 更新标题并记下它所属的可见域标签。

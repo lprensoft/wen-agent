@@ -1,6 +1,8 @@
 package session
 
 import (
+	"os"
+	"path/filepath"
 	"testing"
 	"time"
 
@@ -79,57 +81,87 @@ func TestReadFileRoundTrip(t *testing.T) {
 	}
 }
 
-func TestDropTrailingUserMessage(t *testing.T) {
+func TestDeleteBackground(t *testing.T) {
 	s := newTestStore(t)
-	meta, err := s.Create()
-	if err != nil {
-		t.Fatal(err)
-	}
-	user := StoredMessage{Message: llm.Message{Role: llm.RoleUser, Content: "重试我"}, TS: time.Now()}
-	if err := s.Append(meta.ID, user); err != nil {
-		t.Fatal(err)
-	}
-	// 内容或附件数对不上时原样保留。
-	for _, tc := range []struct {
-		name  string
-		text  string
-		imgs  int
-		files int
+	cases := []struct {
+		name     string
+		setup    func(id string)
+		wantDone bool
 	}{
-		{"正文不同", "别的", 0, 0},
-		{"图片数不同", "重试我", 1, 0},
-		{"文件数不同", "重试我", 0, 1},
-	} {
-		if err := s.DropTrailingUserMessage(meta.ID, tc.text, tc.imgs, tc.files); err != nil {
+		{
+			name:  "前台创建的会话不删",
+			setup: func(string) {},
+		},
+		{
+			name: "已有真人交互的后台会话不删",
+			setup: func(id string) {
+				if err := s.SetCreatedBy(id, "heartbeat"); err != nil {
+					t.Fatal(err)
+				}
+				if err := s.SetLastActive(id, time.Now()); err != nil {
+					t.Fatal(err)
+				}
+			},
+		},
+		{
+			name: "已归档的后台会话不删",
+			setup: func(id string) {
+				if err := s.SetCreatedBy(id, "heartbeat"); err != nil {
+					t.Fatal(err)
+				}
+				if err := s.SetArchived(id, true); err != nil {
+					t.Fatal(err)
+				}
+			},
+		},
+		{
+			name: "后台创建且从未交互的会话删除",
+			setup: func(id string) {
+				if err := s.SetCreatedBy(id, "heartbeat"); err != nil {
+					t.Fatal(err)
+				}
+			},
+			wantDone: true,
+		},
+	}
+	for _, tc := range cases {
+		meta, err := s.Create()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := s.Append(meta.ID, StoredMessage{Message: llm.Message{Role: llm.RoleUser, Content: "内容"}, TS: time.Now()}); err != nil {
+			t.Fatal(err)
+		}
+		stored, err := s.PutFile(meta.ID, "a.txt", []byte("附件"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		tc.setup(meta.ID)
+		done, err := s.DeleteBackground(meta.ID)
+		if err != nil {
 			t.Fatalf("%s: %v", tc.name, err)
 		}
+		if done != tc.wantDone {
+			t.Fatalf("%s: done = %v, want %v", tc.name, done, tc.wantDone)
+		}
+		if tc.wantDone {
+			if _, _, err := s.Get(meta.ID); err == nil {
+				t.Errorf("%s: 会话文件应已删除", tc.name)
+			}
+			if _, err := os.Stat(filepath.Join(s.dir, meta.ID)); !os.IsNotExist(err) {
+				t.Errorf("%s: 附件目录应一并删除（err=%v）", tc.name, err)
+			}
+			continue
+		}
 		if _, msgs, err := s.Get(meta.ID); err != nil || len(msgs) != 1 {
-			t.Fatalf("%s: 不应删除消息（%d 条, %v）", tc.name, len(msgs), err)
+			t.Errorf("%s: 会话应原样保留（%d 条, %v）", tc.name, len(msgs), err)
+		}
+		if got, err := s.ReadFile(meta.ID, stored); err != nil || string(got) != "附件" {
+			t.Errorf("%s: 附件应原样保留（%q, %v）", tc.name, got, err)
 		}
 	}
-	// 匹配时删掉最后那条用户消息，Meta 仍保留。
-	if err := s.DropTrailingUserMessage(meta.ID, "重试我", 0, 0); err != nil {
-		t.Fatal(err)
-	}
-	got, msgs, err := s.Get(meta.ID)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(msgs) != 0 || got.ID != meta.ID {
-		t.Fatalf("匹配时只应删掉那条用户消息并保留 Meta（%d 条, %+v）", len(msgs), got)
-	}
-	// 末尾是助手回复时不动：重试不会越过已经完成的回复。
-	if err := s.Append(meta.ID, user); err != nil {
-		t.Fatal(err)
-	}
-	assistant := StoredMessage{Message: llm.Message{Role: llm.RoleAssistant, Content: "回了"}, TS: time.Now()}
-	if err := s.Append(meta.ID, assistant); err != nil {
-		t.Fatal(err)
-	}
-	if err := s.DropTrailingUserMessage(meta.ID, "重试我", 0, 0); err != nil {
-		t.Fatal(err)
-	}
-	if _, msgs, err := s.Get(meta.ID); err != nil || len(msgs) != 2 {
-		t.Fatalf("末尾是助手消息时不应删除（%d 条, %v）", len(msgs), err)
+	// 已经不存在的会话按「没删」返回，不报错。
+	if done, err := s.DeleteBackground("20200101-000000-abcdef"); err != nil || done {
+		t.Fatalf("不存在的会话: done=%v err=%v", done, err)
 	}
 }

@@ -158,6 +158,38 @@ func (s *Server) deleteSession(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusNoContent)
 }
 
+// cleanupBackground 删除确认框里列出、且此刻仍满足「由插件创建、从未有真人
+// 交互、未归档」的会话。名单由界面提交，但删除前由 Store 在会话锁内重新读取
+// meta 复核：确认期间有新消息落进的会话会被跳过，不会按过期名单误删。
+func (s *Server) cleanupBackground(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		IDs []string `json:"ids"`
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, 64<<10)
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeError(w, http.StatusBadRequest, i18n.T(reqLang(r), "server.err.bad_body", "请求体解析失败或超过大小上限"))
+		return
+	}
+	deleted := []string{}
+	failed := 0
+	seen := make(map[string]bool, len(req.IDs))
+	for _, id := range req.IDs {
+		if id == "" || seen[id] {
+			continue
+		}
+		seen[id] = true
+		ok, err := s.store.DeleteBackground(id)
+		if err != nil {
+			failed++
+			continue
+		}
+		if ok {
+			deleted = append(deleted, id)
+		}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"deleted": deleted, "failed": failed})
+}
+
 // chat 处理一条用户消息，以 SSE 流返回 Agent 事件。
 func (s *Server) chat(w http.ResponseWriter, r *http.Request) {
 	var req struct {
@@ -165,9 +197,10 @@ func (s *Server) chat(w http.ResponseWriter, r *http.Request) {
 		Message   string      `json:"message"`
 		Images    []chatImage `json:"images"`
 		Files     []chatFile  `json:"files"`
-		// Retry 表示这是界面对某个出错轮次点的重试：先删掉上次失败遗留的
-		// 那条用户消息，避免历史里出现两条一模一样的输入。
-		Retry bool `json:"retry"`
+		// RetryOf 是界面对某个出错轮次点的重试：传回那轮用户消息的时间戳
+		// （error 事件里的 retry_of）。服务端在轮次锁内确认末尾仍是同一条
+		// 用户消息后复用它与原附件重跑，不删除、不重发、不重复落盘。
+		RetryOf string `json:"retry_of"`
 		// DebugPrompt 打开时逐次发回实际提交给模型的请求体，供界面调试查看。
 		// 默认关闭：整轮的完整上下文可能有数 MB，不看的时候不该付这份代价。
 		DebugPrompt bool `json:"debug_prompt"`
@@ -177,26 +210,32 @@ func (s *Server) chat(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, i18n.T(reqLang(r), "server.err.bad_body", "请求体解析失败或超过大小上限"))
 		return
 	}
-	images, errMsg := normalizeChatImages(reqLang(r), req.Images)
-	if errMsg != "" {
-		writeError(w, http.StatusBadRequest, errMsg)
-		return
-	}
-	files, errMsg := normalizeChatFiles(reqLang(r), req.Files)
-	if errMsg != "" {
-		writeError(w, http.StatusBadRequest, errMsg)
-		return
-	}
-	if req.SessionID == "" || (req.Message == "" && len(images) == 0 && len(files) == 0) {
+	retryOf := strings.TrimSpace(req.RetryOf)
+	var images []llm.ImagePart
+	var files []llm.FilePart
+	if retryOf == "" {
+		var errMsg string
+		images, errMsg = normalizeChatImages(reqLang(r), req.Images)
+		if errMsg != "" {
+			writeError(w, http.StatusBadRequest, errMsg)
+			return
+		}
+		files, errMsg = normalizeChatFiles(reqLang(r), req.Files)
+		if errMsg != "" {
+			writeError(w, http.StatusBadRequest, errMsg)
+			return
+		}
+		if req.SessionID == "" || (req.Message == "" && len(images) == 0 && len(files) == 0) {
+			writeError(w, http.StatusBadRequest, i18n.T(reqLang(r), "server.err.empty_message", "消息、图片与文件不能同时为空"))
+			return
+		}
+	} else if req.SessionID == "" {
 		writeError(w, http.StatusBadRequest, i18n.T(reqLang(r), "server.err.empty_message", "消息、图片与文件不能同时为空"))
 		return
 	}
 	if _, _, err := s.store.Get(req.SessionID); err != nil {
 		writeError(w, http.StatusNotFound, fmt.Sprintf("session not found: %s", req.SessionID))
 		return
-	}
-	if req.Retry {
-		_ = s.store.DropTrailingUserMessage(req.SessionID, req.Message, len(images), len(files))
 	}
 
 	emit, emitRaw, ok := startSSE(w)
@@ -210,6 +249,10 @@ func (s *Server) chat(w http.ResponseWriter, r *http.Request) {
 	ctx = plugin.WithInteractive(ctx)
 	if req.DebugPrompt {
 		ctx = agent.WithPromptTrace(ctx)
+	}
+	if retryOf != "" {
+		s.agent.RunRetry(ctx, req.SessionID, retryOf, emit)
+		return
 	}
 	if len(images) > 0 || len(files) > 0 {
 		s.agent.RunWithMedia(ctx, req.SessionID, req.Message, images, files, emit)
