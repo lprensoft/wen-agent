@@ -355,6 +355,98 @@ func TestRunRetryRejectsMissingAttachment(t *testing.T) {
 	}
 }
 
+func TestRunRetryRejectsDamagedAttachment(t *testing.T) {
+	type damageCase struct {
+		name   string
+		damage func(t *testing.T, dir, id string, hist []session.StoredMessage)
+	}
+	cases := []damageCase{
+		{
+			name: "图片被清空",
+			damage: func(t *testing.T, dir, id string, hist []session.StoredMessage) {
+				path := filepath.Join(dir, id, "images", hist[0].Images[0].Name)
+				if err := os.WriteFile(path, nil, 0o600); err != nil {
+					t.Fatal(err)
+				}
+			},
+		},
+		{
+			name: "图片字节数与记录不符",
+			damage: func(t *testing.T, dir, id string, hist []session.StoredMessage) {
+				path := filepath.Join(dir, id, "images", hist[0].Images[0].Name)
+				if err := os.WriteFile(path, []byte("fake-png-changed"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			},
+		},
+		{
+			name: "普通文件被清空",
+			damage: func(t *testing.T, dir, id string, hist []session.StoredMessage) {
+				path := filepath.Join(dir, id, "files", hist[0].Files[0].Stored)
+				if err := os.WriteFile(path, nil, 0o600); err != nil {
+					t.Fatal(err)
+				}
+			},
+		},
+		{
+			name: "普通文件字节数与记录不符",
+			damage: func(t *testing.T, dir, id string, hist []session.StoredMessage) {
+				path := filepath.Join(dir, id, "files", hist[0].Files[0].Stored)
+				if err := os.WriteFile(path, []byte("hello!"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			p := &scriptedProvider{steps: []providerStep{
+				{events: []llm.StreamEvent{{Type: llm.EventError, Err: &llm.APIError{Status: 500, Body: "down"}}}},
+			}}
+			ag, store, id, dir := newRetryAgent(t, p)
+			var fail Event
+			ag.RunWithMedia(plugin.WithInteractive(context.Background()), id, "看附件",
+				[]llm.ImagePart{{MediaType: "image/png", Data: []byte("fake-png")}},
+				[]llm.FilePart{{Name: "报告.txt", MediaType: "text/plain", Data: []byte("hello")}},
+				func(ev Event) {
+					if ev.Type == EventError {
+						fail = ev
+					}
+				})
+			if !fail.Retryable || fail.RetryOf == "" {
+				t.Fatalf("首次失败应可重试: %+v", fail)
+			}
+			_, hist, err := store.Get(id)
+			if err != nil || len(hist) != 1 || len(hist[0].Images) != 1 || len(hist[0].Files) != 1 {
+				t.Fatalf("首次失败应留下原用户消息: %+v, err=%v", hist, err)
+			}
+			if hist[0].Images[0].Size != len("fake-png") || hist[0].Files[0].Size != len("hello") {
+				t.Fatalf("附件大小应已记录: images=%+v files=%+v", hist[0].Images, hist[0].Files)
+			}
+			tc.damage(t, dir, id, hist)
+			var got Event
+			ag.RunRetry(plugin.WithInteractive(context.Background()), id, fail.RetryOf, func(ev Event) {
+				if ev.Type == EventError {
+					got = ev
+				}
+			})
+			if got.Type != EventError || got.Retryable || got.RetryOf != "" {
+				t.Fatalf("损坏附件应拒绝重试: %+v", got)
+			}
+			if !strings.Contains(got.Error, "附件") {
+				t.Fatalf("错误提示应说明附件问题: %q", got.Error)
+			}
+			if p.calls != 1 {
+				t.Fatalf("损坏附件不该调用模型，实际 %d 次", p.calls)
+			}
+			_, after, err := store.Get(id)
+			if err != nil || len(after) != 1 {
+				t.Fatalf("拒绝重试不该改动历史: %d 条, err=%v", len(after), err)
+			}
+		})
+	}
+}
+
 func TestAttachmentRollbackOnFailure(t *testing.T) {
 	t.Run("图片保存中途失败", func(t *testing.T) {
 		p := &scriptedProvider{}

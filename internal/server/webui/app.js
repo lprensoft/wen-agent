@@ -1077,6 +1077,9 @@ function historyFp(msgs) {
 async function syncCurrentSession(force = false) {
   if (!currentSession || busy) return;
   const sid = currentSession;
+  // 强制重绘先让指纹失效：若这次同步本身也因断网失败，之后的普通轮询仍会按
+  // 服务端历史重画，不会因为指纹没变把残缺回复一直留在屏幕上。
+  if (force) renderedFp = "";
   try {
     const res = await fetch(`/api/sessions/${sid}`);
     // 期间用户切了会话：这份内容已经不属于当前的聊天区，丢掉。
@@ -1474,23 +1477,34 @@ function formatArgs(args) {
   }
 }
 
-function addError(text, onRetry) {
+function addError(text, onRetry, onRestore) {
   hideHint();
   const div = document.createElement("div");
   div.className = "msg-error";
   div.textContent = text;
-  if (onRetry) {
+  const addButton = (label, cls, onClick) => {
     const btn = document.createElement("button");
     btn.type = "button";
-    btn.className = "btn-ghost msg-retry";
-    btn.textContent = t("chat.retry");
+    btn.className = cls;
+    btn.textContent = label;
     btn.addEventListener("click", () => {
       if (busy || sending) return;
       btn.disabled = true;
-      div.remove(); // 重试替换掉这条错误提示，不留一条过期的报错在对话里
-      onRetry();
+      onClick(div, btn);
     });
     div.appendChild(btn);
+  };
+  if (onRetry) {
+    addButton(t("chat.retry"), "btn-ghost msg-retry", (el) => {
+      el.remove(); // 重试替换掉这条错误提示，不留一条过期的报错在对话里
+      onRetry();
+    });
+  }
+  if (onRestore) {
+    addButton(t("chat.restoreDraft"), "btn-ghost msg-restore", (_el, btn) => {
+      btn.remove(); // 草稿放回输入框后只撤按钮，错误文字留作记录
+      onRestore();
+    });
   }
   messagesEl.appendChild(div);
   followBottom();
@@ -1856,7 +1870,7 @@ async function sendMessageNow(targetSession, retry = null) {
   if (!retrying) {
     // 已经翻篇的报错不再允许重试：旧错误块留着文字，撤掉按钮，避免把旧输入
     // 又插进已经继续进行的对话里。
-    for (const old of messagesEl.querySelectorAll(".msg-retry")) old.remove();
+    for (const old of messagesEl.querySelectorAll(".msg-retry, .msg-restore")) old.remove();
     inputEl.value = "";
     autoGrow();
     addBubble("user", text, images.map((img) => img.dataUrl),
@@ -1914,6 +1928,28 @@ async function sendMessageNow(targetSession, retry = null) {
       files,
     });
   };
+  // 失败后恢复草稿：把本次发送清空的正文与附件放回输入框。只在用户点「恢复到
+  // 输入框」时执行，不自动重发，结果不确定时也不会造成重复执行。
+  const restoreDraft = () => {
+    if (inputEl.value.trim() === "") {
+      inputEl.value = text;
+    } else if (text) {
+      inputEl.value = inputEl.value.replace(/\s+$/, "") + "\n" + text;
+    }
+    autoGrow();
+    for (const img of images) {
+      if (!pendingImages.includes(img)) pendingImages.push(img);
+    }
+    for (const f of files) {
+      if (!pendingFiles.includes(f)) pendingFiles.push(f);
+    }
+    renderPendingImages();
+    renderPendingFiles();
+    inputEl.focus();
+  };
+  // 原消息已落盘的重试（retry_of 非空）失败时用户气泡仍在历史里，没必要再放回
+  // 输入框；没落盘或首次发送失败则保留草稿恢复入口。
+  const canRestoreDraft = !retrying || !retryOf;
 
   try {
     const res = await fetch("/api/chat", {
@@ -2068,7 +2104,7 @@ async function sendMessageNow(targetSession, retry = null) {
       addSysBlock(t("chat.autoCompacted"));
     } else if (settleError) {
       await syncCurrentSession(true); // 强制重画，清掉半截输出并回收其他端落盘的内容
-      addError(settleError, null);
+      addError(settleError, null, canRestoreDraft ? restoreDraft : null);
     } else {
       refreshFp(); // 本轮内容已在流式过程中上屏，只校准指纹防止轮询重画
     }

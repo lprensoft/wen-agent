@@ -630,7 +630,8 @@ body {
   font-size: 13px;
   white-space: pre-wrap;
 }
-.msg-error .msg-retry { margin-left: 10px; padding: 2px 10px; font-size: 12px; vertical-align: middle; }
+.msg-error .msg-retry,
+.msg-error .msg-restore { margin-left: 10px; padding: 2px 10px; font-size: 12px; vertical-align: middle; }
 
 /* 助手消息右上角的复制按钮：悬停或键盘聚焦时浮出，不占消息之间的间距 */
 .msg-actions {

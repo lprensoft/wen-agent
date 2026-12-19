@@ -486,7 +486,7 @@ func retryStaleError(lang string) error {
 }
 
 func retryAttachmentMissingError(lang string) error {
-	return errors.New(i18n.T(lang, "agent.err.retry_attachment_missing", "重试失败：原消息的附件已丢失，请重新发送"))
+	return errors.New(i18n.T(lang, "agent.err.retry_attachment_missing", "重试失败：原消息的附件已丢失或损坏，请重新发送"))
 }
 
 // TryWithSessionIdle 在会话空闲时执行 fn，并在执行期间持有该会话的轮次锁；
@@ -618,7 +618,9 @@ func (a *Agent) run(ctx context.Context, sessionID string, in turnInput, attempt
 					return "", retryAttachmentMissingError(opts.Lang)
 				}
 				data, rerr := a.store.ReadImage(sessionID, img.Name)
-				if rerr != nil {
+				// 空文件与大小不符（原记录有 Size 时）都按附件损坏处理：模型适配层
+				// 会跳过空图片，静默少一张图同样会改变原请求的含义。
+				if rerr != nil || len(data) == 0 || (img.Size > 0 && len(data) != img.Size) {
 					attempt.retryStale = true
 					return "", retryAttachmentMissingError(opts.Lang)
 				}
@@ -637,7 +639,7 @@ func (a *Agent) run(ctx context.Context, sessionID string, in turnInput, attempt
 				return "", retryAttachmentMissingError(opts.Lang)
 			}
 			info, serr := os.Stat(path)
-			if serr != nil || info.IsDir() {
+			if serr != nil || info.IsDir() || info.Size() == 0 || (f.Size > 0 && info.Size() != int64(f.Size)) {
 				attempt.retryStale = true
 				return "", retryAttachmentMissingError(opts.Lang)
 			}

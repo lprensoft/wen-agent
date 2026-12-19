@@ -83,6 +83,8 @@ func TestReadFileRoundTrip(t *testing.T) {
 
 func TestDeleteBackground(t *testing.T) {
 	s := newTestStore(t)
+	// 通道判定由装配层注入，测试里只认 qq_bot。
+	s.SetChannelOrigin(func(origin string) bool { return origin == "qq_bot" })
 	cases := []struct {
 		name     string
 		setup    func(id string)
@@ -124,6 +126,29 @@ func TestDeleteBackground(t *testing.T) {
 					t.Fatal(err)
 				}
 			},
+		},
+		{
+			name: "通道来源的真人消息不删",
+			setup: func(id string) {
+				if err := s.SetCreatedBy(id, "heartbeat"); err != nil {
+					t.Fatal(err)
+				}
+				if err := s.Append(id, StoredMessage{Message: llm.Message{Role: llm.RoleUser, Content: "在吗"}, Origin: "qq_bot", TS: time.Now()}); err != nil {
+					t.Fatal(err)
+				}
+			},
+		},
+		{
+			name: "非通道插件来源的用户消息仍可清理",
+			setup: func(id string) {
+				if err := s.SetCreatedBy(id, "heartbeat"); err != nil {
+					t.Fatal(err)
+				}
+				if err := s.Append(id, StoredMessage{Message: llm.Message{Role: llm.RoleUser, Content: "机器输入"}, Origin: "heartbeat", TS: time.Now()}); err != nil {
+					t.Fatal(err)
+				}
+			},
+			wantDone: true,
 		},
 		{
 			name: "后台创建且从未交互的会话删除",

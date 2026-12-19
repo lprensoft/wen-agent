@@ -28,6 +28,11 @@ type Store struct {
 
 	mu    sync.Mutex
 	locks map[string]*sync.Mutex // 每 session 一把锁，防并发写
+
+	// channelOrigin 由装配层注入（imbot.IsChannel），用来把通道发来的真人消息
+	// 与机器自发的后台轮次区分开；为空时只认 Origin 为空的前台消息。
+	originMu      sync.RWMutex
+	channelOrigin func(string) bool
 }
 
 func NewStore(dir string) (*Store, error) {
@@ -38,6 +43,15 @@ func NewStore(dir string) (*Store, error) {
 	// images/files 附件目录：dir 允许指向用户已有的目录，不能把旁边的脚本也改掉。
 	hardenSessions(dir)
 	return &Store{dir: dir, locks: map[string]*sync.Mutex{}}, nil
+}
+
+// SetChannelOrigin 注入通道来源判定：Origin 命中该函数的用户消息视为真人经
+// 通道发来的交互，条件清理据此保护会话。判定在清理时现调，因此允许通道插件
+// 晚于这里声明自己。
+func (s *Store) SetChannelOrigin(fn func(string) bool) {
+	s.originMu.Lock()
+	s.channelOrigin = fn
+	s.originMu.Unlock()
 }
 
 // sessionIDPattern 是 CreateAt 生成的会话 ID 形状：20060102-150405 + 3 字节十六进制。
@@ -335,7 +349,7 @@ func (s *Store) PutImage(id, mediaType string, data []byte) (string, error) {
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return "", err
 	}
-	if err := os.WriteFile(filepath.Join(dir, name), data, 0o600); err != nil {
+	if err := atomicfile.WriteFile(filepath.Join(dir, name), data, 0o600); err != nil {
 		return "", err
 	}
 	return name, nil
@@ -377,7 +391,7 @@ func (s *Store) PutFile(id, name string, data []byte) (string, error) {
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return "", err
 	}
-	if err := os.WriteFile(filepath.Join(dir, stored), data, 0o600); err != nil {
+	if err := atomicfile.WriteFile(filepath.Join(dir, stored), data, 0o600); err != nil {
 		return "", err
 	}
 	return stored, nil
@@ -521,7 +535,7 @@ func (s *Store) DeleteBackground(id string) (bool, error) {
 	if meta.CreatedBy == "" || meta.LastActiveAt != nil || meta.ArchivedAt != nil {
 		return false, nil
 	}
-	human, err := hasForegroundMessage(p)
+	human, err := s.hasForegroundMessage(p)
 	if err != nil {
 		if os.IsNotExist(err) {
 			return false, nil
@@ -545,10 +559,14 @@ func (s *Store) DeleteBackground(id string) (bool, error) {
 	return true, nil
 }
 
-// hasForegroundMessage 报告会话里有没有真人从界面或通道发来的普通用户消息。
-// 条件清理多看一眼它：活跃时间若因磁盘故障没写成，也不会把已有真人对话的
-// 会话当成从未交互的后台会话删掉。调用方持有会话锁。
-func hasForegroundMessage(p string) (bool, error) {
+// hasForegroundMessage 报告会话里有没有真人从界面或通道发来的普通用户消息：
+// Origin 为空是前台界面发的，Origin 命中注入的通道判定是经通道发来的。条件
+// 清理多看一眼它：活跃时间若因磁盘故障没写成，也不会把已有真人对话的会话
+// 当成从未交互的后台会话删掉。调用方持有会话锁。
+func (s *Store) hasForegroundMessage(p string) (bool, error) {
+	s.originMu.RLock()
+	isChannel := s.channelOrigin
+	s.originMu.RUnlock()
 	f, err := os.Open(p)
 	if err != nil {
 		return false, err
@@ -570,7 +588,7 @@ func hasForegroundMessage(p string) (bool, error) {
 		if err := json.Unmarshal(line, &m); err != nil {
 			continue // 与 Get 一样跳过损坏行
 		}
-		if m.Role == llm.RoleUser && m.Kind == "" && m.Origin == "" {
+		if m.Role == llm.RoleUser && m.Kind == "" && (m.Origin == "" || (isChannel != nil && isChannel(m.Origin))) {
 			return true, nil
 		}
 	}

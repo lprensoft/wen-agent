@@ -12,6 +12,7 @@ import (
 	"wen/internal/clock"
 	"wen/internal/config"
 	"wen/internal/i18n"
+	"wen/internal/imbot"
 	"wen/internal/llm"
 	"wen/internal/modelcfg"
 	"wen/internal/plugin"
@@ -124,6 +125,9 @@ func buildRuntime(cfg *config.Config, ov runtimeOverrides) (*runtime, error) {
 	if err != nil {
 		return nil, fmt.Errorf(tr("cli.err.session_store", "初始化 session 存储失败: %w"), err)
 	}
+	// 条件清理要靠通道声明区分真人发来的消息与后台轮次；session 层不依赖 imbot，
+	// 由装配层把判定函数接进去。
+	store.SetChannelOrigin(imbot.IsChannel)
 
 	lang := resolveLang(cfg)
 	// 模型配置：config.yaml 提供初始值，界面上的改动存 models.json 并优先生效。
