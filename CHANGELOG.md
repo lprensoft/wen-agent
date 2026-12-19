@@ -9,6 +9,116 @@ updates are not recorded here; they live in the commit history. Each release wri
 all Chinese sections first, then all English sections; earlier releases are Chinese
 only and are not being backfilled.
 
+## [v1.8.0] - 2026-12-19
+
+### 新增
+
+- 设置页新增「她的一天」，可按日期回看角色这一天的记录
+- 「她的一天」汇总已收束的日记、日程归档、生活事件、心情变化与身体状况
+- 「她的一天」默认展开当前人格的记录，其他故事线折叠显示
+- 「她的一天」只读，带修改入口的条目可跳回角色状态页修改
+- 查看「她的一天」不会调用模型
+- 日程每天保存时自动归档，保留最近 90 天
+- 心情只在分档变化时记入历史，保留最近 90 天
+- 健康记录发作与痊愈病程，保留最近 90 天
+- 聊天支持发送普通文件，也可拖拽或粘贴添加
+- 每次最多发送 4 个文件，单个不超过 20 MB、总计不超过 40 MB
+- 聊天里的文件可以下载
+- 会话支持重命名、置顶与归档
+- 会话列表支持按标题搜索
+- 可清理后台创建且从未对话过的会话，确认后连同附件一并删除
+- 消息支持复制，代码块也能单独复制
+- 失败的回复在未执行工具前可按原消息重试
+- 重试会复用原消息与原附件，不重复写入历史
+- 回复失败后草稿按会话保留，可恢复到输入框或放弃
+
+### 变更
+
+- `life_event` 插件改为默认启用，并随心跳轮次发生
+- `life_event` 不再单独调用模型，整件事只占一次心跳轮次
+- 生活事件在夜里 23 点到次日 8 点、最近有对话或日程忙碌时不发生
+- 生活事件当天名额用完时等到次日 8 点
+- 心跳关闭、暂停或睡着时不会发生生活事件
+- 生活事件未成功收尾且未执行工具时不算发生，下一拍重新判断
+- 已执行过工具的失败仍计入当天并推进下一次排期
+- 「清除全部身体状况」会同时清空健康病程历史
+- 聊天向上翻看历史时不会被新内容拉回底部，底部会提示有新内容
+
+### 修复
+
+- 回复过程中连接意外中断时会提示回复可能不完整
+- 切换会话后未读标记保持准确
+- 服务端返回错误状态时不再提供重试
+- 重试时若原消息的附件缺失或损坏会提示重新发送
+- 删除会话时一并删除其中的图片与文件
+- 附件或消息保存失败时会清理本次新建的附件
+- 角色状态条目较多时仍能定位并打开要修改的那一条
+- 关闭设置页或连续翻页后不再弹出过期的编辑表单
+- 调整插件配置或关闭插件时，相关插件按依赖顺序安全停止
+- 「她的一天」按服务器当前日期判断今天与可选范围
+- 已删除会话的迟到草稿不会再出现
+- 心情或健康的历史文件损坏时仍保留当前状态
+- 单份日程归档读坏只跳过那一天，不影响其他日子
+
+### 安全
+
+- 生活事件正文在工具历史里以占位形式保存，较窄可见域无法读到全文
+
+---
+
+### Added
+
+- New "Her day" section in Settings to look back at one day of the character's records
+- "Her day" gathers settled diary entries, archived schedules, life events, mood changes and health
+- "Her day" opens the current persona's records and folds the other storylines
+- "Her day" is read-only, and entries with an edit link jump back to Character state
+- Viewing "Her day" makes no model calls
+- The day's schedule is archived when saved, keeping the last 90 days
+- Mood history records an entry only when the band changes, keeping the last 90 days
+- Health history records onset and recovery, keeping the last 90 days
+- Chats accept regular files, added by picker, drag and drop or paste
+- A message can carry up to 4 files, each up to 20 MB and 40 MB in total
+- Files in a chat can be downloaded
+- Chats can be renamed, pinned and archived
+- The chat list can be searched by title
+- Background-created chats that were never used can be cleaned up along with their attachments
+- Messages and code blocks can be copied
+- A failed reply can be retried with the original message when no tool ran
+- Retrying reuses the original message and attachments without duplicating history
+- Failed drafts are kept per chat and can be restored to the input or discarded
+
+### Changed
+
+- The `life_event` plugin is now on by default and runs on heartbeat turns
+- `life_event` no longer makes a separate model call, taking only one heartbeat turn
+- Life events do not happen between 23:00 and 08:00, during recent conversation or while busy
+- When the daily cap is reached, life events wait until 08:00 the next day
+- No life events happen while the heartbeat is off, paused or asleep
+- A life event whose turn did not finish and ran no tool does not count and is reconsidered on the next beat
+- A failure after tools ran still counts for the day and advances the next schedule
+- "Clear all conditions" also clears the health course history
+- Scrolling up through a chat is no longer pulled down by new content, and the bottom hints at new content
+
+### Fixed
+
+- An interrupted connection during a reply now says the reply may be incomplete
+- Unread markers stay accurate after switching chats
+- An error status from the server no longer offers a retry
+- A retry whose original attachments are missing or damaged asks you to send again
+- Deleting a chat now removes its images and files too
+- Attachments created by a failed save are cleaned up when the attachment or message cannot be saved
+- When Character state has many entries, the one being edited can still be located and opened
+- Closing Settings or paging quickly no longer pops up a stale edit form
+- Changing plugin settings or turning a plugin off stops dependent plugins safely in dependency order
+- "Her day" uses the server date for today and the selectable range
+- Late drafts no longer show up for a deleted chat
+- A corrupt mood or health history file still keeps the current state
+- A single corrupt schedule archive skips only that day without affecting the rest
+
+### Security
+
+- Life event text is stored as a placeholder in tool history, so a narrower visibility scope cannot read it
+
 ## [v1.7.0] - 2026-12-13
 
 ### 新增
