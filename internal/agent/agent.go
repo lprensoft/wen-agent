@@ -4,7 +4,9 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"os"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -49,6 +51,26 @@ type Event struct {
 	Error      string          `json:"error,omitempty"`
 	Prompt     json.RawMessage `json:"prompt,omitempty"` // EventPrompt 专用：序列化后的请求体
 	Media      []llm.ImagePart `json:"media,omitempty"`  // EventMedia 专用：已落盘的图片引用
+	// Retryable 与 RetryOf 只用于 EventError：失败前没执行过工具、且会话末尾
+	// 仍是失败那一轮的用户消息时，界面可以据此安全重试。RetryOf 是那条用户
+	// 消息的时间戳（RFC3339Nano），为空表示原消息还没落盘，可按原请求重发。
+	Retryable bool   `json:"retryable,omitempty"`
+	RetryOf   string `json:"retry_of,omitempty"`
+}
+
+// turnInput 是一轮对话的输入：普通发送带正文与附件，重试只带原消息的时间戳。
+type turnInput struct {
+	userInput string
+	images    []llm.ImagePart
+	files     []llm.FilePart
+	retryOf   string
+}
+
+// turnAttempt 记录一轮已发生的副作用，供失败时判断能否提供重试。
+type turnAttempt struct {
+	toolsRan   bool
+	userTS     string // 本轮用户消息落盘时间戳；重试时为原消息的时间戳
+	retryStale bool   // 重试目标已失效：不再提供重试
 }
 
 type Options struct {
@@ -396,27 +418,90 @@ const titleMaxRunes = 30
 // 返回前一定会 emit 一个 done 或 error 事件。
 // 前台轮次排队等锁：用户在等着，报忙不如稍等（同会话并发本就是双开页面这类边缘情况）。
 func (a *Agent) Run(ctx context.Context, sessionID, userInput string, emit func(Event)) {
-	l := a.turnLock(sessionID)
-	l.Lock()
-	defer a.unlockTurn(ctx, l, sessionID)
-	if _, err := a.run(ctx, sessionID, userInput, nil, nil, emit); err != nil {
-		emit(Event{Type: EventError, Error: err.Error()})
-		return
-	}
-	emit(Event{Type: EventDone})
+	a.runForeground(ctx, sessionID, turnInput{userInput: userInput}, emit)
 }
 
 // RunWithImages 与 Run 相同，但本轮用户消息额外携带图片。图片会先写进会话
 // 附件目录，消息里只保存文件引用；后续轮次由 run 按需读回。
 func (a *Agent) RunWithImages(ctx context.Context, sessionID, userInput string, images []llm.ImagePart, emit func(Event)) {
+	a.RunWithMedia(ctx, sessionID, userInput, images, nil, emit)
+}
+
+// RunWithMedia 与 Run 相同，本轮用户消息可同时携带图片与普通文件。文件与图片
+// 一样先落盘、消息里只留引用，正文里由 run 留一行路径说明。
+func (a *Agent) RunWithMedia(ctx context.Context, sessionID, userInput string, images []llm.ImagePart, files []llm.FilePart, emit func(Event)) {
+	a.runForeground(ctx, sessionID, turnInput{userInput: userInput, images: images, files: files}, emit)
+}
+
+// RunRetry 重试一次失败的轮次：不删除历史，也不重新落盘附件。它在轮次锁内
+// 确认会话末尾仍是 retryOf 指向的那条用户消息后，复用原消息与原附件重新执行。
+func (a *Agent) RunRetry(ctx context.Context, sessionID, retryOf string, emit func(Event)) {
+	if retryOf == "" {
+		emit(Event{Type: EventError, Error: retryStaleError(a.Options().Lang).Error()})
+		return
+	}
+	a.runForeground(ctx, sessionID, turnInput{retryOf: retryOf}, emit)
+}
+
+func (a *Agent) runForeground(ctx context.Context, sessionID string, in turnInput, emit func(Event)) {
 	l := a.turnLock(sessionID)
 	l.Lock()
 	defer a.unlockTurn(ctx, l, sessionID)
-	if _, err := a.run(ctx, sessionID, userInput, images, nil, emit); err != nil {
-		emit(Event{Type: EventError, Error: err.Error()})
+	attempt := &turnAttempt{userTS: in.retryOf}
+	_, err := a.run(ctx, sessionID, in, attempt, emit)
+	if err == nil {
+		emit(Event{Type: EventDone})
 		return
 	}
-	emit(Event{Type: EventDone})
+	ev := Event{Type: EventError, Error: err.Error()}
+	// 只在失败前没执行过工具、且失败对应的用户消息仍留在会话末尾时给重试入口：
+	// 否则重发可能把已经做过的事再做一遍，或把已经继续的对话重来一次。
+	if !attempt.toolsRan && !attempt.retryStale {
+		if attempt.userTS == "" {
+			ev.Retryable = true
+		} else if a.tailIsUserTurn(sessionID, attempt.userTS) {
+			ev.Retryable = true
+			ev.RetryOf = attempt.userTS
+		}
+	}
+	emit(ev)
+}
+
+// tailIsUserTurn 确认会话最后一条有效消息仍是 tsText 指向的普通用户消息。
+func (a *Agent) tailIsUserTurn(sessionID, tsText string) bool {
+	ts, err := time.Parse(time.RFC3339Nano, tsText)
+	if err != nil {
+		return false
+	}
+	_, history, err := a.store.Get(sessionID)
+	if err != nil || len(history) == 0 {
+		return false
+	}
+	last := history[len(history)-1]
+	return last.Role == llm.RoleUser && last.Kind == "" && last.Origin == "" && last.TS.Equal(ts)
+}
+
+func retryStaleError(lang string) error {
+	return errors.New(i18n.T(lang, "agent.err.retry_stale", "这一轮对话已经变化，无法重试，请重新发送"))
+}
+
+func retryAttachmentMissingError(lang string) error {
+	return errors.New(i18n.T(lang, "agent.err.retry_attachment_missing", "重试失败：原消息的附件已丢失或损坏，请重新发送"))
+}
+
+// TryWithSessionIdle 在会话空闲时执行 fn，并在执行期间持有该会话的轮次锁；
+// 会话正有轮次执行时直接跳过并返回 false。清理会话这类不该打断进行中轮次的
+// 操作经它与轮次串行化，避免刚落下真人消息的会话被并发删除。
+func (a *Agent) TryWithSessionIdle(sessionID string, fn func() error) (bool, error) {
+	l := a.turnLock(sessionID)
+	if !l.TryLock() {
+		return false, nil
+	}
+	defer l.Unlock()
+	if err := fn(); err != nil {
+		return true, err
+	}
+	return true, nil
 }
 
 // RunTurn 供插件以编程方式发起一轮完整对话（经 InitContext.RunTurn 暴露），返回助手的最终文本。
@@ -428,7 +513,7 @@ func (a *Agent) RunTurn(ctx context.Context, sessionID, input string) (string, e
 		return "", plugin.ErrSessionBusy
 	}
 	defer a.unlockTurn(ctx, l, sessionID)
-	return a.run(ctx, sessionID, input, nil, nil, func(Event) {})
+	return a.run(ctx, sessionID, turnInput{userInput: input}, &turnAttempt{}, func(Event) {})
 }
 
 // RunTurnWithImages 与 RunTurn 相同，但本轮用户消息额外携带图片。供 IM 通道
@@ -439,7 +524,7 @@ func (a *Agent) RunTurnWithImages(ctx context.Context, sessionID, input string, 
 		return "", plugin.ErrSessionBusy
 	}
 	defer a.unlockTurn(ctx, l, sessionID)
-	return a.run(ctx, sessionID, input, images, nil, func(Event) {})
+	return a.run(ctx, sessionID, turnInput{userInput: input, images: images}, &turnAttempt{}, func(Event) {})
 }
 
 // RunTurnWithMedia 与 RunTurnWithImages 相同，并额外携带普通文件。文件先写进
@@ -450,10 +535,14 @@ func (a *Agent) RunTurnWithMedia(ctx context.Context, sessionID, input string, i
 		return "", plugin.ErrSessionBusy
 	}
 	defer a.unlockTurn(ctx, l, sessionID)
-	return a.run(ctx, sessionID, input, images, files, func(Event) {})
+	return a.run(ctx, sessionID, turnInput{userInput: input, images: images, files: files}, &turnAttempt{}, func(Event) {})
 }
 
-func (a *Agent) run(ctx context.Context, sessionID, userInput string, images []llm.ImagePart, files []llm.FilePart, emit func(Event)) (final string, runErr error) {
+func (a *Agent) run(ctx context.Context, sessionID string, in turnInput, attempt *turnAttempt, emit func(Event)) (final string, runErr error) {
+	if attempt == nil {
+		attempt = &turnAttempt{}
+	}
+	userInput, images, files, retryOf := in.userInput, in.images, in.files, in.retryOf
 	// 预算闸门放在最前面：连用户消息都不该落盘——一轮被拦下的对话在历史里留下
 	// 一条没有回复的消息，比直接说「到上限了」更让人困惑。模型链与设置都还没读，
 	// 这一条不花任何请求。轮次还没开始，被拦时发起方可以安全地回滚待办。
@@ -497,6 +586,66 @@ func (a *Agent) run(ctx context.Context, sessionID, userInput string, images []l
 		return "", fmt.Errorf("load session: %w", err)
 	}
 
+	// 重试先在历史末尾找到 error 事件指回的那条用户消息：它必须仍是普通用户
+	// 消息（非一次性输入、非后台发起）且时间戳完全一致。找到后把它从历史里
+	// 摘出来当成本轮输入，连同原附件引用一起复用；不匹配则拒绝，绝不改动历史。
+	var reused *session.StoredMessage
+	var reusedImages []llm.ImagePart
+	if retryOf != "" {
+		ts, perr := time.Parse(time.RFC3339Nano, retryOf)
+		if perr != nil || len(history) == 0 {
+			attempt.retryStale = true
+			return "", retryStaleError(opts.Lang)
+		}
+		last := history[len(history)-1]
+		if last.Role != llm.RoleUser || last.Kind != "" || last.Origin != "" || !last.TS.Equal(ts) {
+			attempt.retryStale = true
+			return "", retryStaleError(opts.Lang)
+		}
+		reused = &last
+		userInput = last.Content
+		images = nil
+		files = nil
+		history = history[:len(history)-1]
+		attempt.userTS = last.TS.Format(time.RFC3339Nano)
+		// 重试要发给模型的附件必须真的读得到：缺图少文件会让同一句话的含义
+		// 悄悄变掉，因此不沿用历史组装的「读不到就跳过」，而是明确报错。
+		if len(last.Images) > 0 {
+			reusedImages = make([]llm.ImagePart, 0, len(last.Images))
+			for _, img := range last.Images {
+				if img.Name == "" {
+					attempt.retryStale = true
+					return "", retryAttachmentMissingError(opts.Lang)
+				}
+				data, rerr := a.store.ReadImage(sessionID, img.Name)
+				// 空文件与大小不符（原记录有 Size 时）都按附件损坏处理：模型适配层
+				// 会跳过空图片，静默少一张图同样会改变原请求的含义。
+				if rerr != nil || len(data) == 0 || (img.Size > 0 && len(data) != img.Size) {
+					attempt.retryStale = true
+					return "", retryAttachmentMissingError(opts.Lang)
+				}
+				img.Data = data
+				reusedImages = append(reusedImages, img)
+			}
+		}
+		for _, f := range last.Files {
+			if f.Stored == "" {
+				attempt.retryStale = true
+				return "", retryAttachmentMissingError(opts.Lang)
+			}
+			path, ferr := a.store.FilePath(sessionID, f.Stored)
+			if ferr != nil {
+				attempt.retryStale = true
+				return "", retryAttachmentMissingError(opts.Lang)
+			}
+			info, serr := os.Stat(path)
+			if serr != nil || info.IsDir() || info.Size() == 0 || (f.Size > 0 && info.Size() != int64(f.Size)) {
+				attempt.retryStale = true
+				return "", retryAttachmentMissingError(opts.Lang)
+			}
+		}
+	}
+
 	// 裁决本轮可见域。一轮只裁一次并全程从 ctx 取：若在工具执行阶段再裁一次，
 	// 同一轮的 assistant 与 tool 结果可能落到不同标签，tool_use / tool_result 会被永久拆散。
 	ev := plugin.TurnEvent{SessionID: sessionID, UserInput: userInput}
@@ -512,6 +661,10 @@ func (a *Agent) run(ctx context.Context, sessionID, userInput string, images []l
 	}
 	ctx = plugin.WithScope(ctx, scope)
 	ev.Scope = scope
+	if reused != nil && reused.Tag != scope.Write {
+		attempt.retryStale = true
+		return "", retryStaleError(opts.Lang)
+	}
 
 	ephemeral := plugin.IsEphemeralInput(ctx)
 
@@ -525,12 +678,18 @@ func (a *Agent) run(ctx context.Context, sessionID, userInput string, images []l
 
 	// 首条用户消息生成标题（连同它所属的可见域一起记下）。
 	// 一次性输入不参与命名：心跳提示词不该成为会话标题。
+	hasImages := len(images) > 0
+	hasFiles := len(files) > 0
+	if reused != nil {
+		hasImages = len(reused.Images) > 0
+		hasFiles = len(reused.Files) > 0
+	}
 	if meta.Title == "" && !ephemeral {
 		title := []rune(userInput)
-		if len(title) == 0 && len(images) > 0 {
+		if len(title) == 0 && hasImages {
 			title = []rune(i18n.T(opts.Lang, "agent.title.image", "图片"))
 		}
-		if len(title) == 0 && len(files) > 0 {
+		if len(title) == 0 && hasFiles {
 			title = []rune(i18n.T(opts.Lang, "agent.title.file", "文件"))
 		}
 		if len(title) > titleMaxRunes {
@@ -543,32 +702,72 @@ func (a *Agent) run(ctx context.Context, sessionID, userInput string, images []l
 	// 轮次从这里开始：抓下此刻启用的收尾观察者。中途被禁用但尚未停止的插件仍要
 	// 收到这一轮的收尾，否则已经执行过的工具无法结算。
 	ctx = a.plugins.WithTurnScope(ctx)
-	// 图片先落盘，消息里只留引用；本轮请求用的副本仍带原始字节。
-	refs := make([]llm.ImagePart, 0, len(images))
-	for _, img := range images {
-		name, err := a.store.PutImage(sessionID, img.MediaType, img.Data)
-		if err != nil {
-			return "", fmt.Errorf("%s: %w", i18n.T(opts.Lang, "agent.err.save_image", "保存聊天图片失败"), err)
+	// 图片先落盘，消息里只留引用；本轮请求用的副本仍带原始字节。重试直接
+	// 复用原消息的附件引用，不重新落盘，否则每重试一次就多一份孤儿附件。
+	var refs []llm.ImagePart
+	var fileRefs []llm.FilePart
+	// 记录本轮新建的附件；用户消息成功落盘前任何一步失败都统一删掉，避免
+	// 留下无人引用的孤儿文件（重试时前端会按原内容重新上传一份）。
+	var createdImages, createdFiles []string
+	attachmentsKept := false
+	defer func() {
+		if attachmentsKept {
+			return
 		}
-		refs = append(refs, llm.ImagePart{Name: name, MediaType: img.MediaType, Size: len(img.Data)})
-	}
-	// 文件同样先落盘，消息里只留引用。路径不落盘：每次组装上下文时按当前
-	// 会话目录解析，导出/导入或搬机器后仍然指向正确位置。
-	fileRefs, err := a.saveFiles(sessionID, files, opts.Lang)
-	if err != nil {
-		return "", err
+		for _, name := range createdImages {
+			_ = a.store.RemoveImage(sessionID, name)
+		}
+		for _, name := range createdFiles {
+			_ = a.store.RemoveFile(sessionID, name)
+		}
+	}()
+	if reused != nil {
+		refs = reused.Images
+		fileRefs = reused.Files
+	} else {
+		refs = make([]llm.ImagePart, 0, len(images))
+		for _, img := range images {
+			name, err := a.store.PutImage(sessionID, img.MediaType, img.Data)
+			if err != nil {
+				return "", fmt.Errorf("%s: %w", i18n.T(opts.Lang, "agent.err.save_image", "保存聊天图片失败"), err)
+			}
+			createdImages = append(createdImages, name)
+			refs = append(refs, llm.ImagePart{Name: name, MediaType: img.MediaType, Size: len(img.Data)})
+		}
+		// 文件同样先落盘，消息里只留引用。路径不落盘：每次组装上下文时按当前
+		// 会话目录解析，导出/导入或搬机器后仍然指向正确位置。
+		var savedFiles []string
+		var err error
+		fileRefs, savedFiles, err = a.saveFiles(sessionID, files, opts.Lang)
+		createdFiles = append(createdFiles, savedFiles...)
+		if err != nil {
+			return "", err
+		}
 	}
 	userMsg := llm.Message{Role: llm.RoleUser, Content: userInput, Images: refs, Files: fileRefs}
 	userKind := ""
 	if ephemeral {
 		userKind = session.KindEphemeral
 	}
-	if err := a.appendKind(ctx, sessionID, userMsg, scope.Write, origin, userKind); err != nil {
-		return "", err
+	if reused == nil {
+		userTS := clock.Now(ctx)
+		if plugin.IsInteractive(ctx) {
+			// 只有真人交互的轮次才算「活跃」：机器自发的轮次若也计入，
+			// 以最近活跃会话为落点的后台功能会不断自我续命。消息与活跃时间
+			// 在同一次会话锁内写完，条件清理不会只看到半截状态。
+			stored := session.StoredMessage{Message: userMsg, Kind: userKind, Tag: scope.Write, Origin: origin, TS: userTS}
+			if err := a.store.AppendInteractive(sessionID, stored, startedAt); err != nil {
+				return "", err
+			}
+		} else if err := a.appendKindAt(sessionID, userMsg, scope.Write, origin, userKind, userTS); err != nil {
+			return "", err
+		}
+		attempt.userTS = userTS.Format(time.RFC3339Nano)
 	}
-	// 只有真人交互的轮次才算「活跃」：机器自发的轮次若也计入，
-	// 以最近活跃会话为落点的后台功能会不断自我续命。
-	if plugin.IsInteractive(ctx) {
+	// 消息已经落盘（或重试复用原消息），附件从此归会话所有，失败也不能回滚。
+	attachmentsKept = true
+	// 重试没有新消息要追加，但真人点下重试同样算一次交互。
+	if reused != nil && plugin.IsInteractive(ctx) {
 		_ = a.store.SetLastActive(sessionID, startedAt)
 	}
 
@@ -646,7 +845,9 @@ func (a *Agent) run(ctx context.Context, sessionID, userInput string, images []l
 	}
 	// 本轮状态块拼在用户输入前面，落盘的那条（userMsg）保持原样不受影响
 	wireUser := userMsg
-	if len(images) > 0 {
+	if reused != nil {
+		wireUser.Images = reusedImages
+	} else if len(images) > 0 {
 		wireUser.Images = make([]llm.ImagePart, len(refs))
 		for i, img := range images {
 			wireUser.Images[i] = img
@@ -801,6 +1002,7 @@ func (a *Agent) run(ctx context.Context, sessionID, userInput string, images []l
 				// 不代表外部世界被改过，失败的轮次据此决定能否安全重试。
 				if ran {
 					toolsRan = true
+					attempt.toolsRan = true
 				}
 				if done {
 					guard.done(call)
@@ -1106,16 +1308,18 @@ func (a *Agent) hydrateImages(sessionID string, m *llm.Message, lang string) {
 
 // saveFiles 把本轮文件写进会话附件目录，返回只含落盘引用的副本。落盘名是
 // 相对会话的，路径在组装上下文时才解析，导出/导入或换机器后仍然有效。
-func (a *Agent) saveFiles(sessionID string, files []llm.FilePart, lang string) ([]llm.FilePart, error) {
+func (a *Agent) saveFiles(sessionID string, files []llm.FilePart, lang string) ([]llm.FilePart, []string, error) {
 	if len(files) == 0 {
-		return nil, nil
+		return nil, nil, nil
 	}
 	refs := make([]llm.FilePart, 0, len(files))
+	created := make([]string, 0, len(files))
 	for _, f := range files {
 		stored, err := a.store.PutFile(sessionID, f.Name, f.Data)
 		if err != nil {
-			return nil, fmt.Errorf("%s: %w", i18n.T(lang, "agent.err.save_file", "保存聊天文件失败"), err)
+			return nil, created, fmt.Errorf("%s: %w", i18n.T(lang, "agent.err.save_file", "保存聊天文件失败"), err)
 		}
+		created = append(created, stored)
 		refs = append(refs, llm.FilePart{
 			Name:      f.FileName(),
 			Stored:    stored,
@@ -1123,7 +1327,7 @@ func (a *Agent) saveFiles(sessionID string, files []llm.FilePart, lang string) (
 			Size:      len(f.Data),
 		})
 	}
-	return refs, nil
+	return refs, created, nil
 }
 
 // fileNote 按当前会话目录把文件引用解析成绝对路径，生成给模型看的说明。
@@ -1340,5 +1544,11 @@ func (a *Agent) appendMedia(ctx context.Context, sessionID string, msg llm.Messa
 // appendKind 用 ctx 里的钟给消息盖时间戳。历史里的「距上一条消息」与日界线都由
 // 这些时间戳推出来，因此只要换了钟，「隔了三天再开口」就不必另写一套逻辑。
 func (a *Agent) appendKind(ctx context.Context, sessionID string, msg llm.Message, tag, origin, kind string) error {
-	return a.store.Append(sessionID, session.StoredMessage{Message: msg, Kind: kind, Tag: tag, Origin: origin, TS: clock.Now(ctx)})
+	return a.appendKindAt(sessionID, msg, tag, origin, kind, clock.Now(ctx))
+}
+
+// appendKindAt 用给定的时间戳落盘：本轮之后要按这个时间戳认出这条用户消息
+// （见 RunRetry），不能落盘时取一次、事后又取一次。
+func (a *Agent) appendKindAt(sessionID string, msg llm.Message, tag, origin, kind string, ts time.Time) error {
+	return a.store.Append(sessionID, session.StoredMessage{Message: msg, Kind: kind, Tag: tag, Origin: origin, TS: ts})
 }

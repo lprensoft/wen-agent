@@ -40,6 +40,10 @@ type Meta struct {
 	// 与 StoredMessage.Origin 同源：后台轮次以「角色独白」进入历史，侧栏也要能
 	// 看出这个会话不是人点出来的，否则它看起来就像自己冒出来的。
 	CreatedBy string `json:"created_by,omitempty"`
+	// PinnedAt 与 ArchivedAt 是用户在界面上的整理标记：置顶只影响侧栏排序，
+	// 归档只影响侧栏是否默认显示，都不改变 List 的「最近活跃」顺序。
+	PinnedAt   *time.Time `json:"pinned_at,omitempty"`
+	ArchivedAt *time.Time `json:"archived_at,omitempty"`
 }
 
 // activeAt 是「最近活跃」的排序键：最近一次真人交互的时间，旧会话没有该字段时

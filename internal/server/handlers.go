@@ -8,12 +8,16 @@ import (
 	_ "image/gif"
 	_ "image/jpeg"
 	_ "image/png"
+	"io"
+	"mime"
 	"net/http"
 	"os"
+	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"wen/internal/agent"
 	"wen/internal/i18n"
@@ -28,7 +32,14 @@ const (
 	maxChatImageBytes  = 5 << 20
 	maxChatImageTotal  = 10 << 20
 	maxChatImagePixels = 25_000_000 // 解码前的尺寸上限，挡住压缩炸弹
-	maxChatRequestSize = 20 << 20   // base64 膨胀后的余量
+	// 文件上限对齐 IM 通道（imbot.MaxFiles / MaxFileBytes / MaxFileTotal），
+	// 同一个文件从网页发与从聊天软件发行为一致。
+	maxChatFiles       = 4
+	maxChatFileBytes   = 20 << 20
+	maxChatFileTotal   = 40 << 20
+	maxChatRequestSize = 80 << 20 // 图片与文件经 base64 膨胀后的余量
+	// maxSessionTitleRunes 是用户手动重命名会话时允许的最大字数。
+	maxSessionTitleRunes = 80
 )
 
 func writeJSON(w http.ResponseWriter, status int, v any) {
@@ -75,6 +86,66 @@ func (s *Server) getSession(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"meta": meta, "messages": msgs})
 }
 
+// updateSession 修改会话的界面整理信息：标题、置顶或归档。只改 meta 行，
+// 不动消息；未提供（为 null/省略）的字段保持原值。
+func (s *Server) updateSession(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	var req struct {
+		Title    *string `json:"title"`
+		Pinned   *bool   `json:"pinned"`
+		Archived *bool   `json:"archived"`
+	}
+	if err := json.NewDecoder(io.LimitReader(r.Body, 16<<10)).Decode(&req); err != nil {
+		writeError(w, http.StatusBadRequest, i18n.T(reqLang(r), "server.err.bad_body", "请求体解析失败或超过大小上限"))
+		return
+	}
+	if req.Title == nil && req.Pinned == nil && req.Archived == nil {
+		writeError(w, http.StatusBadRequest, i18n.T(reqLang(r), "server.err.bad_request", "请求参数不完整"))
+		return
+	}
+	if _, _, err := s.store.Get(id); err != nil {
+		status := http.StatusInternalServerError
+		if os.IsNotExist(err) {
+			status = http.StatusNotFound
+		}
+		writeError(w, status, err.Error())
+		return
+	}
+	if req.Title != nil {
+		title := strings.TrimSpace(*req.Title)
+		if title == "" {
+			writeError(w, http.StatusBadRequest, i18n.T(reqLang(r), "server.err.title_empty", "标题不能为空"))
+			return
+		}
+		if utf8.RuneCountInString(title) > maxSessionTitleRunes {
+			writeError(w, http.StatusBadRequest, i18n.Tf(reqLang(r), "server.err.title_too_long", "标题不能超过 %d 个字", maxSessionTitleRunes))
+			return
+		}
+		if err := s.store.SetTitle(id, title); err != nil {
+			writeError(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+	}
+	if req.Pinned != nil {
+		if err := s.store.SetPinned(id, *req.Pinned); err != nil {
+			writeError(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+	}
+	if req.Archived != nil {
+		if err := s.store.SetArchived(id, *req.Archived); err != nil {
+			writeError(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+	}
+	meta, _, err := s.store.Get(id)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, meta)
+}
+
 func (s *Server) deleteSession(w http.ResponseWriter, r *http.Request) {
 	if err := s.store.Delete(r.PathValue("id")); err != nil {
 		status := http.StatusInternalServerError
@@ -87,12 +158,59 @@ func (s *Server) deleteSession(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusNoContent)
 }
 
+// cleanupBackground 删除确认框里列出、且此刻仍满足「由插件创建、从未有真人
+// 交互、未归档」的会话。名单由界面提交，但删除前由 Store 在会话锁内重新读取
+// meta 复核：确认期间有新消息落进的会话会被跳过，不会按过期名单误删。
+func (s *Server) cleanupBackground(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		IDs []string `json:"ids"`
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, 64<<10)
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeError(w, http.StatusBadRequest, i18n.T(reqLang(r), "server.err.bad_body", "请求体解析失败或超过大小上限"))
+		return
+	}
+	deleted := []string{}
+	failed := 0
+	seen := make(map[string]bool, len(req.IDs))
+	for _, id := range req.IDs {
+		if id == "" || seen[id] {
+			continue
+		}
+		seen[id] = true
+		deletedOK := false
+		// 与 Agent 共用会话轮次锁：正在跑轮次的会话直接跳过，不能一边追加
+		// 真人消息一边把会话删掉。
+		ran, err := s.agent.TryWithSessionIdle(id, func() error {
+			ok, derr := s.store.DeleteBackground(id)
+			if derr != nil {
+				return derr
+			}
+			deletedOK = ok
+			return nil
+		})
+		if err != nil {
+			failed++
+			continue
+		}
+		if ran && deletedOK {
+			deleted = append(deleted, id)
+		}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"deleted": deleted, "failed": failed})
+}
+
 // chat 处理一条用户消息，以 SSE 流返回 Agent 事件。
 func (s *Server) chat(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		SessionID string      `json:"session_id"`
 		Message   string      `json:"message"`
 		Images    []chatImage `json:"images"`
+		Files     []chatFile  `json:"files"`
+		// RetryOf 是界面对某个出错轮次点的重试：传回那轮用户消息的时间戳
+		// （error 事件里的 retry_of）。服务端在轮次锁内确认末尾仍是同一条
+		// 用户消息后复用它与原附件重跑，不删除、不重发、不重复落盘。
+		RetryOf string `json:"retry_of"`
 		// DebugPrompt 打开时逐次发回实际提交给模型的请求体，供界面调试查看。
 		// 默认关闭：整轮的完整上下文可能有数 MB，不看的时候不该付这份代价。
 		DebugPrompt bool `json:"debug_prompt"`
@@ -102,13 +220,27 @@ func (s *Server) chat(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, i18n.T(reqLang(r), "server.err.bad_body", "请求体解析失败或超过大小上限"))
 		return
 	}
-	images, errMsg := normalizeChatImages(reqLang(r), req.Images)
-	if errMsg != "" {
-		writeError(w, http.StatusBadRequest, errMsg)
-		return
-	}
-	if req.SessionID == "" || (req.Message == "" && len(images) == 0) {
-		writeError(w, http.StatusBadRequest, i18n.T(reqLang(r), "server.err.empty_message", "消息与图片不能同时为空"))
+	retryOf := strings.TrimSpace(req.RetryOf)
+	var images []llm.ImagePart
+	var files []llm.FilePart
+	if retryOf == "" {
+		var errMsg string
+		images, errMsg = normalizeChatImages(reqLang(r), req.Images)
+		if errMsg != "" {
+			writeError(w, http.StatusBadRequest, errMsg)
+			return
+		}
+		files, errMsg = normalizeChatFiles(reqLang(r), req.Files)
+		if errMsg != "" {
+			writeError(w, http.StatusBadRequest, errMsg)
+			return
+		}
+		if req.SessionID == "" || (req.Message == "" && len(images) == 0 && len(files) == 0) {
+			writeError(w, http.StatusBadRequest, i18n.T(reqLang(r), "server.err.empty_message", "消息、图片与文件不能同时为空"))
+			return
+		}
+	} else if req.SessionID == "" {
+		writeError(w, http.StatusBadRequest, i18n.T(reqLang(r), "server.err.empty_message", "消息、图片与文件不能同时为空"))
 		return
 	}
 	if _, _, err := s.store.Get(req.SessionID); err != nil {
@@ -128,8 +260,12 @@ func (s *Server) chat(w http.ResponseWriter, r *http.Request) {
 	if req.DebugPrompt {
 		ctx = agent.WithPromptTrace(ctx)
 	}
-	if len(images) > 0 {
-		s.agent.RunWithImages(ctx, req.SessionID, req.Message, images, emit)
+	if retryOf != "" {
+		s.agent.RunRetry(ctx, req.SessionID, retryOf, emit)
+		return
+	}
+	if len(images) > 0 || len(files) > 0 {
+		s.agent.RunWithMedia(ctx, req.SessionID, req.Message, images, files, emit)
 		return
 	}
 	s.agent.Run(ctx, req.SessionID, req.Message, emit)
@@ -138,6 +274,53 @@ func (s *Server) chat(w http.ResponseWriter, r *http.Request) {
 type chatImage struct {
 	MediaType string `json:"media_type"`
 	Data      []byte `json:"data"`
+}
+
+type chatFile struct {
+	Name      string `json:"name"`
+	MediaType string `json:"media_type"`
+	Data      []byte `json:"data"`
+}
+
+// normalizeChatFiles 校验并归一化界面传来的普通文件。大小与数量上限对齐 IM
+// 通道；文件名去掉路径与危险字符，类型与 IM 同口径：优先用通道给的，其次
+// 按扩展名推断，最后嗅探内容。
+func normalizeChatFiles(lang string, in []chatFile) ([]llm.FilePart, string) {
+	if len(in) > maxChatFiles {
+		return nil, i18n.Tf(lang, "server.err.files_too_many", "一次最多发送 %d 个文件", maxChatFiles)
+	}
+	total := 0
+	out := make([]llm.FilePart, 0, len(in))
+	for _, f := range in {
+		if len(f.Data) == 0 {
+			return nil, i18n.T(lang, "server.err.file_empty", "文件内容为空")
+		}
+		if len(f.Data) > maxChatFileBytes {
+			return nil, i18n.Tf(lang, "server.err.file_too_large", "单个文件不能超过 %d MB", maxChatFileBytes>>20)
+		}
+		total += len(f.Data)
+		if total > maxChatFileTotal {
+			return nil, i18n.Tf(lang, "server.err.files_total_too_large", "文件总大小不能超过 %d MB", maxChatFileTotal>>20)
+		}
+		part := llm.FilePart{Name: f.Name, Size: len(f.Data), Data: f.Data}
+		part.Name = part.FileName()
+		part.MediaType = chatFileMediaType(f.MediaType, part.Name, f.Data)
+		out = append(out, part)
+	}
+	return out, ""
+}
+
+func chatFileMediaType(raw, name string, data []byte) string {
+	raw = strings.TrimSpace(raw)
+	if raw != "" && raw != "application/octet-stream" {
+		return raw
+	}
+	if ext := filepath.Ext(name); ext != "" {
+		if mt := mime.TypeByExtension(strings.ToLower(ext)); mt != "" {
+			return mt
+		}
+	}
+	return http.DetectContentType(data)
 }
 
 // normalizeChatImages 校验并归一化界面传来的图片。MIME 以实际字节为准，
@@ -201,6 +384,29 @@ func (s *Server) sessionImage(w http.ResponseWriter, r *http.Request) {
 	}
 	w.Header().Set("Content-Type", http.DetectContentType(data))
 	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.Header().Set("Cache-Control", "private, max-age=3600")
+	_, _ = w.Write(data)
+}
+
+// sessionFile 下载会话里的一份普通文件。落盘名由对话框随机生成，原始文件名
+// 由界面在 download 属性里给出；这里统一按附件返回，不让浏览器猜测类型执行。
+func (s *Server) sessionFile(w http.ResponseWriter, r *http.Request) {
+	data, err := s.store.ReadFile(r.PathValue("id"), r.PathValue("name"))
+	if err != nil {
+		status := http.StatusInternalServerError
+		if os.IsNotExist(err) {
+			status = http.StatusNotFound
+		}
+		writeError(w, status, err.Error())
+		return
+	}
+	ctype := mime.TypeByExtension(filepath.Ext(r.PathValue("name")))
+	if ctype == "" {
+		ctype = http.DetectContentType(data)
+	}
+	w.Header().Set("Content-Type", ctype)
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.Header().Set("Content-Disposition", "attachment")
 	w.Header().Set("Cache-Control", "private, max-age=3600")
 	_, _ = w.Write(data)
 }

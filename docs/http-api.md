@@ -7,10 +7,13 @@
 |---|---|---|
 | GET | `/api/sessions` | 会话列表 |
 | POST | `/api/sessions` | 新建会话 |
-| GET | `/api/sessions/{id}` | 会话历史消息（图片只给 `name` / `media_type` / `size`） |
+| GET | `/api/sessions/{id}` | 会话历史消息（图片只给 `name` / `media_type` / `size`，文件只给 `name` / `stored` / `media_type` / `size`，不含字节） |
+| PUT | `/api/sessions/{id}` | 修改会话的界面整理信息：`{"title","pinned","archived"}` 均可选，只改提供的项。`title` 去掉首尾空白后不能为空且不超过 80 字；返回更新后的会话 meta |
 | GET | `/api/sessions/{id}/images/{name}` | 返回会话里一张聊天图片的原始字节 |
+| GET | `/api/sessions/{id}/files/{name}` | 以附件下载方式返回会话里一份普通文件的原始字节 |
 | DELETE | `/api/sessions/{id}` | 删除会话 |
-| POST | `/api/chat` | `{"session_id","message","images"}` → SSE 流（`delta` / `thinking` / `tool_start` / `tool_result` / `confirm_request` / `confirm_done` / `compact_*` / `done` / `error`）。`images` 可省略，每项是 `{"media_type","data"}`，`data` 为 base64 |
+| POST | `/api/sessions/cleanup-background` | 清理后台会话：请求 `{"ids":[id...]}` 为确认框列出的候选会话，服务端在会话轮次锁内重新核对「由插件创建、从未有真人交互、未归档」且会话里没有普通用户消息后才删除会话及附件，条件不满足或会话正在跑轮次的跳过；返回 `{"deleted":[id...],"failed":n}`，跳过的既不计入 `deleted` 也不计入 `failed` |
+| POST | `/api/chat` | `{"session_id","message","images","files","retry_of"}` → SSE 流（`delta` / `thinking` / `tool_start` / `tool_result` / `confirm_request` / `confirm_done` / `compact_*` / `done` / `error`）。`images` 可省略，每项是 `{"media_type","data"}`，`data` 为 base64；`files` 可省略，每项是 `{"name","media_type","data"}`，`data` 为 base64；`retry_of` 可省略，取自 `error` 帧给出的那条用户消息时间戳：服务端在轮次锁内确认它仍是会话末尾的普通用户消息后，复用原消息与原附件重跑，不删除历史也不重新落盘附件，此时请求里的消息、图片与文件被忽略。`error` 帧在失败前尚未执行工具且可安全重试时带 `retryable: true`，需要按原消息重试时同时给出 `retry_of`；原消息的附件已从磁盘丢失时返回不可重试的错误并提示重新发送，不会按缺少附件的请求重跑。附件保存或用户消息落盘失败时，本次新建的附件一并删除 |
 | POST | `/api/sessions/{id}/compact` | 手动压缩该会话的历史（SSE 流，帧同 `/api/chat` 的 `compact_*`） |
 | POST | `/api/confirmations/{id}` | `{"approved": bool}` 回答一次操作确认（id 取自 `confirm_request` 帧）。已超时或已回答过时返回 409 |
 | GET | `/api/plugins` | 插件列表与状态（含来源 `source`、可配置项声明 `config_fields` 与当前生效值 `config`） |
@@ -38,4 +41,6 @@
 | PUT | `/api/auth/password` | `{"current","new"}` 设置或清除访问口令；`new` 留空表示清除（仅在只监听本机时允许） |
 
 聊天图片一次最多 4 张、单张不超过 5 MB、总计不超过 10 MB；只接受 PNG、JPEG 与 GIF；类型与可解码性按文件字节判断，不信任请求里声明的 MIME。图片写入 `<会话目录>/<会话 id>/images/`，JSONL 里只保存文件名引用，删除会话时一并删除。
+
+普通文件一次最多 4 个、单个不超过 20 MB、总计不超过 40 MB（与 IM 通道上限一致）；文件名去掉路径与危险字符，MIME 优先用请求声明的，其次按扩展名推断，最后嗅探内容。文件写入 `<会话目录>/<会话 id>/files/`，JSONL 里只保存落盘名引用，删除会话时一并删除。
 

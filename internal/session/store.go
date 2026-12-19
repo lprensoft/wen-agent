@@ -2,6 +2,7 @@ package session
 
 import (
 	"bufio"
+	"bytes"
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
@@ -16,6 +17,7 @@ import (
 	"time"
 
 	"wen/internal/atomicfile"
+	"wen/internal/llm"
 	"wen/internal/privatefs"
 )
 
@@ -26,6 +28,11 @@ type Store struct {
 
 	mu    sync.Mutex
 	locks map[string]*sync.Mutex // 每 session 一把锁，防并发写
+
+	// channelOrigin 由装配层注入（imbot.IsChannel），用来把通道发来的真人消息
+	// 与机器自发的后台轮次区分开；为空时只认 Origin 为空的前台消息。
+	originMu      sync.RWMutex
+	channelOrigin func(string) bool
 }
 
 func NewStore(dir string) (*Store, error) {
@@ -36,6 +43,15 @@ func NewStore(dir string) (*Store, error) {
 	// images/files 附件目录：dir 允许指向用户已有的目录，不能把旁边的脚本也改掉。
 	hardenSessions(dir)
 	return &Store{dir: dir, locks: map[string]*sync.Mutex{}}, nil
+}
+
+// SetChannelOrigin 注入通道来源判定：Origin 命中该函数的用户消息视为真人经
+// 通道发来的交互，条件清理据此保护会话。判定在清理时现调，因此允许通道插件
+// 晚于这里声明自己。
+func (s *Store) SetChannelOrigin(fn func(string) bool) {
+	s.originMu.Lock()
+	s.channelOrigin = fn
+	s.originMu.Unlock()
 }
 
 // sessionIDPattern 是 CreateAt 生成的会话 ID 形状：20060102-150405 + 3 字节十六进制。
@@ -274,7 +290,28 @@ func (s *Store) Append(id string, msg StoredMessage) error {
 	l := s.lock(id)
 	l.Lock()
 	defer l.Unlock()
+	return appendLocked(id, p, msg)
+}
 
+// AppendInteractive 追加一条真人交互产生的消息，并在同一把会话锁内一并更新
+// LastActiveAt。先写活跃时间再追加消息：即使中途失败也只会把会话标成「已活跃」，
+// 不会留下一条真人消息却仍被条件清理当成从未交互的后台会话。
+func (s *Store) AppendInteractive(id string, msg StoredMessage, activeAt time.Time) error {
+	p, err := s.path(id)
+	if err != nil {
+		return err
+	}
+	l := s.lock(id)
+	l.Lock()
+	defer l.Unlock()
+	if err := updateMetaLocked(p, func(m *Meta) { m.LastActiveAt = &activeAt }); err != nil {
+		return err
+	}
+	return appendLocked(id, p, msg)
+}
+
+// appendLocked 在已持有会话锁的情况下追加一行消息。
+func appendLocked(id, p string, msg StoredMessage) error {
 	if _, err := os.Stat(p); err != nil {
 		return fmt.Errorf("session %s: %w", id, err)
 	}
@@ -312,7 +349,7 @@ func (s *Store) PutImage(id, mediaType string, data []byte) (string, error) {
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return "", err
 	}
-	if err := os.WriteFile(filepath.Join(dir, name), data, 0o600); err != nil {
+	if err := atomicfile.WriteFile(filepath.Join(dir, name), data, 0o600); err != nil {
 		return "", err
 	}
 	return name, nil
@@ -354,10 +391,46 @@ func (s *Store) PutFile(id, name string, data []byte) (string, error) {
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return "", err
 	}
-	if err := os.WriteFile(filepath.Join(dir, stored), data, 0o600); err != nil {
+	if err := atomicfile.WriteFile(filepath.Join(dir, stored), data, 0o600); err != nil {
 		return "", err
 	}
 	return stored, nil
+}
+
+// RemoveImage 删除会话里的一张图片，用于用户消息未成功落盘前的回滚。
+// 名字规则与 ImagePath 一致；本来就不存在按已删除处理，空目录顺手收掉。
+func (s *Store) RemoveImage(id, name string) error {
+	p, err := s.ImagePath(id, name)
+	if err != nil {
+		return err
+	}
+	if err := os.Remove(p); err != nil && !os.IsNotExist(err) {
+		return err
+	}
+	_ = os.Remove(filepath.Dir(p))
+	return nil
+}
+
+// RemoveFile 删除会话里的一份普通文件，规则同 RemoveImage。
+func (s *Store) RemoveFile(id, name string) error {
+	p, err := s.FilePath(id, name)
+	if err != nil {
+		return err
+	}
+	if err := os.Remove(p); err != nil && !os.IsNotExist(err) {
+		return err
+	}
+	_ = os.Remove(filepath.Dir(p))
+	return nil
+}
+
+// ReadFile 读取会话里一份普通文件的原始字节。
+func (s *Store) ReadFile(id, name string) ([]byte, error) {
+	p, err := s.FilePath(id, name)
+	if err != nil {
+		return nil, err
+	}
+	return os.ReadFile(p)
 }
 
 // FilePath 返回会话文件的绝对落盘路径。名字只允许 PutFile 生成的形式。
@@ -416,6 +489,112 @@ func (s *Store) SetCreatedBy(id, origin string) error {
 	})
 }
 
+// SetPinned 设置或取消会话置顶。只记界面的整理状态，不参与「最近活跃」排序。
+func (s *Store) SetPinned(id string, pinned bool) error {
+	return s.updateMeta(id, func(m *Meta) {
+		if pinned {
+			now := time.Now()
+			m.PinnedAt = &now
+		} else {
+			m.PinnedAt = nil
+		}
+	})
+}
+
+// SetArchived 设置或取消会话归档。归档只在侧栏默认隐藏，不删除任何内容。
+func (s *Store) SetArchived(id string, archived bool) error {
+	return s.updateMeta(id, func(m *Meta) {
+		if archived {
+			now := time.Now()
+			m.ArchivedAt = &now
+		} else {
+			m.ArchivedAt = nil
+		}
+	})
+}
+
+// DeleteBackground 删除一个后台创建且从未有过真人交互的会话（连同附件目录）。
+// 条件在会话锁内重新读取 meta 后判定：期间若有人类消息落入或会话被归档，返回
+// false 且不删除，避免批量清理按过期名单误删正在使用的会话。
+func (s *Store) DeleteBackground(id string) (bool, error) {
+	p, err := s.path(id)
+	if err != nil {
+		return false, err
+	}
+	l := s.lock(id)
+	l.Lock()
+	defer l.Unlock()
+
+	meta, err := s.readMeta(p)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return false, nil
+		}
+		return false, err
+	}
+	if meta.CreatedBy == "" || meta.LastActiveAt != nil || meta.ArchivedAt != nil {
+		return false, nil
+	}
+	human, err := s.hasForegroundMessage(p)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return false, nil
+		}
+		return false, err
+	}
+	if human {
+		return false, nil
+	}
+	if err := os.Remove(p); err != nil {
+		if os.IsNotExist(err) {
+			return false, nil
+		}
+		return false, err
+	}
+	// 会话附件与正文同生命周期；删除会话时一并不能留下孤儿图片与文件。
+	_ = os.RemoveAll(filepath.Join(s.dir, id))
+	s.mu.Lock()
+	delete(s.locks, id)
+	s.mu.Unlock()
+	return true, nil
+}
+
+// hasForegroundMessage 报告会话里有没有真人从界面或通道发来的普通用户消息：
+// Origin 为空是前台界面发的，Origin 命中注入的通道判定是经通道发来的。条件
+// 清理多看一眼它：活跃时间若因磁盘故障没写成，也不会把已有真人对话的会话
+// 当成从未交互的后台会话删掉。调用方持有会话锁。
+func (s *Store) hasForegroundMessage(p string) (bool, error) {
+	s.originMu.RLock()
+	isChannel := s.channelOrigin
+	s.originMu.RUnlock()
+	f, err := os.Open(p)
+	if err != nil {
+		return false, err
+	}
+	defer f.Close()
+	sc := bufio.NewScanner(f)
+	sc.Buffer(make([]byte, 0, 64*1024), 16*1024*1024)
+	first := true
+	for sc.Scan() {
+		line := bytes.TrimSpace(sc.Bytes())
+		if len(line) == 0 {
+			continue
+		}
+		if first {
+			first = false
+			continue // 第一行是 meta
+		}
+		var m StoredMessage
+		if err := json.Unmarshal(line, &m); err != nil {
+			continue // 与 Get 一样跳过损坏行
+		}
+		if m.Role == llm.RoleUser && m.Kind == "" && (m.Origin == "" || (isChannel != nil && isChannel(m.Origin))) {
+			return true, nil
+		}
+	}
+	return false, sc.Err()
+}
+
 // SetTitleTagged 更新标题并记下它所属的可见域标签。
 // 标题取自首条用户消息，不带归属的话它会成为绕过可见域的旁路。
 func (s *Store) SetTitleTagged(id, title, tag string) error {
@@ -449,7 +628,11 @@ func (s *Store) updateMeta(id string, mutate func(*Meta)) error {
 	l := s.lock(id)
 	l.Lock()
 	defer l.Unlock()
+	return updateMetaLocked(p, mutate)
+}
 
+// updateMetaLocked 在已持有会话锁的情况下改写 meta 行。
+func updateMetaLocked(p string, mutate func(*Meta)) error {
 	raw, err := os.ReadFile(p)
 	if err != nil {
 		return err
