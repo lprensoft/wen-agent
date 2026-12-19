@@ -38,6 +38,9 @@ const MAX_FILE_BYTES = 20 * 1024 * 1024;
 const MAX_FILE_TOTAL = 40 * 1024 * 1024;
 let pendingImages = []; // {name, mediaType, dataBase64, dataUrl, size}
 let pendingFiles = [];  // {name, mediaType, dataBase64, size, url}
+// 每个会话最近一次结果不确定或不可重试的失败草稿，按会话 ID 保存：历史重绘
+// 或切走再切回来时能重新挂载恢复入口，直到用户恢复、放弃或在该会话重新发送。
+let failedDrafts = new Map(); // sessionId -> { text, images, files, error }
 let imageReadPromise = Promise.resolve();
 let fileReadPromise = Promise.resolve();
 let sending = false;
@@ -1477,37 +1480,107 @@ function formatArgs(args) {
   }
 }
 
-function addError(text, onRetry, onRestore) {
+function addError(text, onRetry) {
   hideHint();
   const div = document.createElement("div");
   div.className = "msg-error";
   div.textContent = text;
-  const addButton = (label, cls, onClick) => {
+  if (onRetry) {
     const btn = document.createElement("button");
     btn.type = "button";
-    btn.className = cls;
-    btn.textContent = label;
+    btn.className = "btn-ghost msg-retry";
+    btn.textContent = t("chat.retry");
     btn.addEventListener("click", () => {
       if (busy || sending) return;
       btn.disabled = true;
-      onClick(div, btn);
-    });
-    div.appendChild(btn);
-  };
-  if (onRetry) {
-    addButton(t("chat.retry"), "btn-ghost msg-retry", (el) => {
-      el.remove(); // 重试替换掉这条错误提示，不留一条过期的报错在对话里
+      div.remove(); // 重试替换掉这条错误提示，不留一条过期的报错在对话里
       onRetry();
     });
-  }
-  if (onRestore) {
-    addButton(t("chat.restoreDraft"), "btn-ghost msg-restore", (_el, btn) => {
-      btn.remove(); // 草稿放回输入框后只撤按钮，错误文字留作记录
-      onRestore();
-    });
+    div.appendChild(btn);
   }
   messagesEl.appendChild(div);
   followBottom();
+}
+
+// ---------- 失败草稿（按会话保存） ----------
+
+function renderFailedDraft() {
+  const existing = messagesEl.querySelector(".draft-recovery");
+  if (existing) existing.remove();
+  if (!currentSession) return;
+  const draft = failedDrafts.get(currentSession);
+  if (!draft) return;
+  hideHint();
+  const div = document.createElement("div");
+  div.className = "msg-error draft-recovery";
+  div.textContent = draft.error || t("common.unknownError");
+  const restore = document.createElement("button");
+  restore.type = "button";
+  restore.className = "btn-ghost msg-restore";
+  restore.textContent = t("chat.restoreDraft");
+  restore.addEventListener("click", () => {
+    if (busy || sending) return;
+    restoreFailedDraft(currentSession, draft);
+  });
+  const discard = document.createElement("button");
+  discard.type = "button";
+  discard.className = "btn-ghost msg-discard";
+  discard.textContent = t("chat.discardDraft");
+  discard.addEventListener("click", () => {
+    if (busy || sending) return;
+    clearFailedDraft(currentSession);
+  });
+  div.append(restore, discard);
+  messagesEl.appendChild(div);
+  followBottom();
+}
+
+function saveFailedDraft(sessionId, draft) {
+  if (!sessionId) return;
+  failedDrafts.set(sessionId, {
+    text: draft.text || "",
+    images: (draft.images || []).slice(),
+    files: (draft.files || []).slice(),
+    error: draft.error || "",
+  });
+  if (currentSession === sessionId) renderFailedDraft();
+}
+
+function clearFailedDraft(sessionId) {
+  if (!sessionId || !failedDrafts.has(sessionId)) return;
+  failedDrafts.delete(sessionId);
+  if (currentSession === sessionId) renderFailedDraft();
+}
+
+// 把失败草稿放回输入框与待发送列表。合并后的附件先按与选择附件相同的数量、
+// 总容量上限检查；超限时什么都不改，恢复入口保留并提示用户先移除部分附件。
+function restoreFailedDraft(sessionId, draft) {
+  if (!draft || currentSession !== sessionId) return;
+  const addImages = (draft.images || []).filter((img) => !pendingImages.includes(img));
+  const addFiles = (draft.files || []).filter((f) => !pendingFiles.includes(f));
+  const imageBytes = pendingImages.reduce((n, img) => n + img.size, 0) +
+    addImages.reduce((n, img) => n + img.size, 0);
+  const fileBytes = pendingFiles.reduce((n, f) => n + f.size, 0) +
+    addFiles.reduce((n, f) => n + f.size, 0);
+  if (pendingImages.length + addImages.length > MAX_IMAGES ||
+      imageBytes > MAX_IMAGE_TOTAL ||
+      pendingFiles.length + addFiles.length > MAX_FILES ||
+      fileBytes > MAX_FILE_TOTAL) {
+    addSysBlock(t("chat.draftRestoreLimit"));
+    return;
+  }
+  if (inputEl.value.trim() === "") {
+    inputEl.value = draft.text || "";
+  } else if (draft.text) {
+    inputEl.value = inputEl.value.replace(/\s+$/, "") + "\n" + draft.text;
+  }
+  autoGrow();
+  pendingImages.push(...addImages);
+  pendingFiles.push(...addFiles);
+  renderPendingImages();
+  renderPendingFiles();
+  inputEl.focus();
+  clearFailedDraft(sessionId);
 }
 
 // addConfirmBlock 渲染一次操作确认请求。这一轮对话正阻塞在这里等回答，
@@ -1585,7 +1658,10 @@ function addConfirmBlock(ev) {
 
 function renderHistory(messages) {
   clearMessages();
-  if (!messages || messages.length === 0) return;
+  if (!messages || messages.length === 0) {
+    renderFailedDraft();
+    return;
+  }
   hideHint();
   const toolBlocks = {}; // tool_call id -> {el, args}
   for (const m of messages) {
@@ -1623,6 +1699,8 @@ function renderHistory(messages) {
       if (tb) setToolDetail(tb.el.querySelector(".tool-detail"), tb.args, m.content);
     }
   }
+  // 重绘清掉了消息区：当前会话若留有失败草稿，把恢复入口重新挂出来。
+  renderFailedDraft();
 }
 
 // ---------- 发送消息 + SSE 流 ----------
@@ -1836,19 +1914,27 @@ chatDropArea.addEventListener("drop", (e) => {
   queueIncomingFiles(e.dataTransfer.files);
 });
 
-async function sendMessage() {
+// 普通发送与重试共用发送状态：整段流程（含失败后的历史同步与草稿/错误挂载）
+// 都占住 sending，期间界面不能切换会话，草稿也不会挂到别的会话里。
+async function runSend(targetSession, retry = null, waitPending = false) {
   if (sending) return;
   sending = true;
-  // 固定本次发送的目标会话：等待图片读取期间用户仍可能切换会话，
-  // 后续请求必须落回点击发送时的那个会话。
-  let target = currentSession;
   try {
-    await imageReadPromise;
-    await fileReadPromise;
-    await sendMessageNow(target);
+    if (waitPending) {
+      await imageReadPromise;
+      await fileReadPromise;
+    }
+    await sendMessageNow(targetSession, retry);
   } finally {
     sending = false;
   }
+}
+
+async function sendMessage() {
+  if (sending) return;
+  // 固定本次发送的目标会话：等待图片读取期间用户仍可能切换会话，
+  // 后续请求必须落回点击发送时的那个会话。
+  await runSend(currentSession, null, true);
 }
 
 async function sendMessageNow(targetSession, retry = null) {
@@ -1864,13 +1950,15 @@ async function sendMessageNow(targetSession, retry = null) {
   }
   let target = targetSession || (retrying && retry.sessionId) || "";
   if (!target) target = await newSession();
+  // 这个会话重新发送了：上一次失败留下的草稿作废，恢复入口一并撤掉。
+  clearFailedDraft(target);
 
   chatAbort = new AbortController();
   setSending(true);
   if (!retrying) {
     // 已经翻篇的报错不再允许重试：旧错误块留着文字，撤掉按钮，避免把旧输入
     // 又插进已经继续进行的对话里。
-    for (const old of messagesEl.querySelectorAll(".msg-retry, .msg-restore")) old.remove();
+    for (const old of messagesEl.querySelectorAll(".msg-retry")) old.remove();
     inputEl.value = "";
     autoGrow();
     addBubble("user", text, images.map((img) => img.dataUrl),
@@ -1918,34 +2006,16 @@ async function sendMessageNow(targetSession, retry = null) {
   // （retry_of 为空表示原消息还没落盘，按原内容重发）。失败那一轮的输入早已
   // 在屏幕上，不再重复插用户气泡，也不再重新上传附件。
   const retryFailedTurn = (retryOfValue) => {
+    if (sending || busy) return;
     for (const n of failedTurnNodes) n.remove();
     failedTurnNodes = [];
-    sendMessageNow(target, {
+    runSend(target, {
       sessionId: target,
       retryOf: retryOfValue || "",
       text,
       images,
       files,
     });
-  };
-  // 失败后恢复草稿：把本次发送清空的正文与附件放回输入框。只在用户点「恢复到
-  // 输入框」时执行，不自动重发，结果不确定时也不会造成重复执行。
-  const restoreDraft = () => {
-    if (inputEl.value.trim() === "") {
-      inputEl.value = text;
-    } else if (text) {
-      inputEl.value = inputEl.value.replace(/\s+$/, "") + "\n" + text;
-    }
-    autoGrow();
-    for (const img of images) {
-      if (!pendingImages.includes(img)) pendingImages.push(img);
-    }
-    for (const f of files) {
-      if (!pendingFiles.includes(f)) pendingFiles.push(f);
-    }
-    renderPendingImages();
-    renderPendingFiles();
-    inputEl.focus();
   };
   // 原消息已落盘的重试（retry_of 非空）失败时用户气泡仍在历史里，没必要再放回
   // 输入框；没落盘或首次发送失败则保留草稿恢复入口。
@@ -2104,7 +2174,13 @@ async function sendMessageNow(targetSession, retry = null) {
       addSysBlock(t("chat.autoCompacted"));
     } else if (settleError) {
       await syncCurrentSession(true); // 强制重画，清掉半截输出并回收其他端落盘的内容
-      addError(settleError, null, canRestoreDraft ? restoreDraft : null);
+      if (canRestoreDraft) {
+        // 草稿按目标会话保存，并只在仍停留在这个会话时挂出恢复入口；之后
+        // 历史重绘会自动重新挂载，不会被轮询重画清掉。
+        saveFailedDraft(target, { text, images, files, error: settleError });
+      } else if (currentSession === target) {
+        addError(settleError, null);
+      }
     } else {
       refreshFp(); // 本轮内容已在流式过程中上屏，只校准指纹防止轮询重画
     }
