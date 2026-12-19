@@ -41,6 +41,8 @@ let pendingFiles = [];  // {name, mediaType, dataBase64, size, url}
 // 每个会话最近一次结果不确定或不可重试的失败草稿，按会话 ID 保存：历史重绘
 // 或切走再切回来时能重新挂载恢复入口，直到用户恢复、放弃或在该会话重新发送。
 let failedDrafts = new Map(); // sessionId -> { text, images, files, error }
+let activeSendSession = ""; // 正在发送/重试的目标会话，删除它时要取消请求
+const deletedSessions = new Set(); // 已删除的会话：迟到的失败收尾不得再写回草稿
 let imageReadPromise = Promise.resolve();
 let fileReadPromise = Promise.resolve();
 let sending = false;
@@ -753,6 +755,14 @@ renameModal.addEventListener("mousedown", (e) => {
   if (e.target === renameModal) closeRenameModal();
 });
 
+// 删除成功后的统一清理：已删会话的迟到失败收尾不得再写回草稿；若它正在发送，
+// 立即取消对应请求，避免继续往已删会话上产生副作用与界面残留。
+function forgetDeletedSession(id) {
+  deletedSessions.add(id);
+  releaseFailedDraft(id);
+  if (activeSendSession === id && chatAbort) chatAbort.abort();
+}
+
 async function deleteSessionMeta(id) {
   const ok = await askConfirm({
     title: t("session.deleteTitle"),
@@ -778,7 +788,7 @@ async function deleteSessionMeta(id) {
   }
   forgetRead(id);
   sessionTitles.delete(id);
-  releaseFailedDraft(id);
+  forgetDeletedSession(id);
   loadSessions();
 }
 
@@ -822,7 +832,7 @@ async function cleanupBackgroundSessions() {
     }
     forgetRead(id);
     sessionTitles.delete(id);
-    releaseFailedDraft(id);
+    forgetDeletedSession(id);
   }
   if (failed) addSysBlock(t("session.cleanupFailed", { n: failed }));
   await loadSessions();
@@ -1525,15 +1535,18 @@ function renderFailedDraft() {
   restore.textContent = t("chat.restoreDraft");
   restore.addEventListener("click", async () => {
     if (busy || sending) return;
+    // 恢复也占住发送互斥状态：等待附件读取期间点发送会被挡住，不会先清掉草稿。
+    sending = true;
     restore.disabled = true;
-    // 还在读取的附件落地后再算合并上限，否则读取完成后追加会突破限制。
-    await settleAttachmentReads();
-    if (busy || sending || currentSession !== sid || failedDrafts.get(sid) !== draft) {
-      restore.disabled = false;
-      return;
+    try {
+      // 还在读取的附件落地后再算合并上限，否则读取完成后追加会突破限制。
+      await settleAttachmentReads();
+      if (busy || currentSession !== sid || failedDrafts.get(sid) !== draft) return;
+      restoreFailedDraft(sid, draft);
+    } finally {
+      sending = false;
+      if (failedDrafts.get(sid) === draft) restore.disabled = false;
     }
-    restoreFailedDraft(sid, draft);
-    if (failedDrafts.get(sid) === draft) restore.disabled = false;
   });
   const discard = document.createElement("button");
   discard.type = "button";
@@ -1550,7 +1563,7 @@ function renderFailedDraft() {
 }
 
 function saveFailedDraft(sessionId, draft) {
-  if (!sessionId) return;
+  if (!sessionId || deletedSessions.has(sessionId)) return;
   failedDrafts.set(sessionId, {
     text: draft.text || "",
     images: (draft.images || []).slice(),
@@ -1568,6 +1581,18 @@ function clearFailedDraft(sessionId) {
   if (currentSession === sessionId) renderFailedDraft();
 }
 
+// 释放草稿附件 URL 前，先把界面上仍引用它的本地文件卡片（失败后强制同步也没
+// 成功、尚未被历史重绘清掉的用户气泡）降级成纯展示，避免留下点开就失败的链接。
+function detachFileCards(url) {
+  for (const card of messagesEl.querySelectorAll("a.chat-file-link")) {
+    if (card.getAttribute("href") !== url) continue;
+    card.removeAttribute("href");
+    card.removeAttribute("download");
+    card.removeAttribute("title");
+    card.classList.remove("chat-file-link");
+  }
+}
+
 // 放弃草稿或会话被删除时调用：除了丢掉 Base64 数据，也释放草稿附件创建的
 // Blob URL，避免大附件留在内存里直到页面刷新。
 function releaseFailedDraft(sessionId) {
@@ -1575,7 +1600,9 @@ function releaseFailedDraft(sessionId) {
   if (!draft) return;
   failedDrafts.delete(sessionId);
   for (const f of draft.files || []) {
-    if (f.url) URL.revokeObjectURL(f.url);
+    if (!f.url) continue;
+    detachFileCards(f.url);
+    URL.revokeObjectURL(f.url);
   }
   if (currentSession === sessionId) renderFailedDraft();
 }
@@ -1960,6 +1987,7 @@ chatDropArea.addEventListener("drop", (e) => {
 async function runSend(targetSession, retry = null, waitPending = false) {
   if (sending) return;
   sending = true;
+  activeSendSession = targetSession || (retry && retry.sessionId) || "";
   try {
     if (waitPending) {
       await imageReadPromise;
@@ -1967,6 +1995,7 @@ async function runSend(targetSession, retry = null, waitPending = false) {
     }
     await sendMessageNow(targetSession, retry);
   } finally {
+    activeSendSession = "";
     sending = false;
   }
 }
@@ -1991,6 +2020,9 @@ async function sendMessageNow(targetSession, retry = null) {
   }
   let target = targetSession || (retrying && retry.sessionId) || "";
   if (!target) target = await newSession();
+  activeSendSession = target;
+  // 等待附件读取期间会话已被删除：不再请求，也不把草稿写回。
+  if (deletedSessions.has(target)) return;
   // 这个会话重新发送了：上一次失败留下的草稿作废，恢复入口一并撤掉。
   releaseFailedDraft(target);
 
@@ -2207,7 +2239,10 @@ async function sendMessageNow(targetSession, retry = null) {
     finishThinking();
     setSending(false);
     chatAbort = null;
-    if (aborted) {
+    if (deletedSessions.has(target)) {
+      // 目标会话已被删除：不重载历史、不追加提示（包括已取消请求的「已停止」），
+      // 更不把失败草稿或错误块写回已删会话。
+    } else if (aborted) {
       await selectSession(currentSession, true); // 半截生成不落盘，按磁盘内容重载对齐
       addSysBlock(t("chat.stopped"));
     } else if (autoCompacted) {
