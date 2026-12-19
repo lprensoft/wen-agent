@@ -27,12 +27,19 @@ const sendBtn = $("#btn-send");
 const attachBtn = $("#btn-attach");
 const imageInput = $("#image-input");
 const pendingImagesEl = $("#pending-images");
+const pendingFilesEl = $("#pending-files");
+const scrollLatestBtn = $("#scroll-latest");
 
 const MAX_IMAGES = 4;
 const MAX_IMAGE_BYTES = 5 * 1024 * 1024;
 const MAX_IMAGE_TOTAL = 10 * 1024 * 1024;
+const MAX_FILES = 4;
+const MAX_FILE_BYTES = 20 * 1024 * 1024;
+const MAX_FILE_TOTAL = 40 * 1024 * 1024;
 let pendingImages = []; // {name, mediaType, dataBase64, dataUrl, size}
+let pendingFiles = [];  // {name, mediaType, dataBase64, size, url}
 let imageReadPromise = Promise.resolve();
+let fileReadPromise = Promise.resolve();
 let sending = false;
 
 let currentSession = null; // 当前 session id
@@ -438,6 +445,63 @@ loadModelSwitcher();
 
 marked.setOptions({ gfm: true, breaks: true });
 
+// ---------- 剪贴板：消息、代码块复制共用 ----------
+async function copyText(text) {
+  try {
+    if (navigator.clipboard && window.isSecureContext) {
+      await navigator.clipboard.writeText(text);
+      return true;
+    }
+  } catch { /* 落到下面的兜底 */ }
+  try {
+    const ta = document.createElement("textarea");
+    ta.value = text;
+    ta.style.position = "fixed";
+    ta.style.opacity = "0";
+    document.body.appendChild(ta);
+    ta.select();
+    const ok = document.execCommand("copy");
+    ta.remove();
+    return ok;
+  } catch {
+    return false;
+  }
+}
+
+function flashCopied(btn) {
+  if (!btn) return;
+  if (!btn.dataset.label) btn.dataset.label = btn.textContent;
+  btn.textContent = t("chat.copied");
+  clearTimeout(btn._copyTimer);
+  btn._copyTimer = setTimeout(() => {
+    btn.textContent = btn.dataset.label;
+  }, 1500);
+}
+
+// 给每个代码块挂一个复制按钮。流式输出时每次重绘都会重建，内容变化不影响复制结果。
+function decorateCodeBlocks(el) {
+  for (const pre of el.querySelectorAll("pre")) {
+    const parent = pre.parentNode;
+    if (!parent || (parent.classList && parent.classList.contains("code-wrap"))) continue;
+    const code = pre.querySelector("code");
+    const wrap = document.createElement("div");
+    wrap.className = "code-wrap";
+    parent.insertBefore(wrap, pre);
+    wrap.appendChild(pre);
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "code-copy";
+    btn.textContent = t("chat.copyCode");
+    btn.title = t("chat.copyCode");
+    btn.setAttribute("aria-label", t("chat.copyCode"));
+    btn.addEventListener("click", async (e) => {
+      e.stopPropagation();
+      if (await copyText(code ? code.textContent : pre.textContent)) flashCopied(btn);
+    });
+    wrap.appendChild(btn);
+  }
+}
+
 function renderMarkdown(el, text) {
   // md-body 是 markdown 正文的共用排版类（标题、列表、代码块、表格）。
   // 聊天气泡与插件操作弹窗都靠它，样式只有一份。
@@ -447,6 +511,7 @@ function renderMarkdown(el, text) {
     a.target = "_blank";
     a.rel = "noopener noreferrer";
   }
+  decorateCodeBlocks(el);
 }
 
 // ---------- 未读 ----------
@@ -549,30 +614,327 @@ function chatVisible() {
 const sessionTitles = new Map();
 
 // ---------- Session 列表 ----------
+// 侧栏支持搜索、置顶、重命名、归档与后台会话清理。置顶与归档是写在会话 meta
+// 里的整理标记（PUT /api/sessions/{id}）；服务端 List 仍按「最近活跃」排序，
+// 界面在此基础上把置顶排前、归档默认收起，不改变后台挑「最近活跃会话」的口径。
+
+const sessionSearchEl = $("#session-search");
+const btnArchivedEl = $("#btn-archived");
+const archivedCountEl = $("#archived-count");
+const btnCleanupBgEl = $("#btn-cleanup-bg");
 
 let sessionsSeq = 0; // 列表刷新的序号，防止慢的旧响应盖掉新状态
+let sessionsCache = [];
+let sessionQuery = "";
+let showArchived = false;
+
+const SESSION_ICONS = {
+  pin: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 17v5"/><path d="M9 10.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24V16a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V7a1 1 0 0 1 1-1 2 2 0 0 0 0-4H8a2 2 0 0 0 0 4 1 1 0 0 1 1 1z"/></svg>',
+  rename: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 20h9"/><path d="M16.5 3.5a2.12 2.12 0 0 1 3 3L7 19l-4 1 1-4z"/></svg>',
+  archive: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="18" height="4" rx="1"/><path d="M5 7v12a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V7"/><path d="M10 12h4"/></svg>',
+  unarchive: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="18" height="4" rx="1"/><path d="M5 7v12a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V7"/><path d="M12 17v-7"/><polyline points="9 13 12 10 15 13"/></svg>',
+  trash: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="3 6 5 6 21 6"/><path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"/><path d="M10 11v6"/><path d="M14 11v6"/><path d="M9 6V4a1 1 0 0 1 1-1h4a1 1 0 0 1 1 1v2"/></svg>',
+};
+
+async function updateSessionMeta(id, patch) {
+  const res = await fetch(`/api/sessions/${encodeURIComponent(id)}`, {
+    method: "PUT",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(patch),
+  });
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({}));
+    throw new Error(err.error || `HTTP ${res.status}`);
+  }
+  return res.json();
+}
+
+async function patchSession(id, patch) {
+  try {
+    await updateSessionMeta(id, patch);
+    await loadSessions();
+  } catch (err) {
+    addSysBlock(t("session.updateFailed", { msg: err.message || t("common.unknownError") }));
+  }
+}
+
+// ---------- 自绘确认弹窗（替代原生 confirm，样式统一、键盘可操作） ----------
+
+const confirmModal = $("#confirm-modal");
+let confirmResolve = null;
+
+function askConfirm({ title, message, confirmLabel }) {
+  return new Promise((resolve) => {
+    if (confirmResolve) confirmResolve(false); // 上一张还没答就来了新的，旧的按取消收场
+    confirmResolve = resolve;
+    $("#confirm-title").textContent = title || "";
+    $("#confirm-message").textContent = message || "";
+    $("#btn-confirm-ok").textContent = confirmLabel || t("common.confirm");
+    confirmModal.classList.remove("hidden");
+    setTimeout(() => $("#btn-confirm-cancel").focus(), 0);
+  });
+}
+
+function settleConfirm(result) {
+  if (!confirmResolve) {
+    confirmModal.classList.add("hidden");
+    return;
+  }
+  const resolve = confirmResolve;
+  confirmResolve = null;
+  confirmModal.classList.add("hidden");
+  resolve(result);
+}
+
+$("#btn-confirm-cancel").addEventListener("click", () => settleConfirm(false));
+$("#btn-confirm-ok").addEventListener("click", () => settleConfirm(true));
+confirmModal.addEventListener("mousedown", (e) => {
+  if (e.target === confirmModal) settleConfirm(false);
+});
+
+// ---------- 重命名弹窗 ----------
+
+const renameModal = $("#rename-modal");
+const renameInput = $("#rename-input");
+const renameErrorEl = $("#rename-error");
+let renameTargetId = "";
+let renameSaving = false;
+
+function showRenameError(msg) {
+  renameErrorEl.textContent = msg || "";
+  renameErrorEl.classList.toggle("hidden", !msg);
+}
+
+function openRenameModal(m) {
+  renameTargetId = m.id;
+  renameInput.value = m.title || "";
+  showRenameError("");
+  renameModal.classList.remove("hidden");
+  renameInput.focus();
+  renameInput.select();
+}
+
+function closeRenameModal() {
+  renameModal.classList.add("hidden");
+  renameTargetId = "";
+}
+
+async function submitRename(e) {
+  if (e) e.preventDefault();
+  if (!renameTargetId || renameSaving) return;
+  const title = renameInput.value.trim();
+  if (!title) {
+    showRenameError(t("session.renameEmpty"));
+    renameInput.focus();
+    return;
+  }
+  const saveBtn = $("#btn-rename-save");
+  renameSaving = true;
+  saveBtn.disabled = true;
+  try {
+    await updateSessionMeta(renameTargetId, { title });
+    closeRenameModal();
+    await loadSessions();
+  } catch (err) {
+    showRenameError(t("session.renameFailed", { msg: err.message || t("common.unknownError") }));
+  } finally {
+    renameSaving = false;
+    saveBtn.disabled = false;
+  }
+}
+
+$("#rename-form").addEventListener("submit", submitRename);
+$("#btn-rename-close").addEventListener("click", closeRenameModal);
+$("#btn-rename-cancel").addEventListener("click", closeRenameModal);
+renameModal.addEventListener("mousedown", (e) => {
+  if (e.target === renameModal) closeRenameModal();
+});
+
+async function deleteSessionMeta(id) {
+  const ok = await askConfirm({
+    title: t("session.deleteTitle"),
+    message: t("session.deleteConfirm"),
+    confirmLabel: t("common.delete"),
+  });
+  if (!ok) return;
+  try {
+    const res = await fetch(`/api/sessions/${encodeURIComponent(id)}`, { method: "DELETE" });
+    if (!res.ok) {
+      const err = await res.json().catch(() => ({}));
+      throw new Error(err.error || `HTTP ${res.status}`);
+    }
+  } catch (err) {
+    addSysBlock(t("session.deleteFailed", { msg: err.message || t("common.unknownError") }));
+    return;
+  }
+  if (currentSession === id) {
+    currentSession = null;
+    currentDomain = "";
+    clearMessages();
+    loadPinnedState();
+  }
+  forgetRead(id);
+  sessionTitles.delete(id);
+  loadSessions();
+}
+
+// 清理后台会话：只删「由插件创建且从未有真人交互」的条目——正是侧栏标「后台」的那批。
+async function cleanupBackgroundSessions() {
+  const targets = sessionsCache.filter((m) => m.created_by && !m.last_active_at && !m.archived_at);
+  if (!targets.length) return;
+  const ok = await askConfirm({
+    title: t("session.cleanupTitle"),
+    message: t("session.cleanupConfirm", { n: targets.length }),
+    confirmLabel: t("session.cleanupAction"),
+  });
+  if (!ok) return;
+  let failed = 0;
+  for (const m of targets) {
+    try {
+      const res = await fetch(`/api/sessions/${encodeURIComponent(m.id)}`, { method: "DELETE" });
+      if (!res.ok) {
+        failed += 1;
+        continue;
+      }
+      if (currentSession === m.id) {
+        currentSession = null;
+        currentDomain = "";
+        clearMessages();
+        loadPinnedState();
+      }
+      forgetRead(m.id);
+      sessionTitles.delete(m.id);
+    } catch {
+      failed += 1;
+    }
+  }
+  if (failed) addSysBlock(t("session.cleanupFailed", { n: failed }));
+  await loadSessions();
+}
+
+if (sessionSearchEl) {
+  sessionSearchEl.addEventListener("input", () => {
+    sessionQuery = sessionSearchEl.value;
+    renderSessions();
+  });
+}
+if (btnArchivedEl) {
+  btnArchivedEl.addEventListener("click", () => {
+    showArchived = !showArchived;
+    renderSessions();
+  });
+}
+if (btnCleanupBgEl) {
+  btnCleanupBgEl.addEventListener("click", cleanupBackgroundSessions);
+}
+
+function sessionActButton(svg, label, danger, onClick) {
+  const btn = document.createElement("button");
+  btn.type = "button";
+  btn.className = "session-act" + (danger ? " danger" : "");
+  btn.innerHTML = svg;
+  btn.title = label;
+  btn.setAttribute("aria-label", label);
+  btn.addEventListener("click", (e) => {
+    e.stopPropagation();
+    onClick();
+  });
+  return btn;
+}
 
 async function loadSessions() {
   const seq = ++sessionsSeq;
-  const res = await fetch("/api/sessions");
-  const metas = await res.json();
+  let metas;
+  try {
+    const res = await fetch("/api/sessions");
+    if (!res.ok) return;
+    metas = await res.json();
+  } catch {
+    return;
+  }
   // 事件流、定时器与用户操作都可能同时拉起刷新：只让最后一次落地。
   if (seq !== sessionsSeq) return;
+  sessionsCache = Array.isArray(metas) ? metas : [];
+  renderSessions();
+}
+
+function renderSessions() {
   sessionListEl.innerHTML = "";
-  for (const m of metas) {
+
+  // 首屏已有的会话按当前进度立基线，否则一升级满列表都是未读点。放到渲染之前、
+  // 对全部会话做（含归档与搜索过滤掉的），这样之后取消归档不会凭空冒出未读。
+  if (!readBaselineReady) {
+    for (const m of sessionsCache) setReadAt(m.id, parseTS(m.last_message_at));
+    readBaselineReady = true;
+  }
+
+  for (const m of sessionsCache) {
+    sessionTitles.set(m.id, m.title || t("session.untitled"));
+  }
+
+  const archivedCount = sessionsCache.filter((m) => m.archived_at).length;
+  if (btnArchivedEl) {
+    btnArchivedEl.classList.toggle("hidden", archivedCount === 0 && !showArchived);
+    btnArchivedEl.classList.toggle("active", showArchived);
+    if (archivedCountEl) archivedCountEl.textContent = " (" + archivedCount + ")";
+  }
+  const bgTargets = sessionsCache.filter((m) => m.created_by && !m.last_active_at && !m.archived_at);
+  if (btnCleanupBgEl) {
+    btnCleanupBgEl.classList.toggle("hidden", bgTargets.length === 0);
+    btnCleanupBgEl.textContent = t("session.cleanupBackground", { n: bgTargets.length });
+  }
+
+  const q = sessionQuery.trim().toLowerCase();
+  // 置顶在前；同一档内保持服务端给的「最近活跃」倒序。展开已归档时归档沉到最下面。
+  const ordered = sessionsCache.map((m, index) => ({ m, index }));
+  ordered.sort((a, b) => {
+    const ra = showArchived && a.m.archived_at ? 1 : 0;
+    const rb = showArchived && b.m.archived_at ? 1 : 0;
+    if (ra !== rb) return ra - rb;
+    const ap = !!a.m.pinned_at;
+    const bp = !!b.m.pinned_at;
+    if (ap !== bp) return ap ? -1 : 1;
+    if (ap && bp) {
+      const dt = parseTS(b.m.pinned_at) - parseTS(a.m.pinned_at);
+      if (dt) return dt;
+    }
+    return a.index - b.index;
+  });
+
+  let shown = 0;
+  for (const { m } of ordered) {
+    if (m.archived_at && !showArchived) continue;
     const label = m.title || t("session.untitled");
-    sessionTitles.set(m.id, label);
+    if (q && !label.toLowerCase().includes(q)) continue;
+    shown += 1;
+
     // 当前会话且聊天区在眼前时不需要未读点；已读由真正把内容画出来的地方推进。
     const viewing = m.id === currentSession && chatVisible();
     const unread = !viewing && hasUnread(m);
+    const pinned = !!m.pinned_at;
+    const archived = !!m.archived_at;
     const li = document.createElement("li");
-    li.className = "session-item" + (m.id === currentSession ? " active" : "") + (unread ? " unread" : "");
+    li.className = "session-item"
+      + (m.id === currentSession ? " active" : "")
+      + (unread ? " unread" : "")
+      + (pinned ? " pinned" : "")
+      + (archived ? " archived" : "");
     li.dataset.id = m.id;
+    li.title = label;
 
     const title = document.createElement("span");
     title.className = "title";
     title.textContent = label;
     li.appendChild(title);
+
+    if (pinned) {
+      const pin = document.createElement("span");
+      pin.className = "session-pin";
+      pin.title = t("session.pinned");
+      pin.setAttribute("aria-label", t("session.pinned"));
+      pin.innerHTML = SESSION_ICONS.pin;
+      li.appendChild(pin);
+    }
 
     // 机器发起、还没有人说过话的会话在侧栏留一个记号：它可能是心跳或定时任务
     // 新建的，不标出来就只是一条自己冒出来的「新会话」。一旦有人在这里说过话，
@@ -593,30 +955,40 @@ async function loadSessions() {
       li.appendChild(dot);
     }
 
-    const del = document.createElement("button");
-    del.className = "btn-del";
-    del.textContent = "✕";
-    del.title = t("session.delete");
-    del.addEventListener("click", async (e) => {
-      e.stopPropagation();
-      if (!confirm(t("session.deleteConfirm"))) return;
-      await fetch(`/api/sessions/${m.id}`, { method: "DELETE" });
-      if (currentSession === m.id) {
-        currentSession = null;
-        currentDomain = "";
-        clearMessages();
-        loadPinnedState();
-      }
-      forgetRead(m.id);
-      sessionTitles.delete(m.id);
-      loadSessions();
-    });
-    li.appendChild(del);
+    const actions = document.createElement("div");
+    actions.className = "session-actions";
+    actions.appendChild(sessionActButton(
+      SESSION_ICONS.pin,
+      t(pinned ? "session.unpin" : "session.pin"),
+      false,
+      () => patchSession(m.id, { pinned: !pinned })));
+    actions.appendChild(sessionActButton(
+      SESSION_ICONS.rename,
+      t("session.rename"),
+      false,
+      () => openRenameModal(m)));
+    actions.appendChild(sessionActButton(
+      archived ? SESSION_ICONS.unarchive : SESSION_ICONS.archive,
+      t(archived ? "session.unarchive" : "session.archive"),
+      false,
+      () => patchSession(m.id, { archived: !archived })));
+    actions.appendChild(sessionActButton(
+      SESSION_ICONS.trash,
+      t("session.delete"),
+      true,
+      () => deleteSessionMeta(m.id)));
+    li.appendChild(actions);
 
     li.addEventListener("click", () => selectSession(m.id));
     sessionListEl.appendChild(li);
   }
-  readBaselineReady = true;
+
+  if (shown === 0 && q) {
+    const empty = document.createElement("li");
+    empty.className = "session-empty";
+    empty.textContent = t("session.noMatch");
+    sessionListEl.appendChild(empty);
+  }
 }
 
 async function newSession() {
@@ -639,6 +1011,9 @@ async function selectSession(id, internal = false) {
   currentSession = id;
   currentDomain = "";
   const res = await fetch(`/api/sessions/${id}`);
+  // 等待期间用户可能又点了别的会话：慢回来的旧响应直接丢掉，不能盖掉新选中
+  // 的会话，也不能让旧消息按新会话 id 去拼图片与文件地址。
+  if (currentSession !== id) return;
   if (!res.ok) {
     currentSession = null;
     currentDomain = "";
@@ -647,8 +1022,10 @@ async function selectSession(id, internal = false) {
     return;
   }
   const data = await res.json();
+  if (currentSession !== id) return;
   currentDomain = domainOf(data.messages);
   renderHistory(data.messages);
+  scrollBottom();
   renderedFp = historyFp(data.messages);
   if (chatVisible() && data.messages.length) {
     markRead(id, readMarkOf(data));
@@ -701,9 +1078,17 @@ async function syncCurrentSession() {
     }
     const fp = historyFp(data.messages);
     if (fp === renderedFp) return;
+    // 重画前记住用户是不是在底部：在底部就继续跟随新内容，上翻阅读时保留位置并提示。
+    const wasNearBottom = nearBottom();
+    const prevTop = messagesEl.scrollTop;
     renderHistory(data.messages);
     renderedFp = fp;
-    scrollBottom();
+    if (wasNearBottom) {
+      scrollBottom();
+    } else {
+      messagesEl.scrollTop = prevTop;
+      if (scrollLatestBtn) scrollLatestBtn.classList.remove("hidden");
+    }
     loadPinnedState();
   } catch { /* 网络抖动下次再试 */ }
 }
@@ -745,6 +1130,7 @@ document.addEventListener("visibilitychange", () => {
 
 function clearMessages() {
   messagesEl.textContent = "";
+  hideScrollLatest();
   const hint = document.createElement("div");
   hint.className = "empty-hint";
   hint.id = "empty-hint";
@@ -757,9 +1143,39 @@ function hideHint() {
   if (hint) hint.remove();
 }
 
+// 距底部多少像素内算「贴着底」：用户上翻阅读时不再把人拽回底部。
+const NEAR_BOTTOM_PX = 80;
+
+function nearBottom() {
+  return messagesEl.scrollHeight - messagesEl.scrollTop - messagesEl.clientHeight <= NEAR_BOTTOM_PX;
+}
+
+function hideScrollLatest() {
+  if (scrollLatestBtn) scrollLatestBtn.classList.add("hidden");
+}
+
+// scrollBottom 用于「明确要求看最新」的场合：选中会话、发出自己的消息、点回到底部。
 function scrollBottom() {
   messagesEl.scrollTop = messagesEl.scrollHeight;
+  hideScrollLatest();
 }
+
+// followBottom 用于流式输出与后台新消息：贴着底就继续跟随，已经上翻时保留位置并亮出提示。
+function followBottom() {
+  if (nearBottom()) {
+    messagesEl.scrollTop = messagesEl.scrollHeight;
+    hideScrollLatest();
+  } else if (scrollLatestBtn) {
+    scrollLatestBtn.classList.remove("hidden");
+  }
+}
+
+if (scrollLatestBtn) {
+  scrollLatestBtn.addEventListener("click", () => scrollBottom());
+}
+messagesEl.addEventListener("scroll", () => {
+  if (nearBottom()) hideScrollLatest();
+});
 
 function addBubble(role, text, images = [], files = []) {
   hideHint();
@@ -782,8 +1198,25 @@ function addBubble(role, text, images = [], files = []) {
     }
   }
   wrap.appendChild(bubble);
+  if (role === "assistant") {
+    bubble._rawText = text || "";
+    const actions = document.createElement("div");
+    actions.className = "msg-actions" + (text ? "" : " hidden");
+    const copyBtn = document.createElement("button");
+    copyBtn.type = "button";
+    copyBtn.className = "msg-action";
+    copyBtn.textContent = t("chat.copy");
+    copyBtn.title = t("chat.copyMessage");
+    copyBtn.setAttribute("aria-label", t("chat.copyMessage"));
+    copyBtn.addEventListener("click", async () => {
+      const raw = bubble._rawText || "";
+      if (raw && await copyText(raw)) flashCopied(copyBtn);
+    });
+    actions.appendChild(copyBtn);
+    wrap.appendChild(actions);
+  }
   messagesEl.appendChild(wrap);
-  scrollBottom();
+  followBottom();
   return bubble;
 }
 
@@ -844,10 +1277,24 @@ function formatFileSize(n) {
   return size > 0 ? size + " B" : "";
 }
 
+function fileDownloadURL(file) {
+  if (file.url) return file.url;
+  if (file.stored && currentSession) {
+    return "/api/sessions/" + encodeURIComponent(currentSession) + "/files/" + encodeURIComponent(file.stored);
+  }
+  return "";
+}
+
 function addFileCards(container, files) {
   for (const file of files || []) {
-    const card = document.createElement("div");
-    card.className = "chat-file";
+    const href = fileDownloadURL(file);
+    const card = document.createElement(href ? "a" : "div");
+    card.className = "chat-file" + (href ? " chat-file-link" : "");
+    if (href) {
+      card.href = href;
+      card.download = file.name || "";
+      card.title = t("chat.downloadFile");
+    }
     const name = document.createElement("span");
     name.className = "chat-file-name";
     name.textContent = file.name || t("chat.fileFallback");
@@ -867,7 +1314,7 @@ function addSysBlock(text, kind) {
   if (kind) div.dataset.kind = kind;
   div.textContent = text;
   messagesEl.appendChild(div);
-  scrollBottom();
+  followBottom();
   return div;
 }
 
@@ -886,7 +1333,7 @@ function addSummaryBlock(text, files = [], images = []) {
   addFileCards(div, files);
   details.appendChild(div);
   messagesEl.appendChild(details);
-  scrollBottom();
+  followBottom();
   return details;
 }
 
@@ -904,7 +1351,7 @@ function addThinkingBlock(text, open) {
   div.textContent = text;
   details.appendChild(div);
   messagesEl.appendChild(details);
-  scrollBottom();
+  followBottom();
   return details;
 }
 
@@ -928,7 +1375,7 @@ function addToolBlock(name, args, result) {
   details.appendChild(detail);
 
   messagesEl.appendChild(details);
-  scrollBottom();
+  followBottom();
   return details;
 }
 
@@ -983,7 +1430,7 @@ function addPromptBlock(payload) {
   });
 
   messagesEl.appendChild(details);
-  scrollBottom();
+  followBottom();
   return details;
 }
 
@@ -1002,13 +1449,26 @@ function formatArgs(args) {
   }
 }
 
-function addError(text) {
+function addError(text, onRetry) {
   hideHint();
   const div = document.createElement("div");
   div.className = "msg-error";
   div.textContent = text;
+  if (onRetry) {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "btn-ghost msg-retry";
+    btn.textContent = t("chat.retry");
+    btn.addEventListener("click", () => {
+      if (busy || sending) return;
+      btn.disabled = true;
+      div.remove(); // 重试替换掉这条错误提示，不留一条过期的报错在对话里
+      onRetry();
+    });
+    div.appendChild(btn);
+  }
   messagesEl.appendChild(div);
-  scrollBottom();
+  followBottom();
 }
 
 // addConfirmBlock 渲染一次操作确认请求。这一轮对话正阻塞在这里等回答，
@@ -1080,7 +1540,7 @@ function addConfirmBlock(ev) {
   actions.append(status, deny, allow);
   box.appendChild(actions);
   messagesEl.appendChild(box);
-  scrollBottom();
+  followBottom();
   return { el: box, settle };
 }
 
@@ -1150,7 +1610,35 @@ function renderPendingImages() {
   });
 }
 
-function readImageFile(file) {
+function renderPendingFiles() {
+  pendingFilesEl.textContent = "";
+  pendingFilesEl.classList.toggle("hidden", pendingFiles.length === 0);
+  pendingFiles.forEach((file, index) => {
+    const chip = document.createElement("div");
+    chip.className = "pending-file";
+    const name = document.createElement("span");
+    name.className = "pending-file-name";
+    name.textContent = file.name;
+    name.title = file.name;
+    const size = document.createElement("span");
+    size.className = "pending-file-size";
+    size.textContent = formatFileSize(file.size);
+    const remove = document.createElement("button");
+    remove.type = "button";
+    remove.textContent = "×";
+    remove.title = t("common.delete");
+    remove.setAttribute("aria-label", t("common.delete") + " " + file.name);
+    remove.addEventListener("click", () => {
+      if (file.url) URL.revokeObjectURL(file.url);
+      pendingFiles.splice(index, 1);
+      renderPendingFiles();
+    });
+    chip.append(name, size, remove);
+    pendingFilesEl.appendChild(chip);
+  });
+}
+
+function readFileDataURL(file) {
   return new Promise((resolve, reject) => {
     const reader = new FileReader();
     reader.onload = () => resolve(reader.result);
@@ -1178,7 +1666,13 @@ async function addImageFiles(files) {
       addSysBlock(t("chat.imageTotal"));
       break;
     }
-    const dataUrl = await readImageFile(file);
+    let dataUrl;
+    try {
+      dataUrl = await readFileDataURL(file);
+    } catch (err) {
+      console.error(err);
+      continue; // 单个文件读不出来不拖垮同批其余文件
+    }
     const comma = dataUrl.indexOf(",");
     if (comma < 0) continue;
     const head = dataUrl.slice(5, comma);
@@ -1193,8 +1687,47 @@ async function addImageFiles(files) {
   renderPendingImages();
 }
 
-// 读取是异步的，发送必须排在所有已选文件之后，否则选多张图时先点发送只会
-// 带走已经读完的那几张，剩下的落进下一条消息。
+async function addRegularFiles(files) {
+  for (const file of files) {
+    if (pendingFiles.length >= MAX_FILES) {
+      addSysBlock(t("chat.fileLimit"));
+      break;
+    }
+    if (file.size === 0) {
+      addSysBlock(t("chat.fileEmpty"));
+      continue;
+    }
+    if (file.size > MAX_FILE_BYTES) {
+      addSysBlock(t("chat.fileSize"));
+      continue;
+    }
+    const total = pendingFiles.reduce((n, f) => n + f.size, 0);
+    if (total + file.size > MAX_FILE_TOTAL) {
+      addSysBlock(t("chat.fileTotal"));
+      break;
+    }
+    let dataUrl;
+    try {
+      dataUrl = await readFileDataURL(file);
+    } catch (err) {
+      console.error(err);
+      continue; // 单个文件读不出来不拖垮同批其余文件
+    }
+    const comma = dataUrl.indexOf(",");
+    if (comma < 0) continue;
+    pendingFiles.push({
+      name: file.name || t("chat.fileFallback"),
+      mediaType: file.type || "",
+      size: file.size,
+      dataBase64: dataUrl.slice(comma + 1),
+      url: URL.createObjectURL(file),
+    });
+  }
+  renderPendingFiles();
+}
+
+// 读取是异步的，发送必须排在所有已选附件之后，否则一次多选时先点发送只会
+// 带走已经读完的那几个，剩下的落进下一条消息。
 function queueImageFiles(files) {
   imageReadPromise = imageReadPromise.then(() => addImageFiles(files)).catch((err) => {
     console.error(err);
@@ -1202,10 +1735,66 @@ function queueImageFiles(files) {
   return imageReadPromise;
 }
 
+function queueFileFiles(files) {
+  fileReadPromise = fileReadPromise.then(() => addRegularFiles(files)).catch((err) => {
+    console.error(err);
+  });
+  return fileReadPromise;
+}
+
+// 收进来的附件按类型分流：图片走图片校验（只收 PNG/JPEG/GIF），其余都当普通文件。
+function queueIncomingFiles(files) {
+  const list = [...files];
+  if (!list.length) return;
+  const images = list.filter((f) => (f.type || "").startsWith("image/"));
+  const docs = list.filter((f) => !(f.type || "").startsWith("image/"));
+  if (images.length) queueImageFiles(images);
+  if (docs.length) queueFileFiles(docs);
+}
+
 attachBtn.addEventListener("click", () => imageInput.click());
 imageInput.addEventListener("change", () => {
-  queueImageFiles([...imageInput.files]);
+  queueIncomingFiles(imageInput.files);
   imageInput.value = "";
+});
+
+// 粘贴截图：剪贴板里带文件（图片）时才拦截，普通文本粘贴不受影响。
+inputEl.addEventListener("paste", (e) => {
+  const dt = e.clipboardData;
+  if (!dt || !dt.files || dt.files.length === 0) return;
+  e.preventDefault();
+  queueIncomingFiles(dt.files);
+});
+
+// 拖拽文件到聊天区：整块聊天区接收，输入卡片高亮提示。
+const chatDropArea = $(".chat");
+const composerDropBox = $(".composer-box");
+let dragDepth = 0;
+function hasDraggedFiles(e) {
+  return !!(e.dataTransfer && [...e.dataTransfer.types].includes("Files"));
+}
+chatDropArea.addEventListener("dragenter", (e) => {
+  if (!hasDraggedFiles(e)) return;
+  e.preventDefault();
+  dragDepth += 1;
+  composerDropBox.classList.add("drag-over");
+});
+chatDropArea.addEventListener("dragover", (e) => {
+  if (!hasDraggedFiles(e)) return;
+  e.preventDefault();
+  e.dataTransfer.dropEffect = "copy";
+});
+chatDropArea.addEventListener("dragleave", (e) => {
+  if (!hasDraggedFiles(e)) return;
+  dragDepth = Math.max(0, dragDepth - 1);
+  if (dragDepth === 0) composerDropBox.classList.remove("drag-over");
+});
+chatDropArea.addEventListener("drop", (e) => {
+  if (!hasDraggedFiles(e)) return;
+  e.preventDefault();
+  dragDepth = 0;
+  composerDropBox.classList.remove("drag-over");
+  queueIncomingFiles(e.dataTransfer.files);
 });
 
 async function sendMessage() {
@@ -1216,30 +1805,49 @@ async function sendMessage() {
   let target = currentSession;
   try {
     await imageReadPromise;
+    await fileReadPromise;
     await sendMessageNow(target);
   } finally {
     sending = false;
   }
 }
 
-async function sendMessageNow(targetSession) {
-  const text = inputEl.value.trim();
-  const images = pendingImages.slice();
-  if ((!text && images.length === 0) || busy) return;
-  if (text.startsWith("/") && images.length === 0) {
+async function sendMessageNow(targetSession, retry = null) {
+  const text = retry ? retry.text : inputEl.value.trim();
+  const images = retry ? retry.images : pendingImages.slice();
+  const files = retry ? retry.files : pendingFiles.slice();
+  if ((!text && images.length === 0 && files.length === 0) || busy) return;
+  if (!retry && text.startsWith("/") && images.length === 0 && files.length === 0) {
     await handleCommand(text);
     return;
   }
-  let target = targetSession;
+  let target = targetSession || (retry && retry.sessionId) || "";
   if (!target) target = await newSession();
 
   chatAbort = new AbortController();
   setSending(true);
-  inputEl.value = "";
-  autoGrow();
-  addBubble("user", text, images.map((img) => img.dataUrl));
-  pendingImages = [];
-  renderPendingImages();
+  if (!retry) {
+    // 已经翻篇的报错不再允许重试：旧错误块留着文字，撤掉按钮，避免把旧输入
+    // 又插进已经继续进行的对话里。
+    for (const old of messagesEl.querySelectorAll(".msg-retry")) old.remove();
+    inputEl.value = "";
+    autoGrow();
+    addBubble("user", text, images.map((img) => img.dataUrl),
+      files.map((f) => ({ name: f.name, size: f.size, url: f.url })));
+    scrollBottom();
+    pendingImages = [];
+    pendingFiles = [];
+    renderPendingImages();
+    renderPendingFiles();
+  }
+
+  // 记下本轮开始前消息区里已有的节点：失败后重试时只撤掉这一轮留下的残缺
+  // 输出（半截回复、思考块、工具块等），不影响之后新发的消息。
+  const nodesBeforeTurn = new Set(messagesEl.children);
+  let failedTurnNodes = [];
+  const markFailedTurn = () => {
+    failedTurnNodes = [...messagesEl.children].filter((n) => !nodesBeforeTurn.has(n));
+  };
 
   let aborted = false; // 用户点了停止，结束后按落盘内容重载历史
 
@@ -1262,6 +1870,13 @@ async function sendMessageNow(targetSession) {
     if (thinkingBlock) thinkingBlock.open = false;
     thinkingBlock = null;
   };
+  // 重试：先撤掉这一轮失败的残缺输出，再原样重发一次。失败那一轮的输入
+  // 已经在屏幕上，不再重复插用户气泡。
+  const retryFailedTurn = () => {
+    for (const n of failedTurnNodes) n.remove();
+    failedTurnNodes = [];
+    sendMessageNow(target, { sessionId: target, text, images, files });
+  };
 
   try {
     const res = await fetch("/api/chat", {
@@ -1273,6 +1888,8 @@ async function sendMessageNow(targetSession) {
         session_id: target,
         message: text,
         images: images.map((img) => ({ media_type: img.mediaType, data: img.dataBase64 })),
+        files: files.map((f) => ({ name: f.name, media_type: f.mediaType || "", data: f.dataBase64 })),
+        retry: !!retry,
         debug_prompt: !!filters.prompt,
       }),
       signal: chatAbort.signal,
@@ -1290,7 +1907,7 @@ async function sendMessageNow(targetSession) {
       } else if (ev.type === "thinking") {
         if (!thinkingBlock) thinkingBlock = addThinkingBlock("", true);
         thinkingBlock.querySelector(".thinking-content").textContent += ev.content || "";
-        scrollBottom();
+        followBottom();
       } else if (ev.type === "delta") {
         sawText = true;
         if (thinkingBlock) thinkingBlock.open = false; // 正文开始，折叠思考
@@ -1299,8 +1916,11 @@ async function sendMessageNow(targetSession) {
           assistantBubble.classList.add("streaming");
         }
         assistantRaw += ev.content || "";
+        assistantBubble._rawText = assistantRaw;
+        const acts = assistantBubble.parentElement && assistantBubble.parentElement.querySelector(".msg-actions");
+        if (acts) acts.classList.remove("hidden");
         renderMarkdown(assistantBubble, assistantRaw);
-        scrollBottom();
+        followBottom();
       } else if (ev.type === "tool_start") {
         finishBubble();   // 工具前的文本气泡定稿
         finishThinking(); // 本轮思考结束，下一轮会新建
@@ -1341,11 +1961,11 @@ async function sendMessageNow(targetSession) {
         cc.className = "thinking-content";
         compactBlock.appendChild(cc);
         messagesEl.appendChild(compactBlock);
-        scrollBottom();
+        followBottom();
       } else if (ev.type === "compact_delta") {
         if (compactBlock) {
           compactBlock.querySelector(".thinking-content").textContent += ev.content || "";
-          scrollBottom();
+          followBottom();
         }
       } else if (ev.type === "compact_done") {
         if (ev.error) {
@@ -1357,7 +1977,8 @@ async function sendMessageNow(targetSession) {
         compactBlock = null;
       } else if (ev.type === "error") {
         sawError = true;
-        addError(t("chat.error", { msg: ev.error || t("common.unknownError") }));
+        markFailedTurn();
+        addError(t("chat.error", { msg: ev.error || t("common.unknownError") }), retryFailedTurn);
       } else if (ev.type === "done") {
         finishBubble();
         finishThinking();
@@ -1369,7 +1990,8 @@ async function sendMessageNow(targetSession) {
     if (e.name === "AbortError") {
       aborted = true; // 中断 SSE 即取消服务端本轮 ctx，生成随之终止
     } else {
-      addError(t("chat.requestFailed", { msg: e.message }));
+      markFailedTurn();
+      addError(t("chat.requestFailed", { msg: e.message }), retryFailedTurn);
     }
   } finally {
     finishBubble();
@@ -1458,6 +2080,7 @@ async function handleCommand(text) {
   inputEl.value = "";
   autoGrow();
   addBubble("user", text);
+  scrollBottom(); // 命令的回执接在输入后面，和普通发送一样把人带回最新内容
   const cmd = text.split(/\s+/)[0].toLowerCase();
   if (cmd === "/status") {
     await runStatus();
@@ -1603,7 +2226,7 @@ async function runCompact() {
   contentEl.className = "thinking-content";
   block.appendChild(contentEl);
   messagesEl.appendChild(block);
-  scrollBottom();
+  followBottom();
 
   try {
     const res = await fetch(`/api/sessions/${currentSession}/compact`, { method: "POST" });
@@ -1615,7 +2238,7 @@ async function runCompact() {
     for await (const ev of sseEvents(res.body)) {
       if (ev.type === "delta") {
         contentEl.textContent += ev.content || "";
-        scrollBottom();
+        followBottom();
       } else if (ev.type === "error") {
         failed = true;
         addError(t("compact.failed", { msg: ev.error || t("common.unknownError") }));
@@ -2870,7 +3493,9 @@ $("#btn-settings-back").addEventListener("click", closeSettings);
 document.addEventListener("keydown", (e) => {
   if (e.key !== "Escape") return;
   // 弹窗盖在设置页之上，Esc 先关最上层的弹窗
-  if (!presetModal.classList.contains("hidden")) closePresetModal();
+  if (!renameModal.classList.contains("hidden")) closeRenameModal();
+  else if (!confirmModal.classList.contains("hidden")) settleConfirm(false);
+  else if (!presetModal.classList.contains("hidden")) closePresetModal();
   else if (!providerModal.classList.contains("hidden")) closeProviderModal();
   else if (!modelModal.classList.contains("hidden")) closeModelModal();
   else if (!actionModal.classList.contains("hidden")) closePluginAction();
@@ -4925,7 +5550,7 @@ function syncComposerHeight() {
   // 消息区为滚动条预留的宽度，输入框要让出同样一段才能与上方内容对齐。
   // 各系统与缩放比例下取值不同，只能实测
   chatEl.style.setProperty("--scrollbar-w", messagesEl.offsetWidth - messagesEl.clientWidth + "px");
-  if (stuck) scrollBottom();
+  if (stuck) followBottom();
 }
 
 // 输入时同步调用而不是只靠观察器：观察器要等到下一帧才回调，

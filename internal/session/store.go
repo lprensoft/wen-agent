@@ -2,6 +2,7 @@ package session
 
 import (
 	"bufio"
+	"bytes"
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
@@ -16,6 +17,7 @@ import (
 	"time"
 
 	"wen/internal/atomicfile"
+	"wen/internal/llm"
 	"wen/internal/privatefs"
 )
 
@@ -360,6 +362,15 @@ func (s *Store) PutFile(id, name string, data []byte) (string, error) {
 	return stored, nil
 }
 
+// ReadFile 读取会话里一份普通文件的原始字节。
+func (s *Store) ReadFile(id, name string) ([]byte, error) {
+	p, err := s.FilePath(id, name)
+	if err != nil {
+		return nil, err
+	}
+	return os.ReadFile(p)
+}
+
 // FilePath 返回会话文件的绝对落盘路径。名字只允许 PutFile 生成的形式。
 func (s *Store) FilePath(id, name string) (string, error) {
 	if _, err := s.path(id); err != nil {
@@ -414,6 +425,82 @@ func (s *Store) SetCreatedBy(id, origin string) error {
 			m.CreatedBy = origin
 		}
 	})
+}
+
+// SetPinned 设置或取消会话置顶。只记界面的整理状态，不参与「最近活跃」排序。
+func (s *Store) SetPinned(id string, pinned bool) error {
+	return s.updateMeta(id, func(m *Meta) {
+		if pinned {
+			now := time.Now()
+			m.PinnedAt = &now
+		} else {
+			m.PinnedAt = nil
+		}
+	})
+}
+
+// SetArchived 设置或取消会话归档。归档只在侧栏默认隐藏，不删除任何内容。
+func (s *Store) SetArchived(id string, archived bool) error {
+	return s.updateMeta(id, func(m *Meta) {
+		if archived {
+			now := time.Now()
+			m.ArchivedAt = &now
+		} else {
+			m.ArchivedAt = nil
+		}
+	})
+}
+
+// DropTrailingUserMessage 删掉会话末尾恰好匹配给定用户输入的那条消息：正文、
+// 图片数与文件数都一致，且它是最后一条有效消息。不匹配时什么都不做。读改写
+// 在同一把会话锁内完成，避免与并发追加竞争时覆盖别的消息。
+func (s *Store) DropTrailingUserMessage(id, text string, imageCount, fileCount int) error {
+	p, err := s.path(id)
+	if err != nil {
+		return err
+	}
+	l := s.lock(id)
+	l.Lock()
+	defer l.Unlock()
+
+	raw, err := os.ReadFile(p)
+	if err != nil {
+		return err
+	}
+	lines := bytes.Split(raw, []byte("\n"))
+	idx := -1
+	var last StoredMessage
+	for i := len(lines) - 1; i >= 1; i-- {
+		line := bytes.TrimSpace(lines[i])
+		if len(line) == 0 {
+			continue
+		}
+		var m StoredMessage
+		if err := json.Unmarshal(line, &m); err != nil {
+			continue // 与 Get 一样跳过损坏行
+		}
+		idx, last = i, m
+		break
+	}
+	if idx < 0 || last.Role != llm.RoleUser || last.Kind != "" || last.Origin != "" {
+		return nil
+	}
+	if last.Content != text || len(last.Images) != imageCount || len(last.Files) != fileCount {
+		return nil
+	}
+	out := make([][]byte, 0, len(lines)-1)
+	out = append(out, lines[:idx]...)
+	out = append(out, lines[idx+1:]...)
+	data := bytes.Join(out, []byte("\n"))
+	if len(data) > 0 && data[len(data)-1] != '\n' {
+		data = append(data, '\n')
+	}
+	tmp := p + ".tmp"
+	if err := os.WriteFile(tmp, data, 0o600); err != nil {
+		return err
+	}
+	_ = os.Chmod(tmp, 0o600)
+	return atomicfile.Rename(tmp, p)
 }
 
 // SetTitleTagged 更新标题并记下它所属的可见域标签。

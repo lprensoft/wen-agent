@@ -218,6 +218,7 @@ body {
 .theme-seg[data-active="dark"] .theme-seg-thumb { transform: translateX(56px); }
 
 .session-item {
+  position: relative;
   padding: 9px 10px;
   border-radius: 8px;
   cursor: pointer;
@@ -250,13 +251,75 @@ body {
   color: var(--text-dim);
 }
 
-.session-item .btn-del {
-  border: none; background: none; cursor: pointer;
-  color: var(--text-dim); font-size: 13px; padding: 2px 4px;
-  border-radius: 4px; visibility: hidden;
+/* 会话整理操作：悬停或键盘聚焦时浮在右侧，平时不占标题的宽度 */
+.session-item .session-actions {
+  position: absolute;
+  right: 6px;
+  top: 50%;
+  transform: translateY(-50%);
+  display: flex;
+  align-items: center;
+  gap: 1px;
+  padding-left: 14px;
+  background: linear-gradient(90deg, transparent, var(--bg) 18%);
+  border-radius: 6px;
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 0.12s;
 }
-.session-item:hover .btn-del { visibility: visible; }
-.session-item .btn-del:hover { color: var(--danger); background: var(--danger-bg); }
+.session-item.active .session-actions { background: linear-gradient(90deg, transparent, var(--active-bg) 18%); }
+.session-item:hover .session-actions,
+.session-item:focus-within .session-actions { opacity: 1; pointer-events: auto; }
+.session-item .session-act {
+  border: none; background: none; cursor: pointer;
+  color: var(--text-dim); padding: 3px 4px; border-radius: 4px;
+  display: inline-flex; align-items: center; justify-content: center;
+}
+.session-item .session-act svg { width: 13px; height: 13px; }
+.session-item .session-act:hover { color: var(--text); background: var(--bg); }
+.session-item .session-act.danger:hover { color: var(--danger); background: var(--danger-bg); }
+.session-item .session-pin { flex: 0 0 auto; display: inline-flex; color: var(--accent); opacity: 0.75; }
+.session-item .session-pin svg { width: 12px; height: 12px; }
+.session-item.archived { opacity: 0.62; }
+.session-item.archived:hover { opacity: 1; }
+.session-empty { padding: 14px 10px; font-size: 12px; color: var(--text-dim); text-align: center; }
+
+/* 会话搜索与归档开关：搜索框常驻，归档按钮只在有归档会话（或已展开）时出现 */
+.session-tools {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 8px 12px 4px;
+}
+.session-search {
+  width: 100%;
+  box-sizing: border-box;
+  border: 1px solid var(--border);
+  background: var(--bg);
+  color: var(--text);
+  border-radius: 8px;
+  padding: 6px 9px;
+  font: inherit;
+  font-size: 12.5px;
+  outline: none;
+}
+.session-search:focus { border-color: var(--accent); }
+.btn-archived {
+  align-self: flex-start;
+  padding: 3px 8px;
+  font-size: 11.5px;
+  border-radius: 999px;
+}
+.btn-archived.active { color: var(--accent); border-color: var(--accent); background: var(--active-bg); }
+.btn-archived.hidden { display: none; }
+.sidebar-cleanup {
+  margin: 0 12px 8px;
+  padding: 5px 8px;
+  font-size: 11.5px;
+  color: var(--text-dim);
+  justify-content: center;
+}
+.sidebar-cleanup.hidden { display: none; }
 
 /* 未读：机器自发的一轮也会在这里亮起来。标题提一档，右边留一个小点。 */
 .session-item.unread .title { color: var(--text); font-weight: 600; }
@@ -332,7 +395,7 @@ body {
 
 .msg { display: flex; flex-direction: column; max-width: 85%; }
 .msg.user { align-self: flex-end; align-items: flex-end; }
-.msg.assistant { align-self: flex-start; align-items: flex-start; }
+.msg.assistant { align-self: flex-start; align-items: flex-start; position: relative; }
 
 .bubble {
   padding: 10px 14px;
@@ -385,6 +448,26 @@ body {
   padding: 0;
   color: inherit;
 }
+
+/* 代码块右上角的复制按钮：包装一层定位容器，不随代码横向滚动跑掉 */
+.code-wrap { position: relative; margin: 8px 0; }
+.code-wrap pre { margin: 0; }
+.code-wrap .code-copy {
+  position: absolute;
+  top: 6px;
+  right: 6px;
+  border: 1px solid rgba(255, 255, 255, 0.2);
+  background: rgba(255, 255, 255, 0.1);
+  color: var(--pre-text);
+  border-radius: 5px;
+  padding: 2px 7px;
+  font: inherit;
+  font-size: 11px;
+  line-height: 1.4;
+  cursor: pointer;
+  opacity: 0.75;
+}
+.code-wrap .code-copy:hover, .code-wrap .code-copy:focus-visible { opacity: 1; background: rgba(255, 255, 255, 0.2); }
 
 .md-body ul, .md-body ol { margin: 4px 0 8px; padding-left: 22px; }
 .md-body li { margin: 2px 0; }
@@ -547,6 +630,48 @@ body {
   font-size: 13px;
   white-space: pre-wrap;
 }
+.msg-error .msg-retry { margin-left: 10px; padding: 2px 10px; font-size: 12px; vertical-align: middle; }
+
+/* 助手消息右上角的复制按钮：悬停或键盘聚焦时浮出，不占消息之间的间距 */
+.msg-actions {
+  position: absolute;
+  top: 4px;
+  right: 4px;
+  display: flex;
+  gap: 6px;
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 0.12s;
+}
+.msg:hover .msg-actions,
+.msg:focus-within .msg-actions { opacity: 1; pointer-events: auto; }
+.msg-actions.hidden { display: none; }
+.msg-action {
+  border: 1px solid var(--border); background: var(--bg); cursor: pointer;
+  color: var(--text-dim); font: inherit; font-size: 11px;
+  padding: 1px 6px; border-radius: 5px;
+}
+.msg-action:hover { color: var(--text); background: var(--active-bg); }
+
+/* 上翻阅读时的新内容提示：浮在输入卡片上方 */
+.scroll-latest {
+  position: absolute;
+  left: 50%;
+  bottom: calc(var(--composer-h) + 14px);
+  transform: translateX(-50%);
+  z-index: 6;
+  border: 1px solid var(--border);
+  background: var(--panel);
+  color: var(--accent);
+  border-radius: 999px;
+  padding: 5px 12px;
+  font: inherit;
+  font-size: 12.5px;
+  cursor: pointer;
+  box-shadow: 0 4px 14px rgba(0, 0, 0, 0.14);
+}
+.scroll-latest:hover { background: var(--active-bg); }
+.scroll-latest.hidden { display: none; }
 
 /* 操作确认块。这一轮对话正阻塞在这里等回答，所以它要显眼、要压住视线，
    而且不设默认动作——两个按钮都得点出来。 */
@@ -648,6 +773,10 @@ body {
 }
 [data-theme="dark"] .composer-box { box-shadow: 0 6px 24px rgba(0, 0, 0, 0.4); }
 .composer-box:focus-within { border-color: var(--accent); }
+.composer-box.drag-over {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 2px var(--active-bg), 0 6px 24px rgba(0, 0, 0, 0.1);
+}
 
 /* 底部工具条：左侧筛选与模型切换，右侧圆形收发按钮 */
 .composer-bar { display: flex; align-items: center; gap: 8px; }
@@ -1356,6 +1485,7 @@ body {
   border-bottom: 1px solid var(--border);
 }
 .modal-title { font-size: 14px; font-weight: 600; }
+.confirm-message { margin: 0; font-size: 13px; line-height: 1.6; white-space: pre-wrap; }
 .modal-body { padding: 14px; overflow-y: auto; display: flex; flex-direction: column; gap: 14px; }
 .modal-foot {
   display: flex;
@@ -1541,6 +1671,7 @@ body {
   gap: 8px;
   padding: 10px 12px 0;
 }
+.pending-images.hidden { display: none; }
 .pending-image { position: relative; }
 .pending-image img {
   width: 64px;
@@ -1606,6 +1737,36 @@ body.viewing-image { overflow: hidden; }
   border-radius: 10px;
   background: rgba(128,128,128,.08);
 }
+.chat-file-link { cursor: pointer; color: inherit; text-decoration: none; }
+.chat-file-link:hover { border-color: var(--accent); background: var(--active-bg); }
+
+/* 待发送的普通文件：输入卡片上方的文件名小标签 */
+.pending-files { display: flex; flex-wrap: wrap; gap: 6px; padding: 10px 12px 0; }
+.pending-files.hidden { display: none; }
+.pending-file {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  max-width: 100%;
+  padding: 4px 6px 4px 10px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--bg);
+  font-size: 12px;
+}
+.pending-file-name { max-width: 220px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.pending-file-size { color: var(--text-dim); font-size: 11px; white-space: nowrap; }
+.pending-file button {
+  border: none;
+  background: none;
+  cursor: pointer;
+  color: var(--text-dim);
+  padding: 0 4px;
+  font-size: 14px;
+  line-height: 1;
+  border-radius: 4px;
+}
+.pending-file button:hover { color: var(--danger); background: var(--danger-bg); }
 .chat-file-name {
   font-weight: 600;
   overflow-wrap: anywhere;

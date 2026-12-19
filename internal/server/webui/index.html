@@ -29,7 +29,15 @@
           <button id="btn-new" class="btn-primary" data-i18n="session.new" data-i18n-title="session.newTitle"></button>
         </div>
       </div>
+      <div class="session-tools">
+        <input id="session-search" class="session-search" type="search" data-i18n-placeholder="session.search" data-i18n-aria-label="session.search" autocomplete="off">
+        <button id="btn-archived" class="btn-ghost btn-archived hidden" type="button" data-i18n-title="session.archivedToggle">
+          <span data-i18n="session.archived"></span>
+          <span id="archived-count"></span>
+        </button>
+      </div>
       <ul id="session-list" class="session-list"></ul>
+      <button id="btn-cleanup-bg" class="btn-ghost sidebar-cleanup hidden" type="button"></button>
       <div class="sidebar-footer">
         <div class="footer-left">
           <button id="btn-settings" class="btn-icon btn-square" data-i18n-title="settings.open">
@@ -60,13 +68,15 @@
       <div id="messages" class="messages">
         <div class="empty-hint" id="empty-hint" data-i18n="chat.empty"></div>
       </div>
+      <button id="scroll-latest" class="scroll-latest hidden" type="button" data-i18n="chat.newContent"></button>
       <form id="chat-form" class="composer">
         <div class="composer-box">
           <div id="cmd-menu" class="cmd-menu hidden"></div>
           <div id="pending-images" class="pending-images hidden"></div>
+          <div id="pending-files" class="pending-files hidden"></div>
           <textarea id="input" rows="1" data-i18n-placeholder="chat.placeholder"></textarea>
           <div class="composer-bar">
-            <input id="image-input" type="file" accept="image/png,image/jpeg,image/gif" multiple hidden>
+            <input id="image-input" type="file" multiple hidden>
             <button type="button" id="btn-attach" class="chip chip-icon" data-i18n-title="chat.attachTitle">
               <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21.4 11.6l-8.5 8.5a6 6 0 0 1-8.5-8.5l8.5-8.5a4 4 0 0 1 5.7 5.7l-8.6 8.5a2 2 0 0 1-2.8-2.8l7.8-7.8"/></svg>
             </button>
@@ -374,6 +384,45 @@
         <span class="modal-foot-gap"></span>
         <button id="btn-model-cancel" class="btn-ghost" type="button" data-i18n="common.cancel"></button>
         <button id="btn-model-save" class="btn-primary" type="button" data-i18n="common.save"></button>
+      </div>
+    </div>
+  </div>
+
+  <div id="rename-modal" class="modal-overlay hidden">
+    <div class="modal" role="dialog" aria-modal="true" aria-labelledby="rename-modal-title">
+      <div class="modal-head">
+        <span class="modal-title" id="rename-modal-title" data-i18n="session.renameTitle"></span>
+        <button id="btn-rename-close" class="btn-icon btn-square" type="button" data-i18n-title="common.close">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
+        </button>
+      </div>
+      <form id="rename-form" class="modal-body">
+        <div class="field">
+          <label class="field-label" for="rename-input" data-i18n="session.renameLabel"></label>
+          <input id="rename-input" type="text" maxlength="80" autocomplete="off">
+        </div>
+      </form>
+      <div id="rename-error" class="modal-error hidden"></div>
+      <div class="modal-foot">
+        <span class="modal-foot-gap"></span>
+        <button id="btn-rename-cancel" class="btn-ghost" type="button" data-i18n="common.cancel"></button>
+        <button id="btn-rename-save" class="btn-primary" type="submit" form="rename-form" data-i18n="common.save"></button>
+      </div>
+    </div>
+  </div>
+
+  <div id="confirm-modal" class="modal-overlay hidden">
+    <div class="modal" role="alertdialog" aria-modal="true" aria-labelledby="confirm-title" aria-describedby="confirm-message">
+      <div class="modal-head">
+        <span class="modal-title" id="confirm-title"></span>
+      </div>
+      <div class="modal-body">
+        <p id="confirm-message" class="confirm-message"></p>
+      </div>
+      <div class="modal-foot">
+        <span class="modal-foot-gap"></span>
+        <button id="btn-confirm-cancel" class="btn-ghost" type="button" data-i18n="common.cancel"></button>
+        <button id="btn-confirm-ok" class="btn-danger" type="button"></button>
       </div>
     </div>
   </div>

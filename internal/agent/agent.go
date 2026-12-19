@@ -409,10 +409,16 @@ func (a *Agent) Run(ctx context.Context, sessionID, userInput string, emit func(
 // RunWithImages 与 Run 相同，但本轮用户消息额外携带图片。图片会先写进会话
 // 附件目录，消息里只保存文件引用；后续轮次由 run 按需读回。
 func (a *Agent) RunWithImages(ctx context.Context, sessionID, userInput string, images []llm.ImagePart, emit func(Event)) {
+	a.RunWithMedia(ctx, sessionID, userInput, images, nil, emit)
+}
+
+// RunWithMedia 与 Run 相同，本轮用户消息可同时携带图片与普通文件。文件与图片
+// 一样先落盘、消息里只留引用，正文里由 run 留一行路径说明。
+func (a *Agent) RunWithMedia(ctx context.Context, sessionID, userInput string, images []llm.ImagePart, files []llm.FilePart, emit func(Event)) {
 	l := a.turnLock(sessionID)
 	l.Lock()
 	defer a.unlockTurn(ctx, l, sessionID)
-	if _, err := a.run(ctx, sessionID, userInput, images, nil, emit); err != nil {
+	if _, err := a.run(ctx, sessionID, userInput, images, files, emit); err != nil {
 		emit(Event{Type: EventError, Error: err.Error()})
 		return
 	}
