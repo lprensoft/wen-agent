@@ -778,6 +778,7 @@ async function deleteSessionMeta(id) {
   }
   forgetRead(id);
   sessionTitles.delete(id);
+  releaseFailedDraft(id);
   loadSessions();
 }
 
@@ -821,6 +822,7 @@ async function cleanupBackgroundSessions() {
     }
     forgetRead(id);
     sessionTitles.delete(id);
+    releaseFailedDraft(id);
   }
   if (failed) addSysBlock(t("session.cleanupFailed", { n: failed }));
   await loadSessions();
@@ -1508,7 +1510,10 @@ function renderFailedDraft() {
   const existing = messagesEl.querySelector(".draft-recovery");
   if (existing) existing.remove();
   if (!currentSession) return;
-  const draft = failedDrafts.get(currentSession);
+  // 按钮归属创建时的会话与那条草稿：selectSession 在请求返回前就改掉了
+  // currentSession，旧按钮必须核对身份，不能去操作新会话的草稿。
+  const sid = currentSession;
+  const draft = failedDrafts.get(sid);
   if (!draft) return;
   hideHint();
   const div = document.createElement("div");
@@ -1518,9 +1523,17 @@ function renderFailedDraft() {
   restore.type = "button";
   restore.className = "btn-ghost msg-restore";
   restore.textContent = t("chat.restoreDraft");
-  restore.addEventListener("click", () => {
+  restore.addEventListener("click", async () => {
     if (busy || sending) return;
-    restoreFailedDraft(currentSession, draft);
+    restore.disabled = true;
+    // 还在读取的附件落地后再算合并上限，否则读取完成后追加会突破限制。
+    await settleAttachmentReads();
+    if (busy || sending || currentSession !== sid || failedDrafts.get(sid) !== draft) {
+      restore.disabled = false;
+      return;
+    }
+    restoreFailedDraft(sid, draft);
+    if (failedDrafts.get(sid) === draft) restore.disabled = false;
   });
   const discard = document.createElement("button");
   discard.type = "button";
@@ -1528,7 +1541,8 @@ function renderFailedDraft() {
   discard.textContent = t("chat.discardDraft");
   discard.addEventListener("click", () => {
     if (busy || sending) return;
-    clearFailedDraft(currentSession);
+    if (currentSession !== sid || failedDrafts.get(sid) !== draft) return;
+    releaseFailedDraft(sid);
   });
   div.append(restore, discard);
   messagesEl.appendChild(div);
@@ -1546,16 +1560,43 @@ function saveFailedDraft(sessionId, draft) {
   if (currentSession === sessionId) renderFailedDraft();
 }
 
+// 只从内存里忘掉草稿（恢复成功或测试用），不释放附件 URL：文件对象会被
+// 待发送列表继续使用。
 function clearFailedDraft(sessionId) {
   if (!sessionId || !failedDrafts.has(sessionId)) return;
   failedDrafts.delete(sessionId);
   if (currentSession === sessionId) renderFailedDraft();
 }
 
+// 放弃草稿或会话被删除时调用：除了丢掉 Base64 数据，也释放草稿附件创建的
+// Blob URL，避免大附件留在内存里直到页面刷新。
+function releaseFailedDraft(sessionId) {
+  const draft = failedDrafts.get(sessionId);
+  if (!draft) return;
+  failedDrafts.delete(sessionId);
+  for (const f of draft.files || []) {
+    if (f.url) URL.revokeObjectURL(f.url);
+  }
+  if (currentSession === sessionId) renderFailedDraft();
+}
+
+// 等待当前排队的附件读取全部落地；等待期间又排入新读取就继续等，确保草稿
+// 恢复时的合并上限校验看到最终数量。
+async function settleAttachmentReads() {
+  let img = imageReadPromise;
+  let file = fileReadPromise;
+  await Promise.all([img, file]);
+  while (img !== imageReadPromise || file !== fileReadPromise) {
+    img = imageReadPromise;
+    file = fileReadPromise;
+    await Promise.all([img, file]);
+  }
+}
+
 // 把失败草稿放回输入框与待发送列表。合并后的附件先按与选择附件相同的数量、
 // 总容量上限检查；超限时什么都不改，恢复入口保留并提示用户先移除部分附件。
 function restoreFailedDraft(sessionId, draft) {
-  if (!draft || currentSession !== sessionId) return;
+  if (!draft || currentSession !== sessionId || failedDrafts.get(sessionId) !== draft) return;
   const addImages = (draft.images || []).filter((img) => !pendingImages.includes(img));
   const addFiles = (draft.files || []).filter((f) => !pendingFiles.includes(f));
   const imageBytes = pendingImages.reduce((n, img) => n + img.size, 0) +
@@ -1951,7 +1992,7 @@ async function sendMessageNow(targetSession, retry = null) {
   let target = targetSession || (retrying && retry.sessionId) || "";
   if (!target) target = await newSession();
   // 这个会话重新发送了：上一次失败留下的草稿作废，恢复入口一并撤掉。
-  clearFailedDraft(target);
+  releaseFailedDraft(target);
 
   chatAbort = new AbortController();
   setSending(true);
