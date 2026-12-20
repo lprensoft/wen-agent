@@ -285,8 +285,11 @@ function makeCtx(names) {
     sessionSelectSeq: 0,
     deletedSessions: new Set(),
     renderedFp: "",
+    fpEpoch: 0,
+    forceSyncActive: 0,
     syncDirty: false,
     promptTurnId: 0,
+    promptUserAnchor: "",
     followStick: true,
     inputEl: {
       value: "",
@@ -444,6 +447,9 @@ async function makeComboCtx(realDraft = false) {
     sending: false,
     flowEpoch: 0,
     promptTurnId: 0,
+    promptUserAnchor: "",
+    fpEpoch: 0,
+    forceSyncActive: 0,
     syncDirty: false,
     pendingSelectId: null,
     sessionSelectSeq: 0,
@@ -542,7 +548,8 @@ async function makeComboCtx(realDraft = false) {
   };
   state.setToolDetail = () => {};
   state.addConfirmBlock = () => ({ el: doc.createElement("div"), settle() {} });
-  state.addBubble = (role, text, images) => {
+  state.addBubble = (role, text, images, files) => {
+    state.hideHint();
     const wrap = doc.createElement("div");
     wrap.className = "msg " + role;
     const bubble = doc.createElement("div");
@@ -554,6 +561,14 @@ async function makeComboCtx(realDraft = false) {
       img.className = "chat-image";
       img.src = src;
       bubble.appendChild(img);
+    }
+    for (const f of files || []) {
+      const card = doc.createElement("div");
+      card.className = "chat-file";
+      card.textContent = f.name || "";
+      if (f.url) card.dataset.url = f.url;
+      if (f.stored) card.dataset.stored = f.stored;
+      bubble.appendChild(card);
     }
     wrap.appendChild(bubble);
     if (role === "assistant") {
@@ -1721,6 +1736,421 @@ test("P3 空历史放弃/清除失败草稿后恢复空态提示且不误清并�
   assert.equal(c.state.messagesEl.querySelectorAll(".session-notice").length, 1, "放弃草稿不得误清会话提示");
   c.run('clearSessionNotice("s1")');
   assert.equal(c.state.messagesEl.querySelectorAll(".empty-hint").length, 1, "提示也清掉后恢复空态提示");
+});
+
+test("P2 未落盘重试成功后补回用户气泡与附件且不靠 refreshFp 漏显", async () => {
+  const { state, calls, run } = await makeComboCtx();
+  state.currentSession = "s1";
+  state.sessionEpoch = 2;
+  state.renderedFp = "0|";
+  state.inputEl.value = "hello";
+  state.pendingImages = [{
+    dataUrl: "data:image/png;base64,AAA",
+    mediaType: "image/png",
+    dataBase64: "AAA",
+    size: 3,
+  }];
+  state.pendingFiles = [{
+    name: "note.txt",
+    size: 5,
+    url: "blob:note",
+    mediaType: "text/plain",
+    dataBase64: "aGVsbG8=",
+  }];
+  state.sseQueue.push([{ type: "error", retryable: true, error: "boom-empty", retry_of: "" }]);
+
+  // 第一次发送：可重试错误且 retry_of 为空（原用户消息未落盘）。
+  const sendP = run('sendMessageNow("s1")');
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].url, "/api/chat");
+  // 发送期间轮询被跳过，收尾强制重绘会清掉未落盘的用户气泡。
+  await run("syncCurrentSession()");
+  assert.equal(state.syncDirty, true);
+  calls[0].deferred.resolve(okJson({ messages: [] }));
+  await until(() => calls.length >= 2);
+  assert.equal(calls[1].url, "/api/sessions/s1");
+  calls[1].deferred.resolve(okJson({ messages: [], updated_at: "" }));
+  await sendP;
+
+  assert.equal(state.syncDirty, false);
+  assert.equal(state.messagesEl.querySelectorAll(".msg.user").length, 0, "强制重绘清掉未落盘的用户气泡");
+  assert.equal(state.messagesEl.querySelectorAll(".msg-retry").length, 1);
+  assert.equal(state.releasedFileURLs.length, 0, "重发成功前不得释放附件 URL");
+
+  // 点击重试走真实 sendMessageNow：runSend 桩负责发送态并调用真实 sendMessageNow。
+  state.sseQueue.push([{ type: "delta", content: "重试回复" }, { type: "done" }]);
+  state.runSendPromises = [];
+  const sendMessageNow = run("sendMessageNow");
+  state.__testRunSend = async (target, retry, waitPending) => {
+    state.runSendCalls.push({ target, retry, waitPending });
+    state.sending = true;
+    state.activeSendSession = target || (retry && retry.sessionId) || "";
+    const p = (async () => {
+      try {
+        await sendMessageNow(target, retry);
+      } finally {
+        state.activeSendSession = "";
+        state.sending = false;
+      }
+    })();
+    state.runSendPromises.push(p);
+    return p;
+  };
+  run("runSend = __testRunSend");
+
+  state.messagesEl.querySelectorAll(".msg-retry")[0].click();
+  assert.equal(calls.length, 3, "点击重试应发起真实发送请求");
+  assert.equal(calls[2].url, "/api/chat");
+  const retryBody = JSON.parse(calls[2].opts.body);
+  assert.equal(retryBody.message, "hello");
+  assert.equal(retryBody.retry_of, undefined, "retry_of 为空按原内容重发");
+  let users = state.messagesEl.querySelectorAll(".msg.user");
+  assert.equal(users.length, 1, "原用户气泡缺失时重试必须补挂且不重复");
+  assert.equal(domText(users[0]).includes("hello"), true);
+  assert.equal(domText(users[0]).includes("note.txt"), true);
+  assert.equal(users[0].querySelectorAll(".chat-image").length, 1, "用户图片随重试气泡补回");
+  const fileCards = users[0].querySelectorAll(".chat-file");
+  assert.equal(fileCards.length, 1, "附件卡片随重试气泡补回");
+  assert.equal(fileCards[0].dataset.url, "blob:note");
+  assert.equal(state.releasedFileURLs.includes("blob:note"), false, "重发时附件 URL 仍有效");
+  assert.equal(state.messagesEl.querySelectorAll(".msg-retry").length, 0);
+
+  // 重试成功，走 refreshFp 对齐含用户消息的新指纹。
+  calls[2].deferred.resolve(okJson({ messages: [] }));
+  await until(() => calls.length >= 4);
+  assert.equal(calls[3].url, "/api/sessions/s1", "无脏标记时收尾走 refreshFp");
+  const persisted = [
+    {
+      role: "user",
+      content: "hello",
+      ts: "t1",
+      images: [{ name: "pic.png" }],
+      files: [{ name: "note.txt", stored: "stored-note" }],
+    },
+    { role: "assistant", content: "重试回复", ts: "t2" },
+  ];
+  calls[3].deferred.resolve(okJson({ messages: persisted, updated_at: "read-2" }));
+  await state.runSendPromises[0];
+  await flush();
+
+  assert.equal(state.renderedFp, "2|t2", "refreshFp 把含用户消息的新指纹对齐");
+  users = state.messagesEl.querySelectorAll(".msg.user");
+  assert.equal(users.length, 1, "重试成功后不重复插用户气泡");
+  assert.equal(domText(users[0]).includes("hello"), true);
+  assert.equal(users[0].querySelectorAll(".chat-image").length, 1);
+  assert.equal(state.messagesEl.querySelectorAll(".msg.assistant").length, 1);
+  assert.equal(domText(state.messagesEl).includes("重试回复"), true);
+
+  // 指纹相同的后续普通轮询不会让用户消息消失。
+  const poll = run("syncCurrentSession()");
+  assert.equal(calls.length, 5);
+  calls[4].deferred.resolve(okJson({ messages: persisted, updated_at: "read-2" }));
+  await poll;
+  assert.equal(state.messagesEl.querySelectorAll(".msg.user").length, 1);
+  assert.equal(domText(state.messagesEl).includes("重试回复"), true);
+
+  // 强制重绘按服务端历史渲染后仍只有一条用户消息和一条助手回复。
+  const forced = run("syncCurrentSession(true)");
+  assert.equal(calls.length, 6);
+  calls[5].deferred.resolve(okJson({ messages: persisted, updated_at: "read-2" }));
+  await forced;
+  assert.equal(state.messagesEl.querySelectorAll(".msg.user").length, 1);
+  assert.equal(domText(state.messagesEl).includes("重试回复"), true);
+});
+
+test("P2 retry_of 为空且原用户气泡仍在时重试复用不重复插气泡", async () => {
+  const { state, calls, run } = await makeComboCtx();
+  state.currentSession = "s1";
+  state.sessionEpoch = 2;
+  state.renderedFp = "0|";
+  state.inputEl.value = "keep-me";
+  state.sseQueue.push([{ type: "error", retryable: true, error: "boom-retry", retry_of: "" }]);
+
+  const first = run('sendMessageNow("s1")');
+  assert.equal(calls.length, 1);
+  calls[0].deferred.resolve(okJson({ messages: [] }));
+  await until(() => calls.length >= 2);
+  assert.equal(calls[1].url, "/api/sessions/s1");
+  calls[1].deferred.resolve(okJson({ messages: [], updated_at: "" }));
+  await first;
+  await flush();
+  assert.equal(state.messagesEl.querySelectorAll(".msg.user").length, 1, "无脏标记时未落盘用户气泡仍在");
+  const existingUser = state.messagesEl.querySelectorAll(".msg.user")[0];
+
+  state.sseQueue.push([{ type: "delta", content: "ok" }, { type: "done" }]);
+  state.runSendPromises = [];
+  const sendMessageNow = run("sendMessageNow");
+  state.__testRunSend = async (target, retry, waitPending) => {
+    state.runSendCalls.push({ target, retry, waitPending });
+    state.sending = true;
+    const p = (async () => {
+      try {
+        await sendMessageNow(target, retry);
+      } finally {
+        state.sending = false;
+      }
+    })();
+    state.runSendPromises.push(p);
+    return p;
+  };
+  run("runSend = __testRunSend");
+
+  state.messagesEl.querySelectorAll(".msg-retry")[0].click();
+  assert.equal(calls.length, 3);
+  assert.equal(calls[2].url, "/api/chat");
+  assert.equal(state.messagesEl.querySelectorAll(".msg.user").length, 1, "原气泡尚在时重试不得重复插气泡");
+  assert.equal(state.messagesEl.querySelectorAll(".msg.user")[0], existingUser, "复用原用户气泡节点");
+
+  calls[2].deferred.resolve(okJson({ messages: [] }));
+  await until(() => calls.length >= 4);
+  assert.equal(calls[3].url, "/api/sessions/s1");
+  calls[3].deferred.resolve(okJson({
+    messages: [
+      { role: "user", content: "keep-me", ts: "t1" },
+      { role: "assistant", content: "ok", ts: "t2" },
+    ],
+    updated_at: "read-2",
+  }));
+  await state.runSendPromises[0];
+  await flush();
+  assert.equal(state.messagesEl.querySelectorAll(".msg.user").length, 1);
+  assert.equal(domText(state.messagesEl).includes("ok"), true);
+});
+
+test("P2 强制同步失败后迟到的 refreshFp 不得覆盖指纹与已读，后续轮询必须重画", async () => {
+  const { state, calls, run } = await makeSessionCtx();
+  const allMsgs = [
+    { role: "user", content: "一", ts: "t1" },
+    { role: "assistant", content: "二", ts: "t2" },
+    { role: "user", content: "三", ts: "t3" },
+    { role: "user", content: "后台新消息", ts: "t4", tag: "new-domain" },
+  ];
+  state.currentSession = "s1";
+  state.sessionEpoch = 2;
+  state.renderedFp = "3|t3";
+  state.currentDomain = "old-domain";
+
+  // 1) 发送收尾发起 refreshFp（在途）；2) 更早的旧轮询迟到留下 dirty。
+  const oldPoll = run("syncCurrentSession()");
+  assert.equal(calls.length, 1);
+  run("setSending(true)");
+  run("setSending(false)");
+  const refresh = run("refreshFp()");
+  assert.equal(calls.length, 2);
+  calls[0].deferred.resolve(okJson({ messages: allMsgs, updated_at: "read-4" }));
+  await oldPoll;
+  assert.equal(state.syncDirty, true, "迟到的旧轮询必须留下 dirty");
+  assert.equal(state.renderCount, 0);
+  assert.equal(state.markReadCalls.length, 0);
+  assert.equal(state.renderedFp, "3|t3");
+
+  // 3) 下一次普通轮询消费 dirty 强制同步，但请求失败。
+  const poll = run("syncCurrentSession()");
+  assert.equal(calls.length, 3);
+  assert.equal(calls[2].url, "/api/sessions/s1");
+  calls[2].deferred.reject(new Error("offline"));
+  await poll;
+  assert.equal(state.syncDirty, true, "失败强制同步必须恢复待同步标记");
+  assert.equal(state.renderedFp, "", "失败强制同步后指纹必须失效");
+  assert.equal(state.markReadCalls.length, 0);
+  assert.equal(state.currentDomain, "old-domain");
+
+  // 4) 第一步的 refreshFp 此时才返回：不能写回指纹/已读/域，也不得额外制造 dirty。
+  calls[1].deferred.resolve(okJson({ messages: allMsgs, updated_at: "read-4" }));
+  await refresh;
+  assert.equal(state.renderedFp, "", "迟到 refreshFp 不得覆盖失效指纹");
+  assert.equal(state.markReadCalls.length, 0, "迟到 refreshFp 不得提前推进已读");
+  assert.equal(state.currentDomain, "old-domain");
+  assert.equal(state.renderCount, 0);
+  assert.equal(state.syncDirty, true, "迟到 refreshFp 不得改变待同步状态");
+
+  // 5) 后续轮询必须重画后台消息，已读与指纹在完整渲染后才推进。
+  const next = run("syncCurrentSession()");
+  assert.equal(calls.length, 4);
+  calls[3].deferred.resolve(okJson({ messages: allMsgs, updated_at: "read-4" }));
+  await next;
+  assert.equal(state.syncDirty, false);
+  assert.equal(state.renderCount, 1);
+  assert.equal(state.rendered.length, 4);
+  assert.equal(state.renderedFp, "4|t4");
+  assert.equal(state.currentDomain, "new-domain");
+  assert.equal(state.markReadCalls.length, 1);
+  assert.equal(state.markReadCalls[0].mark, "read-4");
+});
+
+test("P2 强制同步成功后更早的在途 refreshFp 不覆盖结果，正常轮询不重复重画", async () => {
+  const { state, calls, run } = await makeSessionCtx();
+  const allMsgs = [
+    { role: "user", content: "一", ts: "t1" },
+    { role: "assistant", content: "二", ts: "t2" },
+    { role: "user", content: "三", ts: "t3" },
+    { role: "user", content: "后台新消息", ts: "t4", tag: "new-domain" },
+  ];
+  const staleMsgs = allMsgs.slice(0, 3);
+  state.currentSession = "s1";
+  state.sessionEpoch = 2;
+  state.flowEpoch = 1;
+  state.renderedFp = "3|t3";
+  state.currentDomain = "old-domain";
+
+  const refresh = run("refreshFp()");
+  assert.equal(calls.length, 1);
+  run("noteSyncDiscarded('s1', 2, 0)");
+  assert.equal(state.syncDirty, true);
+
+  const poll = run("syncCurrentSession()");
+  assert.equal(calls.length, 2);
+  calls[1].deferred.resolve(okJson({ messages: allMsgs, updated_at: "read-4" }));
+  await poll;
+  assert.equal(state.syncDirty, false);
+  assert.equal(state.renderCount, 1);
+  assert.equal(state.renderedFp, "4|t4");
+  assert.equal(state.currentDomain, "new-domain");
+  assert.equal(state.markReadCalls.length, 1);
+  assert.equal(state.markReadCalls[0].mark, "read-4");
+
+  // 更早的 refreshFp 带着旧快照迟到：不得覆盖已渲染的完整历史结果。
+  calls[0].deferred.resolve(okJson({ messages: staleMsgs, updated_at: "read-3" }));
+  await refresh;
+  assert.equal(state.renderedFp, "4|t4");
+  assert.equal(state.currentDomain, "new-domain");
+  assert.equal(state.markReadCalls.length, 1);
+  assert.equal(state.renderCount, 1);
+
+  const next = run("syncCurrentSession()");
+  assert.equal(calls.length, 3);
+  calls[2].deferred.resolve(okJson({ messages: allMsgs, updated_at: "read-4" }));
+  await next;
+  assert.equal(state.renderCount, 1, "指纹相同正常轮询不重复重画");
+  assert.equal(state.renderedFp, "4|t4");
+});
+
+test("P3 调试提示词块锚定本轮 Web 用户消息，不跟到后续 IM 消息下", async () => {
+  const { state, calls, run } = await makeComboCtx();
+  const historyMsgs = [
+    { role: "user", content: "web-question", ts: "t1" },
+    { role: "assistant", content: "web-answer", ts: "t2" },
+    { role: "user", content: "im-question", ts: "t3" },
+    { role: "assistant", content: "im-answer", ts: "t4" },
+  ];
+  state.currentSession = "s1";
+  state.sessionEpoch = 2;
+  state.renderedFp = "0|";
+  state.inputEl.value = "web-question";
+  state.filters.prompt = true;
+  state.sseQueue.push([
+    { type: "prompt", prompt: { messages: [{ role: "user", content: "web-question" }] } },
+    { type: "delta", content: "web-answer" },
+    { type: "done" },
+  ]);
+
+  const sendP = run('sendMessageNow("s1")');
+  assert.equal(calls.length, 1);
+  await run("syncCurrentSession()");
+  assert.equal(state.syncDirty, true);
+  calls[0].deferred.resolve(okJson({ messages: [] }));
+  await until(() => calls.length >= 2);
+  assert.equal(calls[1].url, "/api/sessions/s1");
+  const promptNode = state.messagesEl.querySelectorAll(".prompt-block")[0];
+  assert.ok(promptNode, "SSE prompt 事件应创建提示词块");
+  assert.equal(promptNode.dataset.userSeq, "0", "提示词块保存本轮用户消息锚点");
+  calls[1].deferred.resolve(okJson({ messages: historyMsgs, updated_at: "read-4" }));
+  await sendP;
+
+  const assertAnchored = (dom) => {
+    const children = dom.children;
+    const idxOf = (cls, text) => children.findIndex(
+      (n) => n.classList && n.classList.contains(cls) && (!text || domText(n).includes(text)),
+    );
+    const webUserIdx = idxOf("user", "web-question");
+    const promptIdx = children.indexOf(promptNode);
+    const webAssistantIdx = idxOf("assistant", "web-answer");
+    const imUserIdx = idxOf("user", "im-question");
+    const imAssistantIdx = idxOf("assistant", "im-answer");
+    assert.equal(webUserIdx >= 0 && webAssistantIdx >= 0 && imUserIdx >= 0 && imAssistantIdx >= 0, true);
+    assert.equal(promptIdx, webUserIdx + 1, "提示词块必须紧跟本轮 Web 用户消息");
+    assert.equal(promptIdx < webAssistantIdx, true, "提示词块必须排在 Web 助手回复之前");
+    assert.equal(promptIdx < imUserIdx, true, "提示词块不得挂到后续 IM 用户消息下");
+  };
+  assertAnchored(state.messagesEl);
+
+  // 再次强制重绘仍锚定同一条用户消息且不重复。
+  const again = run("syncCurrentSession(true)");
+  assert.equal(calls.length, 3);
+  calls[2].deferred.resolve(okJson({ messages: historyMsgs, updated_at: "read-4" }));
+  await again;
+  assert.equal(state.messagesEl.querySelectorAll(".prompt-block").length, 1);
+  assert.equal(state.messagesEl.querySelectorAll(".prompt-block")[0], promptNode);
+  assertAnchored(state.messagesEl);
+
+  // 已落盘重试（retry_of 非空）：本轮不新建用户气泡，提示词块仍锚定原用户消息。
+  const b = await makeComboCtx();
+  b.state.currentSession = "s1";
+  b.state.sessionEpoch = 2;
+  b.state.renderedFp = "2|t2";
+  b.state.filters.prompt = true;
+  b.run('renderHistory([{ role: "user", content: "old-q", ts: "t1" }, { role: "assistant", content: "old-a", ts: "t2" }])');
+  assert.equal(b.state.messagesEl.querySelectorAll(".msg.user").length, 1);
+  b.state.sseQueue.push([
+    { type: "prompt", prompt: { messages: [{ role: "user", content: "old-q" }] } },
+    { type: "delta", content: "retry-answer" },
+    { type: "done" },
+  ]);
+  const retryP = b.run('sendMessageNow("s1", { sessionId: "s1", retryOf: "user-1", text: "old-q", images: [], files: [] })');
+  assert.equal(b.calls.length, 1);
+  assert.equal(b.calls[0].url, "/api/chat");
+  await b.run("syncCurrentSession()");
+  assert.equal(b.state.syncDirty, true);
+  b.calls[0].deferred.resolve(okJson({ messages: [] }));
+  await until(() => b.calls.length >= 2);
+  assert.equal(b.calls[1].url, "/api/sessions/s1");
+  const retryPrompt = b.state.messagesEl.querySelectorAll(".prompt-block")[0];
+  assert.ok(retryPrompt);
+  b.calls[1].deferred.resolve(okJson({
+    messages: [
+      { role: "user", content: "old-q", ts: "t1" },
+      { role: "assistant", content: "retry-answer", ts: "t2" },
+    ],
+    updated_at: "read-2",
+  }));
+  await retryP;
+  assert.equal(b.state.messagesEl.querySelectorAll(".msg.user").length, 1, "retry_of 非空不新建用户气泡");
+  const bChildren = b.state.messagesEl.children;
+  const bUserIdx = bChildren.findIndex((n) => n.classList && n.classList.contains("user"));
+  const bPromptIdx = bChildren.indexOf(retryPrompt);
+  const bAssistantIdx = bChildren.findIndex((n) => n.classList && n.classList.contains("assistant"));
+  assert.equal(bPromptIdx, bUserIdx + 1, "重试后的提示词块仍紧跟原用户消息");
+  assert.equal(bPromptIdx < bAssistantIdx, true);
+
+  // 历史里没有任何用户消息：提示词块兜底挂到末尾。
+  const c = await makeComboCtx();
+  c.state.currentSession = "s1";
+  c.state.sessionEpoch = 2;
+  c.state.renderedFp = "0|";
+  c.state.inputEl.value = "orphan";
+  c.state.filters.prompt = true;
+  c.state.sseQueue.push([
+    { type: "prompt", prompt: { messages: [] } },
+    { type: "delta", content: "only-reply" },
+    { type: "done" },
+  ]);
+  const orphanP = c.run('sendMessageNow("s1")');
+  await c.run("syncCurrentSession()");
+  assert.equal(c.state.syncDirty, true);
+  c.calls[0].deferred.resolve(okJson({ messages: [] }));
+  await until(() => c.calls.length >= 2);
+  c.calls[1].deferred.resolve(okJson({
+    messages: [{ role: "assistant", content: "only-reply", ts: "t1" }],
+    updated_at: "read-1",
+  }));
+  await orphanP;
+  const orphanPrompts = c.state.messagesEl.querySelectorAll(".prompt-block");
+  assert.equal(orphanPrompts.length, 1, "无用户消息时提示词块仍保留");
+  assert.equal(
+    c.state.messagesEl.children[c.state.messagesEl.children.length - 1],
+    orphanPrompts[0],
+    "无用户消息兜底挂到末尾",
+  );
 });
 
 let failed = 0;
