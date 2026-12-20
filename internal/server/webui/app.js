@@ -260,6 +260,9 @@ let currentDomain = ""; // 当前会话最后一条消息所属的可见域，�
 // currentSession/currentDomain 保持不变，避免屏幕是 A 而发送目标变成 B。
 let pendingSelectId = null;
 let sessionSelectSeq = 0;
+// 已提交会话的代际：currentSession 提交、清空、新建时递增。
+// 在途的后台同步/指纹校准发现代际变了就丢弃，不能把旧会话的数据写回来。
+let sessionEpoch = 0;
 let busy = false;          // 正在等待回复
 let chatAbort = null;      // 进行中对话的中断控制器，非 null 表示可停止
 
@@ -1269,26 +1272,59 @@ function invalidatePendingSelect(matchId) {
 function clearCommittedSession() {
   currentSession = null;
   currentDomain = "";
+  sessionEpoch++;
   clearMessages();
   loadPinnedState();
   syncSessionActiveItem();
 }
 
+// newSession 与 selectSession 共用 sessionSelectSeq：发起即作废在途切换；
+// 返回时若已被其它选择/发送/删除作废，只刷新列表让新会话出现，
+// 不切 currentSession、不清空聊天区、不抢焦点。失败返回空串供调用方安全中止。
 async function newSession() {
-  // 创建期间先作废在途的会话切换：新会话提交前不让旧请求先上屏。
-  invalidatePendingSelect();
-  const res = await fetch("/api/sessions", { method: "POST" });
-  const meta = await res.json();
-  // 新会话是明确的最新选择：再作废创建期间新起的切换请求。
-  invalidatePendingSelect();
+  const seq = ++sessionSelectSeq;
+  pendingSelectId = null;
+  let res;
+  try {
+    res = await fetch("/api/sessions", { method: "POST" });
+  } catch (e) {
+    if (seq === sessionSelectSeq) showToast(t("session.createFailed", { msg: errText(e) }), "error");
+    return "";
+  }
+  if (seq !== sessionSelectSeq) {
+    if (res.ok) loadSessions(); // 会话可能已创建：列表同步，但界面选择权已归更新的操作
+    return "";
+  }
+  let meta;
+  try {
+    if (!res.ok) {
+      const err = await res.json().catch(() => ({}));
+      if (seq !== sessionSelectSeq) return "";
+      throw new Error((err && err.error) || "HTTP " + res.status);
+    }
+    meta = await res.json();
+  } catch (e) {
+    if (seq !== sessionSelectSeq) return "";
+    showToast(t("session.createFailed", { msg: errText(e) }), "error");
+    return "";
+  }
+  if (seq !== sessionSelectSeq) {
+    loadSessions();
+    return "";
+  }
+  if (!meta || !meta.id) {
+    showToast(t("session.createFailed", { msg: t("common.unknownError") }), "error");
+    return "";
+  }
   currentSession = meta.id;
   currentDomain = "";
+  sessionEpoch++;
   clearMessages();
   loadPinnedState();
   renderedFp = historyFp([]);
   syncSessionActiveItem();
   await loadSessions();
-  inputEl.focus();
+  if (seq === sessionSelectSeq) inputEl.focus();
   return meta.id;
 }
 
@@ -1352,6 +1388,7 @@ async function selectSession(id, internal = false) {
     // 加载成功才提交：会话 id、域、历史、已读与侧栏高亮一次对齐。
     currentSession = id;
     currentDomain = domainOf(data.messages);
+    sessionEpoch++;
     pendingSelectId = null;
     renderHistory(data.messages);
     scrollBottom();
@@ -1397,14 +1434,17 @@ function historyFp(msgs) {
 async function syncCurrentSession(force = false) {
   if (!currentSession || busy) return;
   const sid = currentSession;
+  const epoch = sessionEpoch;
   // 强制重绘先让指纹失效：若这次同步本身也因断网失败，之后的普通轮询仍会按
   // 服务端历史重画，不会因为指纹没变把残缺回复一直留在屏幕上。
   if (force) renderedFp = "";
   try {
     const res = await fetch(`/api/sessions/${sid}`);
-    // 期间用户切了会话：这份内容已经不属于当前的聊天区，丢掉。
-    if (!res.ok || currentSession !== sid) return;
+    // 期间用户切了/清空了会话：这份内容已经不属于当前的聊天区，丢掉。
+    if (!res.ok || currentSession !== sid || sessionEpoch !== epoch) return;
     const data = await res.json();
+    // res.json() 也是异步等待，期间可能已经切走/重载/新建：写任何状态前再核验一次。
+    if (currentSession !== sid || sessionEpoch !== epoch) return;
     // 域先更新：refreshFp 也会把指纹对齐，轮询随即因指纹相同提前返回，
     // 否则聊天里切换人格后 currentDomain 会一直停在上一个人格。
     currentDomain = domainOf(data.messages);
@@ -1437,10 +1477,12 @@ async function syncCurrentSession(force = false) {
 async function refreshFp() {
   if (!currentSession) return;
   const sid = currentSession;
+  const epoch = sessionEpoch;
   try {
     const res = await fetch(`/api/sessions/${sid}`);
-    if (!res.ok || currentSession !== sid) return;
+    if (!res.ok || currentSession !== sid || sessionEpoch !== epoch) return;
     const data = await res.json();
+    if (currentSession !== sid || sessionEpoch !== epoch) return;
     currentDomain = domainOf(data.messages);
     // 这一轮的内容是流式画上去的，不用重画；但它确实已经看过了。
     if (chatVisible() && data.messages.length) {
@@ -2350,7 +2392,12 @@ async function sendMessageNow(targetSession, retry = null) {
     return;
   }
   let target = targetSession || (retrying && retry.sessionId) || "";
-  if (!target) target = await newSession();
+  if (!target) {
+    target = await newSession();
+    // 新会话创建失败或已被更新的操作作废：保留输入与草稿，安全中止发送，
+    // 不能拿未提交的会话 id 继续请求。
+    if (!target) return;
+  }
   activeSendSession = target;
   // 等待附件读取期间会话已被删除：不再请求，也不把草稿写回。
   if (deletedSessions.has(target)) return;
@@ -2911,7 +2958,7 @@ async function loadSettingsPlugins() {
     const list = await res.json();
     if (!Array.isArray(list)) throw new Error(t("common.unknownError"));
     if (seq !== pluginsLoadSeq) return;
-    renderSettingsPlugins(list);
+    renderSettingsPlugins(list, seq);
   } catch (e) {
     if (seq !== pluginsLoadSeq) return;
     // 保留上一次成功拿到的清单：失败只在视图上显示错误，成功重试后再恢复。
@@ -4341,16 +4388,17 @@ function syncPluginFilterButtons() {
 // 按功能分组分节展示：组间与组内都保持注册顺序（分组名随每个插件由后端给出），
 // 未声明分组的插件（如外源插件）由后端归入「其他」，自然落在最后。
 // 搜索/筛选状态放在模块变量里，切换插件开关或保存配置后重渲染不会丢失。
-function renderSettingsPlugins(list) {
-  // 这是权威的最新清单（加载成功、开关或保存后的响应）：作废在途的旧列表请求，
-  // 并结束加载态，避免开关/保存重渲染后卡在「加载中」。
-  pluginsLoadSeq++;
+function renderSettingsPlugins(list, seq) {
+  // 每个会产出清单的请求都在发起时分配序号；只有自己仍是最新才提交。
+  // 渲染本身不作废其它请求，避免旧 PUT 把后发的新语言 GET 顶掉。
+  if (seq !== pluginsLoadSeq) return false;
   pluginsLoading = false;
   pluginsLoadError = "";
   pluginsCache = Array.isArray(list) ? list : [];
   pluginsLoaded = true;
   updatePluginsBadge(pluginsCache);
   renderSettingsPluginsView();
+  return true;
 }
 
 function renderSettingsPluginsView() {
@@ -4531,6 +4579,7 @@ function buildPluginCard(p) {
   input.addEventListener("change", async () => {
     const want = input.checked;
     input.disabled = true;
+    const seq = ++pluginsLoadSeq;
     try {
       const res = await fetch(withLang("/api/plugins/" + encodeURIComponent(p.name)), {
         method: "PUT",
@@ -4541,22 +4590,23 @@ function buildPluginCard(p) {
         const err = await res.json().catch(() => ({}));
         throw new Error(err.error || "HTTP " + res.status);
       }
-      renderSettingsPlugins(await res.json());
+      const list = await res.json();
+      if (!Array.isArray(list)) throw new Error(t("common.unknownError"));
+      if (!renderSettingsPlugins(list, seq)) {
+        // 这次 PUT 已成功但界面已被更新的请求接管：不拿旧响应覆盖，
+        // 重新拉一次权威清单（语言/配置以当前界面为准）。
+        loadSettingsPlugins();
+      }
     } catch (e) {
-      input.checked = !want; // 先回滚；服务端可能仍然保存了「想开」的意图
-      input.disabled = false;
+      // 只有本次仍是最新时才回滚旧卡片上的开关；过期卡片可能已不在 DOM。
+      if (seq === pluginsLoadSeq) {
+        input.checked = !want; // 先回滚；服务端可能仍然保存了「想开」的意图
+        input.disabled = false;
+      }
       showToast(t("settings.plugins.toggleFailed", { msg: errText(e) }), "error");
       // 初始化失败时 wanted 仍为 true，重新拉一次才能显示成「开 + 初始化失败」，
       // 用户才有机会再关掉、取消下次启动的自动重试。
-      try {
-        const res = await fetch(withLang("/api/plugins"));
-        if (res.ok) {
-          const list = await res.json();
-          if (Array.isArray(list)) renderSettingsPlugins(list);
-        }
-      } catch {
-        // 拉不到就保留上面的手动回滚。
-      }
+      loadSettingsPlugins();
     }
   });
 
@@ -4941,6 +4991,7 @@ async function savePluginConfig() {
   if (!configPlugin) return;
   const name = configPlugin.name;
   configSaveBtn.disabled = true;
+  const seq = ++pluginsLoadSeq;
   try {
     const res = await fetch(withLang("/api/plugins/" + encodeURIComponent(name) + "/config"), {
       method: "PUT",
@@ -4951,7 +5002,14 @@ async function savePluginConfig() {
       const err = await res.json().catch(() => ({}));
       throw new Error(err.error || "HTTP " + res.status);
     }
-    renderSettingsPlugins(await res.json());
+    const list = await res.json();
+    if (!Array.isArray(list)) throw new Error(t("common.unknownError"));
+    if (!renderSettingsPlugins(list, seq)) {
+      // 配置已保存但响应过期：拉当前语言/状态的权威清单，弹窗仍按成功关闭。
+      loadSettingsPlugins();
+      closePluginConfig();
+      return;
+    }
     closePluginConfig();
   } catch (e) {
     const msg = t("settings.plugins.saveFailed", { msg: errText(e) });
