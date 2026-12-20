@@ -45,6 +45,8 @@ const CHUNKS = {
   emptyHint: slice("function fillEmptyHint(hint) {", "function clearMessages() {"),
   tabTitle: slice("// updateTabTitle 把未读会话数写进标签页标题", "function renderSessions() {"),
   unread: slice("// computeUnread 用同一份已读记录一次性算出未读情况", "// readMarkOf 取这次拉回来的快照应该把已读推到哪。"),
+  attachQueue: slice("function readFileDataURL(file) {", "attachBtn.addEventListener(\"click\""),
+  attachSettle: slice("async function settleAttachmentReads() {", "// 把失败草稿放回输入框与待发送列表。"),
 };
 
 // makeVmTimers 为每个测试上下文提供确定性定时器：不依赖真实时钟，超时由测试
@@ -6310,6 +6312,7 @@ test("P2 锁定期间小幅上翻按方向解除锁定不被 nearBottom 容差�
 test("空态引导：建议开场白保护已有草稿与附件，空输入时直接发送", async () => {
   const { state, run } = await makeComboCtx();
   run(CHUNKS.emptyHint);
+  state.settleAttachmentReads = () => Promise.resolve();
   state.focusCount = 0;
   state.inputEl.focus = () => { state.focusCount += 1; };
   state.sendCalls = 0;
@@ -6362,6 +6365,7 @@ test("空态引导：建议开场白保护已有草稿与附件，空输入时�
 
   // 草稿与附件都清空后，建议开场白恢复一键填入并发送。
   suggestions[1].click();
+  await flush();
   assert.equal(state.inputEl.value, "chat.suggestion2", "点击建议应填入对应开场白");
   assert.equal(state.sendCalls, 1, "空输入时点击建议直接发送");
 });
@@ -6502,6 +6506,111 @@ test("标签页标题显示未读会话数：每次只读一次已读记录，�
   assert.equal(Object.keys(map).length, 101, "每个新会话都立了基线");
   assert.equal(map.new, 0);
   assert.equal(state.document.title, 'app.titleUnread{"n":101}', "首屏之后出现的新会话按未读计入标题");
+});
+
+test("空态建议开场白：等待附件异步读取后再复查，不把刚读完的附件一起发送", async () => {
+  const { state, run } = await makeComboCtx();
+  run(CHUNKS.attachQueue);
+  run(CHUNKS.attachSettle);
+  run(CHUNKS.emptyHint);
+  state.MAX_IMAGES = 4;
+  state.MAX_IMAGE_BYTES = 5 * 1024 * 1024;
+  state.MAX_IMAGE_TOTAL = 10 * 1024 * 1024;
+  state.MAX_FILES = 4;
+  state.MAX_FILE_BYTES = 20 * 1024 * 1024;
+  state.MAX_FILE_TOTAL = 40 * 1024 * 1024;
+  state.URL = { createObjectURL: () => "blob:test", revokeObjectURL() {} };
+  state.pendingReaders = [];
+  state.FileReader = class {
+    readAsDataURL() {
+      state.pendingReaders.push(this);
+    }
+  };
+  state.imageReadPromise = Promise.resolve();
+  state.fileReadPromise = Promise.resolve();
+  state.currentSession = "s1";
+  state.sessionEpoch = 0;
+  state.focusCount = 0;
+  state.inputEl.focus = () => { state.focusCount += 1; };
+  state.sendCalls = 0;
+  state.sendMessage = () => { state.sendCalls += 1; };
+
+  const hint = state.document.createElement("div");
+  state.testHint = hint;
+  run("fillEmptyHint(testHint)");
+  const suggestions = hint.querySelectorAll(".empty-suggestion");
+
+  // 图片异步读取期间点击建议：等读取落地后复查，附件不能被带进发送。
+  run('queueIncomingFiles([{ name: "a.png", type: "image/png", size: 4 }])');
+  suggestions[0].click();
+  await flush();
+  assert.equal(state.pendingImages.length, 0, "读取完成前待发送列表仍为空");
+  assert.equal(state.sendCalls, 0, "读取完成前不应提前发送");
+  assert.equal(state.inputEl.value, "", "读取完成前不应先填入建议");
+  assert.equal(state.pendingReaders.length, 1);
+  state.pendingReaders[0].result = "data:image/png;base64,AAAA";
+  state.pendingReaders[0].onload();
+  await flush();
+  assert.equal(state.pendingImages.length, 1, "图片读取完成进入待发送列表");
+  assert.equal(state.inputEl.value, "", "附件读取完成后不得填入建议");
+  assert.equal(state.sendCalls, 0, "图片读完后不得与建议一起发送");
+  assert.equal(state.focusCount, 1, "有附件时把焦点交回输入框");
+
+  // 普通文件异步读取期间点击建议：同样保护。
+  state.pendingImages = [];
+  state.inputEl.value = "";
+  const fileReaderIndex = state.pendingReaders.length;
+  run('queueIncomingFiles([{ name: "b.txt", type: "text/plain", size: 4 }])');
+  suggestions[1].click();
+  await flush();
+  assert.equal(state.sendCalls, 0, "文件读取完成前不应发送");
+  state.pendingReaders[fileReaderIndex].result = "data:text/plain;base64,AAAA";
+  state.pendingReaders[fileReaderIndex].onload();
+  await flush();
+  assert.equal(state.pendingFiles.length, 1, "文件读取完成进入待发送列表");
+  assert.equal(state.inputEl.value, "", "文件读完后不得填入建议");
+  assert.equal(state.sendCalls, 0, "文件读完后不得与建议一起发送");
+  assert.equal(state.focusCount, 2, "有文件时把焦点交回输入框");
+
+  // 等待附件读取期间用户输入了草稿：读取完成后不得覆盖草稿。
+  state.pendingFiles = [];
+  state.inputEl.value = "";
+  const draftReaderIndex = state.pendingReaders.length;
+  run('queueIncomingFiles([{ name: "c.png", type: "image/png", size: 4 }])');
+  suggestions[2].click();
+  await flush();
+  state.inputEl.value = "等待期间写的草稿";
+  state.pendingReaders[draftReaderIndex].result = "data:image/png;base64,AAAA";
+  state.pendingReaders[draftReaderIndex].onload();
+  await flush();
+  assert.equal(state.inputEl.value, "等待期间写的草稿", "等待期间输入的草稿不得被建议覆盖");
+  assert.equal(state.sendCalls, 0, "有草稿时不得发送建议");
+
+  // 等待附件读取期间会话发生变化：不得把建议发到别的会话。
+  state.pendingImages = [];
+  state.inputEl.value = "";
+  state.currentSession = "s1";
+  const sessionReaderIndex = state.pendingReaders.length;
+  run('queueIncomingFiles([{ name: "d.png", type: "image/png", size: 4 }])');
+  suggestions[0].click();
+  await flush();
+  state.currentSession = "s2";
+  state.sessionEpoch += 1;
+  state.pendingReaders[sessionReaderIndex].result = "data:image/png;base64,AAAA";
+  state.pendingReaders[sessionReaderIndex].onload();
+  await flush();
+  assert.equal(state.inputEl.value, "", "等待期间切换会话后不得填入建议");
+  assert.equal(state.sendCalls, 0, "等待期间切换会话后不得发送");
+
+  // 草稿与附件都清空、会话未变时，建议开场白恢复一键填入并发送。
+  state.pendingImages = [];
+  state.pendingFiles = [];
+  state.inputEl.value = "";
+  state.currentSession = "s1";
+  suggestions[1].click();
+  await flush();
+  assert.equal(state.inputEl.value, "chat.suggestion2", "点击建议应填入对应开场白");
+  assert.equal(state.sendCalls, 1, "读取完成且无草稿附件时直接发送");
 });
 
 let failed = 0;

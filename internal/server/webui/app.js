@@ -2263,9 +2263,20 @@ function fillEmptyHint(hint) {
     btn.type = "button";
     btn.className = "empty-suggestion";
     btn.textContent = t(key);
-    btn.addEventListener("click", () => {
+    btn.addEventListener("click", async () => {
       if (busy || sending) return;
       // 输入框已有草稿或待发送附件时不覆盖、不代发，保护用户正在准备的内容。
+      if (inputEl.value.trim() !== "" || pendingImages.length > 0 || pendingFiles.length > 0) {
+        inputEl.focus();
+        return;
+      }
+      // 刚选中的附件还在异步读取，数组此刻仍为空：等全部落地后再复查一次，
+      // 否则读取完成时会把这批附件连同建议开场白一起发出去。
+      const session = currentSession;
+      const epoch = sessionEpoch;
+      await settleAttachmentReads();
+      if (busy || sending) return;
+      if (currentSession !== session || sessionEpoch !== epoch) return;
       if (inputEl.value.trim() !== "" || pendingImages.length > 0 || pendingFiles.length > 0) {
         inputEl.focus();
         return;
