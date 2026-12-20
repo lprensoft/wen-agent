@@ -1274,6 +1274,7 @@ function invalidatePendingSelect(matchId) {
 function clearCommittedSession() {
   currentSession = null;
   currentDomain = "";
+  syncDirty = false;
   sessionEpoch++;
   clearMessages();
   loadPinnedState();
@@ -1325,6 +1326,7 @@ async function newSession() {
   }
   currentSession = meta.id;
   currentDomain = "";
+  syncDirty = false;
   sessionEpoch++;
   clearMessages();
   loadPinnedState();
@@ -1402,6 +1404,7 @@ async function selectSession(id, internal = false) {
     // 加载成功才提交：会话 id、域、历史、已读与侧栏高亮一次对齐。
     currentSession = id;
     currentDomain = domainOf(data.messages);
+    syncDirty = false;
     sessionEpoch++;
     pendingSelectId = null;
     renderHistory(data.messages);
@@ -1424,6 +1427,9 @@ async function selectSession(id, internal = false) {
 // 用「条数 + 末条时间戳」做指纹，变了才整体重渲染，避免无谓的闪动。
 
 let renderedFp = ""; // 消息区当前渲染内容对应的指纹
+// 发送/压缩等独占流程期间有轮询被跳过或丢弃：收尾时必须强制重同步完整历史，
+// 不能只对齐指纹把漏掉的背景消息标成「已经显示过」。
+let syncDirty = false;
 
 // domainOf 取会话里最后一条带标签的消息所属的域。状态页据此把其它人格
 // 折叠起来；没有标签（共享域）时返回空串。
@@ -1445,8 +1451,21 @@ function historyFp(msgs) {
   return msgs.length + "|" + (last ? last.ts : "");
 }
 
+// noteSyncDiscarded 记录「这次同步因为发送/压缩占用或流程代际变化被丢弃」。
+// 只有仍停在原会话时才需要补同步：切走/新建/重载后的会话内容已经另有来源。
+function noteSyncDiscarded(sid, epoch, flow) {
+  if (currentSession === sid && sessionEpoch === epoch && (busy || flowEpoch !== flow)) {
+    syncDirty = true;
+  }
+}
+
 async function syncCurrentSession(force = false) {
-  if (!currentSession || busy) return;
+  if (!currentSession) return;
+  if (busy) {
+    // 发送/压缩期间轮询被跳过：收尾时不能只对齐指纹，必须补一次完整重同步。
+    syncDirty = true;
+    return;
+  }
   const sid = currentSession;
   const epoch = sessionEpoch;
   const flow = flowEpoch;
@@ -1456,10 +1475,16 @@ async function syncCurrentSession(force = false) {
   try {
     const res = await fetch(`/api/sessions/${sid}`);
     // 期间用户切了/清空了会话，或开始了发送/压缩：这份内容已经不属于当前的聊天区，丢掉。
-    if (!res.ok || currentSession !== sid || sessionEpoch !== epoch || busy || flowEpoch !== flow) return;
+    if (!res.ok || currentSession !== sid || sessionEpoch !== epoch || busy || flowEpoch !== flow) {
+      noteSyncDiscarded(sid, epoch, flow);
+      return;
+    }
     const data = await res.json();
     // res.json() 也是异步等待，期间可能已经切走/重载/新建/开始发送：写任何状态前再核验一次。
-    if (currentSession !== sid || sessionEpoch !== epoch || busy || flowEpoch !== flow) return;
+    if (currentSession !== sid || sessionEpoch !== epoch || busy || flowEpoch !== flow) {
+      noteSyncDiscarded(sid, epoch, flow);
+      return;
+    }
     // 域先更新：refreshFp 也会把指纹对齐，轮询随即因指纹相同提前返回，
     // 否则聊天里切换人格后 currentDomain 会一直停在上一个人格。
     currentDomain = domainOf(data.messages);
@@ -1490,15 +1515,25 @@ async function syncCurrentSession(force = false) {
 
 // 静默校准指纹（内容已经在流式过程中渲染到界面上，不需要重画）
 async function refreshFp() {
-  if (!currentSession || busy) return;
+  if (!currentSession) return;
+  if (busy) {
+    syncDirty = true;
+    return;
+  }
   const sid = currentSession;
   const epoch = sessionEpoch;
   const flow = flowEpoch;
   try {
     const res = await fetch(`/api/sessions/${sid}`);
-    if (!res.ok || currentSession !== sid || sessionEpoch !== epoch || busy || flowEpoch !== flow) return;
+    if (!res.ok || currentSession !== sid || sessionEpoch !== epoch || busy || flowEpoch !== flow) {
+      noteSyncDiscarded(sid, epoch, flow);
+      return;
+    }
     const data = await res.json();
-    if (currentSession !== sid || sessionEpoch !== epoch || busy || flowEpoch !== flow) return;
+    if (currentSession !== sid || sessionEpoch !== epoch || busy || flowEpoch !== flow) {
+      noteSyncDiscarded(sid, epoch, flow);
+      return;
+    }
     currentDomain = domainOf(data.messages);
     // 这一轮的内容是流式画上去的，不用重画；但它确实已经看过了。
     if (chatVisible() && data.messages.length) {
@@ -1507,6 +1542,23 @@ async function refreshFp() {
     renderedFp = historyFp(data.messages);
     loadPinnedState();
   } catch { /* 忽略 */ }
+}
+
+// resyncIfDirty 在独占流程（发送/压缩）结束、busy 复位后调用：期间被跳过或丢弃的
+// 轮询不能只靠 refreshFp 对齐指纹，否则后台新消息会被当成「已经显示过」永久漏掉。
+// 强制同步会先让 renderedFp 失效，即使这次请求失败，下一次普通轮询也会重画。
+async function resyncIfDirty() {
+  if (!syncDirty || !currentSession || busy) return false;
+  syncDirty = false;
+  await syncCurrentSession(true);
+  return true;
+}
+
+// syncAfterTurn 是发送成功收尾的同步出口：有脏标记就强制重同步完整历史，
+// 没有才保持原来的轻量指纹校准。
+async function syncAfterTurn() {
+  if (await resyncIfDirty()) return;
+  refreshFp();
 }
 
 setInterval(syncCurrentSession, 5000);
@@ -2637,14 +2689,18 @@ async function sendMessageNow(targetSession, retry = null) {
       // 目标会话已被删除：本轮附件不会再进入失败草稿，直接释放它们的 Blob URL；
       // 不重载历史、不追加提示（包括已取消请求的「已停止」），更不把失败草稿
       // 或错误块写回已删会话。
+      if (!currentSession || currentSession === target) syncDirty = false;
       for (const f of files) releaseFileURL(f.url);
     } else if (aborted) {
       await selectSession(currentSession, true); // 半截生成不落盘，按磁盘内容重载对齐
+      await resyncIfDirty(); // 整页重载未提交时按脏标记补一次强制同步
       addSysBlock(t("chat.stopped"));
     } else if (autoCompacted) {
       await selectSession(currentSession, true); // 重载压缩后的历史
+      await resyncIfDirty(); // 整页重载未提交时按脏标记补一次强制同步
       addSysBlock(t("chat.autoCompacted"));
     } else if (settleError) {
+      syncDirty = false; // 本分支已强制重画完整历史
       await syncCurrentSession(true); // 强制重画，清掉半截输出并回收其他端落盘的内容
       if (deletedSessions.has(target)) {
         // 等待同步期间会话被删除：草稿不再保存，直接释放本轮附件的 Blob URL。
@@ -2657,7 +2713,9 @@ async function sendMessageNow(targetSession, retry = null) {
         addError(settleError, null);
       }
     } else {
-      refreshFp(); // 本轮内容已在流式过程中上屏，只校准指纹防止轮询重画
+      // 本轮内容已在流式过程中上屏：没有丢弃过轮询才只校准指纹；
+      // 发送期间被跳过/丢弃的轮询必须按完整历史重画，否则后台消息会永久漏显。
+      await syncAfterTurn();
     }
     loadSessions(); // 刷新标题
     inputEl.focus();
@@ -2881,6 +2939,8 @@ async function runCompact() {
   messagesEl.appendChild(block);
   followBottom();
 
+  let completed = false;
+  let failMsg = "";
   try {
     const res = await fetch(`/api/sessions/${currentSession}/compact`, { method: "POST" });
     if (!res.ok) {
@@ -2894,19 +2954,26 @@ async function runCompact() {
         followBottom();
       } else if (ev.type === "error") {
         failed = true;
-        addError(t("compact.failed", { msg: ev.error || t("common.unknownError") }));
+        failMsg = t("compact.failed", { msg: ev.error || t("common.unknownError") });
       }
     }
-    if (!failed) {
-      busy = false; // selectSession 在 busy 时不工作，先复位
-      await selectSession(currentSession, true); // 重新加载压缩后的历史
-      addSysBlock(t("compact.done"));
-    }
+    completed = !failed;
   } catch (e) {
-    addError(t("compact.failed", { msg: errText(e) }));
+    failMsg = t("compact.failed", { msg: errText(e) });
   } finally {
-    busy = false;
-    sendBtn.disabled = false;
+    busy = false; // selectSession/收尾同步都要求独占流程已结束
+    try {
+      if (completed) {
+        await selectSession(currentSession, true); // 重新加载压缩后的历史
+        await resyncIfDirty(); // 整页重载未提交时按脏标记补一次强制同步
+        addSysBlock(t("compact.done"));
+      } else {
+        await resyncIfDirty(); // 压缩失败也补上期间被跳过的后台同步，别让错误块盖掉
+        if (failMsg) addError(failMsg);
+      }
+    } finally {
+      sendBtn.disabled = false;
+    }
   }
 }
 
@@ -4790,6 +4857,7 @@ const configSaveBtn = $("#btn-config-save");
 let configPlugin = null; // 当前编辑的插件状态
 let configOpenSeq = 0; // 配置弹窗打开序号
 let configOpenId = 0; // 当前弹窗实例；0 表示未打开。旧保存响应只有匹配它才允许动弹窗
+const configSavingPlugins = new Set(); // 正在保存配置的插件名：同插件完成后才允许重新打开编辑
 let configInitial = null; // 打开弹窗时的表单值快照（readConfigValues 的 JSON）
 let configClosePending = false; // 未保存确认进行中：避免连点重复弹确认
 let configInputs = new Map(); // 配置项 key -> 输入元素
@@ -4799,6 +4867,11 @@ let configInputs = new Map(); // 配置项 key -> 输入元素
 let configActionEls = new Map();
 
 function openPluginConfig(p) {
+  if (configSavingPlugins.has(p.name)) {
+    // 保存还在路上时缓存里的 p 是旧配置：重新打开并再保存会发出并发 PUT 互相覆盖。
+    showToast(t("settings.plugins.saveInProgress", { name: p.name }));
+    return;
+  }
   configPlugin = p;
   configOpenId = ++configOpenSeq;
   configInputs = new Map();
@@ -5013,8 +5086,11 @@ function showConfigError(msg) {
 async function savePluginConfig() {
   if (!configPlugin) return;
   const name = configPlugin.name;
+  // 同插件已有保存请求在途：连点/回车/旧弹窗都不能再发第二份并发 PUT。
+  if (configSavingPlugins.has(name)) return;
   const token = configOpenId;
   const stillOpen = () => configOpenId === token && !!configPlugin && configPlugin.name === name;
+  configSavingPlugins.add(name);
   configSaveBtn.disabled = true;
   const seq = ++pluginsLoadSeq;
   try {
@@ -5044,6 +5120,7 @@ async function savePluginConfig() {
     // 保存占用过清单序号：被顶掉的加载请求不会回来清加载态，失败时重拉权威清单。
     if (seq === pluginsLoadSeq) loadSettingsPlugins();
   } finally {
+    configSavingPlugins.delete(name);
     // 只有仍是同一个弹窗才恢复按钮；新弹窗的按钮状态归新弹窗自己的请求。
     if (configOpenId === token) configSaveBtn.disabled = false;
   }

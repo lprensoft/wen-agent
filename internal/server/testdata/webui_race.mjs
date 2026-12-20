@@ -113,6 +113,7 @@ function makeCtx(names) {
     sessionSelectSeq: 0,
     deletedSessions: new Set(),
     renderedFp: "",
+    syncDirty: false,
     followStick: true,
     inputEl: {
       value: "",
@@ -147,6 +148,7 @@ function makeCtx(names) {
     configClosePending: false,
     configInputs: new Map(),
     configActionEls: new Map(),
+    configSavingPlugins: new Set(),
     viewCalls: 0,
     lastViewLoading: false,
     updateBadgeCalls: 0,
@@ -327,6 +329,85 @@ test("P1 refreshFp 在发送中不执行，发送开始后到达的旧响应也�
   assert.equal(state.currentDomain, "final");
   assert.equal(state.renderedFp, "1|t9");
   assert.equal(state.markReadCalls.length, 1);
+});
+
+test("P2 发送期间丢弃的轮询在收尾强制重同步，补回后台消息且已读不超前", async () => {
+  const { state, calls, run } = await makeSessionCtx();
+  const allMsgs = [
+    { ts: "t1", content: "一" },
+    { ts: "t2", content: "二" },
+    { ts: "t3", content: "三" },
+    { ts: "t4", content: "后台新消息" },
+  ];
+  state.currentSession = "s1";
+  state.currentDomain = "old-domain";
+  state.sessionEpoch = 2;
+  state.renderedFp = "3|t3";
+
+  // 后台产生新消息，轮询带着服务端完整历史发出。
+  const poll = run("syncCurrentSession()");
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].url, "/api/sessions/s1");
+
+  // 用户开始发送：旧轮询被 busy/flowEpoch 丢弃，但必须留下待补同步标记。
+  run("setSending(true)");
+  calls[0].deferred.resolve(okJson({ messages: allMsgs, updated_at: "read-4" }));
+  await poll;
+  assert.equal(state.renderCount, 0, "发送中不能渲染历史");
+  assert.equal(state.markReadCalls.length, 0, "发送中不能推进已读");
+  assert.equal(state.renderedFp, "3|t3");
+  assert.equal(state.syncDirty, true, "被丢弃的同步必须留下脏标记");
+
+  // 发送成功收尾：先强制重同步完整历史，而不是只调用 refreshFp 对齐指纹。
+  run("setSending(false)");
+  const after = run("syncAfterTurn()");
+  await tick();
+  assert.equal(calls.length, 2, "收尾应重新向服务端取完整历史");
+  assert.equal(calls[1].url, "/api/sessions/s1");
+  calls[1].deferred.resolve(okJson({ messages: allMsgs, updated_at: "read-4" }));
+  await after;
+
+  assert.equal(state.renderCount, 1);
+  assert.equal(state.rendered.length, 4, "renderHistory 必须收到 4 条完整历史");
+  assert.equal(state.rendered[3].content, "后台新消息");
+  assert.equal(state.renderedFp, "4|t4");
+  assert.equal(state.syncDirty, false);
+  assert.equal(state.markReadCalls.length, 1);
+  assert.equal(state.markReadCalls[0].mark, "read-4", "已读只在完整历史渲染后才推进");
+});
+
+test("P2 收尾强制同步失败时 renderedFp 失效，下一次普通轮询会重画", async () => {
+  const { state, calls, run } = await makeSessionCtx();
+  state.currentSession = "s1";
+  state.sessionEpoch = 2;
+  state.renderedFp = "3|t3";
+
+  // busy 期间直接跳过的轮询也要标记。
+  run("setSending(true)");
+  await run("syncCurrentSession()");
+  assert.equal(calls.length, 0);
+  assert.equal(state.syncDirty, true);
+
+  run("setSending(false)");
+  const after = run("syncAfterTurn()");
+  await tick();
+  assert.equal(calls.length, 1);
+  calls[0].deferred.reject(new Error("offline"));
+  await after;
+
+  assert.equal(state.syncDirty, false);
+  assert.equal(state.renderedFp, "", "强制同步失败后指纹必须失效");
+  assert.equal(state.renderCount, 0);
+
+  const poll = run("syncCurrentSession()");
+  assert.equal(calls.length, 2);
+  calls[1].deferred.resolve(okJson({
+    messages: [{ ts: "t1" }, { ts: "t2" }, { ts: "t3" }],
+    updated_at: "r3",
+  }));
+  await poll;
+  assert.equal(state.renderCount, 1, "下一次普通轮询必须重画");
+  assert.equal(state.rendered.length, 3);
 });
 
 test("P3 创建响应回来前已被删除的新会话不会被选中", async () => {
@@ -540,6 +621,69 @@ test("P2 同一弹窗的过期保存成功仍触发重拉并关闭自己", async
   assert.equal(state.pluginsCache.length, 1);
   assert.equal(state.pluginsCache[0].name, "a");
   assert.equal(state.pluginsLoading, false);
+});
+
+test("P2 同插件保存中禁止重开、不同插件可并行，完成后用新配置打开", async () => {
+  const { state, calls, run } = await makePluginCtx();
+  const aOld = pluginObj("a");
+  run("openPluginConfig(" + JSON.stringify(aOld) + ")");
+  const savingA = run("savePluginConfig()");
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].url, "/api/plugins/a/config");
+  assert.equal(state.configSavingPlugins.has("a"), true);
+
+  run("closePluginConfig()");
+  // 同一插件保存未返回：重新打开被阻止并提示，不会发出第二份 PUT。
+  run("openPluginConfig(" + JSON.stringify(aOld) + ")");
+  assert.equal(state.configModal.classList.contains("hidden"), true, "保存中不得打开旧配置弹窗");
+  assert.equal(state.configPlugin, null);
+  assert.equal(calls.length, 1, "不得发出第二份并发 PUT");
+  const blockToast = state.toastCalls[state.toastCalls.length - 1];
+  assert.match(blockToast.msg, /settings\.plugins\.saveInProgress/);
+  assert.match(blockToast.msg, /"a"/);
+
+  // 不同插件不受影响，仍可打开并保存。
+  const b = pluginObj("b");
+  run("openPluginConfig(" + JSON.stringify(b) + ")");
+  assert.equal(state.configPlugin.name, "b");
+  const savingB = run("savePluginConfig()");
+  assert.equal(calls.length, 2);
+  assert.equal(calls[1].url, "/api/plugins/b/config");
+  calls[1].deferred.resolve(okJson([
+    { ...aOld, config: { text: "old-a" } },
+    { ...b, config: { text: "new-b" } },
+  ]));
+  await savingB;
+  assert.equal(state.configModal.classList.contains("hidden"), true);
+  assert.equal(state.configSavingPlugins.has("a"), true);
+  assert.equal(state.configSavingPlugins.has("b"), false);
+
+  // A 的旧请求最后返回：不能覆盖 B 刷新的权威清单，应触发重拉。
+  calls[0].deferred.resolve(okJson([{ ...aOld, config: { text: "stale-a" } }]));
+  await savingA;
+  await flush();
+  assert.equal(calls.length, 3, "过期保存响应应重拉权威清单");
+  assert.equal(calls[2].url, "/api/plugins");
+  assert.equal(state.configSavingPlugins.has("a"), false);
+
+  const freshA = { ...aOld, config: { text: "fresh-a" } };
+  calls[2].deferred.resolve(okJson([freshA, { ...b, config: { text: "new-b" } }]));
+  await flush();
+  assert.equal(state.pluginsCache[0].config.text, "fresh-a");
+
+  run("openPluginConfig(" + JSON.stringify(state.pluginsCache[0]) + ")");
+  assert.equal(state.configModal.classList.contains("hidden"), false, "保存完成且清单刷新后可重新打开");
+  assert.equal(state.configPlugin.name, "a");
+  assert.equal(state.configPlugin.config.text, "fresh-a");
+});
+
+test("P2 插件保存中提示的 i18n 中英对齐且两处都带 {name}", async () => {
+  const i18nPath = path.resolve(here, "..", "webui", "i18n.js");
+  const i18nSrc = fs.readFileSync(i18nPath, "utf8");
+  const lines = i18nSrc.split(String.fromCharCode(10))
+    .filter((l) => l.includes('"settings.plugins.saveInProgress":'));
+  assert.equal(lines.length, 2, "中英各需一条 settings.plugins.saveInProgress");
+  assert.equal(lines.every((l) => l.includes("{name}")), true);
 });
 
 let failed = 0;
