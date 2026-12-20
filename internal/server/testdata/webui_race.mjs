@@ -34,6 +34,8 @@ const CHUNKS = {
   promptBlock: slice("function addPromptBlock(payload) {", "function formatArgs(args) {"),
   handleTurn: slice("function handleTurn(n) {", "// notifyTurn 弹一条桌面通知"),
   runCompact: slice("async function runCompact() {", "// ---------- 设置页"),
+  failedDraft: slice("function renderFailedDraft() {", "// 释放草稿附件 URL 前，先把界面上仍引用它的本地文件卡片"),
+  releaseFailedDraftFn: slice("function releaseFailedDraft(sessionId) {", "// 等待当前排队的附件读取全部落地"),
 };
 
 function makeClassList(initial) {
@@ -410,7 +412,9 @@ function pluginObj(name) {
 
 // makeComboCtx 用真实 sendMessageNow / renderHistory / addPromptBlock / addError /
 // handleTurn 与同步函数跑组合路径，只把外围渲染与网络换成可控桩。
-async function makeComboCtx() {
+// realDraft=true 时额外加载真实的 renderFailedDraft/saveFailedDraft/clearFailedDraft/
+// releaseFailedDraft，用于验证失败草稿与空态提示的 DOM 顺序和恢复。
+async function makeComboCtx(realDraft = false) {
   const calls = [];
   const doc = {
     hidden: false,
@@ -466,6 +470,7 @@ async function makeComboCtx() {
     releasedDrafts: [],
     releasedFileURLs: [],
     sseQueue: [],
+    failedDrafts: new Map(),
   };
   state.inputEl.focus = () => {};
   state.t = (k, p) => (p ? k + ":" + JSON.stringify(p) : k);
@@ -505,7 +510,7 @@ async function makeComboCtx() {
     const hint = state.messagesEl.querySelector(".empty-hint");
     if (hint) hint.remove();
   };
-  state.renderFailedDraft = () => {};
+  if (!realDraft) state.renderFailedDraft = () => {};
   state.imageSrc = (name) => "/img/" + encodeURIComponent(name);
   state.addSummaryBlock = (text) => {
     const el = doc.createElement("details");
@@ -563,15 +568,19 @@ async function makeComboCtx() {
     bubble._rawText = raw;
     bubble.textContent = raw;
   };
-  state.releaseFailedDraft = (id) => {
-    state.releasedDrafts.push(id);
-  };
+  if (!realDraft) {
+    state.releaseFailedDraft = (id) => {
+      state.releasedDrafts.push(id);
+    };
+  }
   state.releaseFileURL = (url) => {
     state.releasedFileURLs.push(url);
   };
-  state.saveFailedDraft = (id, draft) => {
-    state.savedDrafts.push({ id, draft });
-  };
+  if (!realDraft) {
+    state.saveFailedDraft = (id, draft) => {
+      state.savedDrafts.push({ id, draft });
+    };
+  }
   state.autoGrow = () => {};
   state.renderPendingImages = () => {};
   state.renderPendingFiles = () => {};
@@ -601,6 +610,7 @@ async function makeComboCtx() {
   };
   const ctx = vm.createContext(state);
   const names = ["sync", "sending", "sendNow", "renderHistory", "addError", "sessionNotice", "promptBlock", "handleTurn", "runCompact"];
+  if (realDraft) names.push("failedDraft", "releaseFailedDraftFn");
   for (const name of names) {
     vm.runInContext(CHUNKS[name], ctx, { filename: "app.js:" + name });
   }
@@ -1578,6 +1588,139 @@ test("P3 空历史清除提示后恢复空态提示，非空历史不误插", as
   assert.equal(state.messagesEl.querySelectorAll(".empty-hint").length, 0, "非空历史清除提示不得误插空态提示");
   assert.equal(state.messagesEl.querySelectorAll(".msg").length, 2);
   assert.equal(state.clearCount, clearsBefore, "非空历史无需重建消息区");
+});
+
+test("P3 settleError 同轮压缩失败的当场顺序与重绘后一致", async () => {
+  // A. canRestoreDraft=true：失败草稿在前，压缩失败提示在后。
+  {
+    const { state, calls, run } = await makeComboCtx(true);
+    const historyMsgs = [
+      { role: "user", content: "hello", ts: "t1" },
+      { role: "assistant", content: "旧回复", ts: "t2" },
+    ];
+    state.currentSession = "s1";
+    state.sessionEpoch = 2;
+    state.renderedFp = "2|t2";
+    state.inputEl.value = "hello";
+    state.sseQueue.push([
+      { type: "compact_done", error: "boom-order" },
+      { type: "error", retryable: false, error: "fatal-order" },
+    ]);
+
+    const sendP = run('sendMessageNow("s1")');
+    assert.equal(calls.length, 1);
+    calls[0].deferred.resolve(okJson({ messages: [] }));
+    await until(() => calls.length >= 2);
+    assert.equal(calls[1].url, "/api/sessions/s1");
+    calls[1].deferred.resolve(okJson({ messages: historyMsgs, updated_at: "read-2" }));
+    await sendP;
+
+    const orderOf = () => {
+      const kids = state.messagesEl.children;
+      const draftIdx = kids.findIndex((n) => n.classList && n.classList.contains("draft-recovery"));
+      const compactIdx = kids.findIndex((n) => n.classList && n.classList.contains("session-notice"));
+      return { draftIdx, compactIdx, total: kids.length };
+    };
+    const before = orderOf();
+    assert.equal(before.draftIdx >= 0, true, "失败草稿块存在");
+    assert.equal(before.compactIdx >= 0, true, "压缩失败提示存在");
+    assert.equal(before.draftIdx < before.compactIdx, true, "当场顺序必须是失败草稿在前、压缩失败提示在后，与 renderHistory 一致");
+    assert.equal(domText(state.messagesEl.children[before.draftIdx]).includes("fatal-order"), true);
+    assert.equal(domText(state.messagesEl.children[before.compactIdx]).includes("boom-order"), true);
+
+    // 下一次强制重绘顺序不能翻转。
+    const poll = run("syncCurrentSession(true)");
+    assert.equal(calls.length, 3);
+    calls[2].deferred.resolve(okJson({ messages: historyMsgs, updated_at: "read-2" }));
+    await poll;
+    const after = orderOf();
+    assert.equal(after.draftIdx >= 0, true);
+    assert.equal(after.compactIdx >= 0, true);
+    assert.equal(after.draftIdx < after.compactIdx, true, "重绘后顺序保持失败草稿在前、压缩失败提示在后");
+    assert.equal(after.total - after.compactIdx, before.total - before.compactIdx, "草稿与提示的相对尾部布局一致");
+  }
+
+  // B. canRestoreDraft=false：settleError 提示在前，压缩失败提示在后。
+  {
+    const { state, calls, run } = await makeComboCtx(true);
+    const historyMsgs = [
+      { role: "user", content: "hello", ts: "t1" },
+      { role: "assistant", content: "旧回复", ts: "t2" },
+    ];
+    state.currentSession = "s1";
+    state.sessionEpoch = 2;
+    state.renderedFp = "2|t2";
+    state.sseQueue.push([
+      { type: "compact_done", error: "boom-order" },
+      { type: "error", retryable: false, error: "fatal-order" },
+    ]);
+
+    const sendP = run('sendMessageNow("s1", { sessionId: "s1", retryOf: "user-1", text: "hello", images: [], files: [] })');
+    assert.equal(calls.length, 1);
+    calls[0].deferred.resolve(okJson({ messages: [] }));
+    await until(() => calls.length >= 2);
+    assert.equal(calls[1].url, "/api/sessions/s1");
+    calls[1].deferred.resolve(okJson({ messages: historyMsgs, updated_at: "read-2" }));
+    await sendP;
+
+    const noticesOf = () => state.messagesEl.querySelectorAll(".session-notice");
+    let notes = noticesOf();
+    assert.equal(notes.length, 2, "settleError 提示与压缩失败提示都保留且不生成失败草稿");
+    assert.equal(state.messagesEl.querySelectorAll(".draft-recovery").length, 0);
+    assert.equal(domText(notes[0]).includes("fatal-order"), true, "settleError 提示在前");
+    assert.equal(domText(notes[1]).includes("boom-order"), true, "压缩失败提示在后");
+
+    const poll = run("syncCurrentSession(true)");
+    assert.equal(calls.length, 3);
+    calls[2].deferred.resolve(okJson({ messages: historyMsgs, updated_at: "read-2" }));
+    await poll;
+    notes = noticesOf();
+    assert.equal(notes.length, 2);
+    assert.equal(domText(notes[0]).includes("fatal-order"), true, "重绘后 settleError 提示仍在先");
+    assert.equal(domText(notes[1]).includes("boom-order"), true, "重绘后压缩失败提示仍在后");
+  }
+});
+
+test("P3 空历史放弃/清除失败草稿后恢复空态提示且不误清并存提示", async () => {
+  // A. 只有失败草稿的空历史：清除草稿后恢复空态提示。
+  const a = await makeComboCtx(true);
+  a.state.currentSession = "s1";
+  a.state.sessionEpoch = 2;
+  a.state.failedDrafts.set("s1", { text: "hi", images: [], files: [], error: "boom-draft" });
+  a.run("renderHistory([])");
+  assert.equal(a.state.messagesEl.querySelectorAll(".draft-recovery").length, 1);
+  assert.equal(a.state.messagesEl.querySelectorAll(".empty-hint").length, 0, "有失败草稿时隐藏空态提示");
+  a.run('clearFailedDraft("s1")');
+  assert.equal(a.state.messagesEl.querySelectorAll(".draft-recovery").length, 0);
+  assert.equal(a.state.messagesEl.querySelectorAll(".empty-hint").length, 1, "清掉最后一条失败草稿后必须恢复空态提示");
+
+  // B. releaseFailedDraft 后同样恢复空态提示并释放附件 URL。
+  const b = await makeComboCtx(true);
+  b.state.currentSession = "s1";
+  b.state.sessionEpoch = 2;
+  b.state.failedDrafts.set("s1", { text: "hi", images: [], files: [{ url: "blob:draft-x" }], error: "boom-release" });
+  b.run("renderHistory([])");
+  assert.equal(b.state.messagesEl.querySelectorAll(".draft-recovery").length, 1);
+  b.run('releaseFailedDraft("s1")');
+  assert.equal(b.state.messagesEl.querySelectorAll(".draft-recovery").length, 0);
+  assert.equal(b.state.messagesEl.querySelectorAll(".empty-hint").length, 1, "放弃失败草稿后空历史恢复空态提示");
+  assert.equal(b.state.releasedFileURLs.includes("blob:draft-x"), true, "草稿附件 URL 仍应释放");
+
+  // C. 空历史里还有会话提示时放弃失败草稿：不误插空态提示，也不清掉提示。
+  const c = await makeComboCtx(true);
+  c.state.currentSession = "s1";
+  c.state.sessionEpoch = 2;
+  c.state.failedDrafts.set("s1", { text: "hi", images: [], files: [], error: "boom-draft" });
+  c.run('setSessionNotice("s1", { kind: "error", text: "keep-notice" })');
+  c.run("renderHistory([])");
+  assert.equal(c.state.messagesEl.querySelectorAll(".draft-recovery").length, 1);
+  assert.equal(c.state.messagesEl.querySelectorAll(".session-notice").length, 1);
+  c.run('clearFailedDraft("s1")');
+  assert.equal(c.state.messagesEl.querySelectorAll(".draft-recovery").length, 0);
+  assert.equal(c.state.messagesEl.querySelectorAll(".empty-hint").length, 0, "仍有会话提示时不得误插空态提示");
+  assert.equal(c.state.messagesEl.querySelectorAll(".session-notice").length, 1, "放弃草稿不得误清会话提示");
+  c.run('clearSessionNotice("s1")');
+  assert.equal(c.state.messagesEl.querySelectorAll(".empty-hint").length, 1, "提示也清掉后恢复空态提示");
 });
 
 let failed = 0;

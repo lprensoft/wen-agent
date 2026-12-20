@@ -2013,7 +2013,12 @@ function renderFailedDraft() {
   // currentSession，旧按钮必须核对身份，不能去操作新会话的草稿。
   const sid = currentSession;
   const draft = failedDrafts.get(sid);
-  if (!draft) return;
+  if (!draft) {
+    // 放弃/恢复掉最后一条失败草稿后，空历史需要把空态提示补回来；
+    // 若仍有消息、提示词块或会话提示，restoreEmptyHintIfNeeded 不会误插。
+    restoreEmptyHintIfNeeded();
+    return;
+  }
   hideHint();
   const div = document.createElement("div");
   div.className = "msg-error draft-recovery";
@@ -2155,15 +2160,14 @@ function restoreFailedDraft(sessionId, draft) {
 let sessionNotices = new Map(); // sessionId -> [{ kind: "error"|"sys", text, retry? }]
 
 // 提示清空后若消息区已经没有任何实质内容，把空态提示放回去；仍有消息、提示词块、
-// 失败草稿、系统块等时不动，避免在非空历史里误插。
+// 失败草稿、系统块、会话提示等时不动，避免在非空内容里误插。
+// （renderSessionNotice 会先移除自己的 .session-notice；这里保留对其它提示的检测，
+// 供 renderFailedDraft 等调用方复用，不会误把还挂着的提示清掉。）
 function restoreEmptyHintIfNeeded() {
   if (!messagesEl || !messagesEl.children) return;
   const kids = Array.from(messagesEl.children);
   const hasHint = kids.some((n) => n && n.classList && n.classList.contains("empty-hint"));
-  const hasContent = kids.some((n) => {
-    if (!n || !n.classList) return false;
-    return !n.classList.contains("empty-hint") && !n.classList.contains("session-notice");
-  });
+  const hasContent = kids.some((n) => n && n.classList && !n.classList.contains("empty-hint"));
   if (hasContent || hasHint) return;
   clearMessages();
 }
@@ -2865,16 +2869,18 @@ async function sendMessageNow(targetSession, retry = null) {
         // 等待同步期间会话被删除：草稿不再保存，直接释放本轮附件的 Blob URL。
         for (const f of files) releaseFileURL(f.url);
       } else {
-        // 强制重绘同样会清掉流内提示：同轮的自动压缩失败独立于本轮失败，先挂回。
-        if (compactError && currentSession === target) {
-          setSessionNotice(target, { kind: "error", text: compactError });
-        }
         if (canRestoreDraft) {
           // 草稿按目标会话保存，并只在仍停留在这个会话时挂出恢复入口；之后
           // 历史重绘会自动重新挂载，不会被轮询重画清掉。
           saveFailedDraft(target, { text, images, files, error: settleError });
         } else if (currentSession === target) {
           setSessionNotice(target, { kind: "error", text: settleError });
+        }
+        // 强制重绘同样会清掉流内提示：同轮的自动压缩失败独立于本轮失败，移到失败
+        // 草稿 / settleError 提示之后挂回，保证当场 DOM 顺序与 renderHistory 末尾
+        // 「草稿 → 会话提示」一致，下次重绘不会翻转。
+        if (compactError && currentSession === target) {
+          setSessionNotice(target, { kind: "error", text: compactError });
         }
       }
     } else {
