@@ -1917,3 +1917,245 @@ body.viewing-image { overflow: hidden; }
   .usage-toolbar-gap { display: none; }
   .usage-bar-col { flex-basis: 16px; }
 }
+
+/* ---------- 聊天页顶部：她的一天入口 ---------- */
+.chat-topbar {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-shrink: 0;
+  width: 100%;
+  padding: 6px var(--chat-gutter);
+  border-bottom: 1px solid var(--border);
+  background: var(--panel);
+}
+.chat-topbar .chat-state {
+  flex: 1 1 auto;
+  width: auto;
+  min-width: 0;
+  padding: 2px 0;
+  border-bottom: none;
+  background: transparent;
+}
+.chat-topbar .chat-state:hover { background: transparent; color: var(--text); }
+.chat-day-btn {
+  flex-shrink: 0;
+  margin-left: auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  border: 1px solid var(--accent);
+  background: var(--active-bg);
+  color: var(--accent);
+  border-radius: 999px;
+  padding: 4px 11px;
+  font: inherit;
+  font-size: 12.5px;
+  font-weight: 600;
+  line-height: 1.4;
+  white-space: nowrap;
+  cursor: pointer;
+}
+.chat-day-btn:hover { background: var(--accent); color: #fff; }
+.chat-day-btn svg { width: 14px; height: 14px; flex-shrink: 0; }
+
+/* ---------- 设置页导航异常徽标 ---------- */
+.nav-badge {
+  margin-left: auto;
+  min-width: 18px;
+  height: 18px;
+  padding: 0 5px;
+  border-radius: 999px;
+  background: var(--danger);
+  color: #fff;
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 18px;
+  text-align: center;
+  flex-shrink: 0;
+}
+.nav-badge.hidden { display: none; }
+
+/* ---------- 插件页：搜索与状态筛选 ---------- */
+.plugin-toolbar {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-bottom: 14px;
+  max-width: 860px;
+}
+.plugin-search {
+  flex: 1 1 200px;
+  max-width: 320px;
+  border: 1px solid var(--border);
+  background: var(--bg);
+  color: var(--text);
+  border-radius: 8px;
+  padding: 6px 9px;
+  font: inherit;
+  font-size: 12.5px;
+}
+.plugin-filters { flex-wrap: wrap; }
+.plugin-filters .seg-btn { padding: 5px 12px; font-size: 12.5px; }
+.plugin-empty { margin-top: 4px; }
+
+/* ---------- 她的一天：七日日期条与来源筛选 ---------- */
+.day-week {
+  display: flex;
+  gap: 6px;
+  margin-bottom: 10px;
+  max-width: 860px;
+  overflow-x: auto;
+  padding-bottom: 2px;
+}
+.day-week:empty { display: none; }
+.day-week-cell {
+  position: relative;
+  flex: 1 0 54px;
+  min-width: 54px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 2px;
+  padding: 6px 4px 7px;
+  border: 1px solid var(--border);
+  border-radius: 9px;
+  background: var(--panel);
+  color: var(--text-dim);
+  font: inherit;
+  cursor: pointer;
+}
+.day-week-cell:hover:not(:disabled) { border-color: var(--accent); color: var(--text); }
+.day-week-cell:disabled { opacity: 0.4; cursor: default; }
+.day-week-wd { font-size: 11px; line-height: 1.2; }
+.day-week-num { font-size: 13px; font-weight: 600; line-height: 1.2; color: var(--text); }
+.day-week-cell.selected { border-color: var(--accent); background: var(--active-bg); }
+.day-week-cell.selected .day-week-num,
+.day-week-cell.selected .day-week-wd { color: var(--accent); }
+.day-week-cell.today { box-shadow: inset 0 0 0 1px var(--accent); }
+.day-week-cell.today::after {
+  content: "";
+  position: absolute;
+  top: 4px;
+  right: 5px;
+  width: 5px;
+  height: 5px;
+  border-radius: 50%;
+  background: var(--accent);
+}
+.day-week-dot {
+  width: 5px;
+  height: 5px;
+  border-radius: 50%;
+  background: var(--ok);
+}
+.day-week-dot.hidden { display: none; }
+.day-filters {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-bottom: 12px;
+  max-width: 860px;
+}
+.day-filters.hidden { display: none; }
+.day-filter-chip {
+  border: 1px solid var(--border);
+  background: var(--panel);
+  color: var(--text-dim);
+  border-radius: 999px;
+  padding: 3px 10px;
+  font: inherit;
+  font-size: 12px;
+  line-height: 1.4;
+  cursor: pointer;
+}
+.day-filter-chip:hover { color: var(--text); border-color: var(--accent); }
+.day-filter-chip.active {
+  color: var(--accent);
+  border-color: var(--accent);
+  background: var(--active-bg);
+  font-weight: 600;
+}
+
+/* ---------- 全局轻提示与连接状态条 ---------- */
+.toast-container {
+  position: fixed;
+  right: 16px;
+  bottom: 16px;
+  z-index: 320;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 8px;
+  max-width: min(360px, calc(100vw - 32px));
+  pointer-events: none;
+}
+.toast {
+  pointer-events: none;
+  max-width: 100%;
+  padding: 9px 13px;
+  border: 1px solid var(--border);
+  border-left: 4px solid var(--accent);
+  border-radius: 9px;
+  background: var(--panel);
+  color: var(--text);
+  font-size: 12.5px;
+  line-height: 1.45;
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.18);
+  overflow-wrap: anywhere;
+  animation: toast-in 0.16s ease-out;
+}
+.toast-success { border-left-color: var(--ok); color: var(--ok); }
+.toast-error { border-left-color: var(--danger); color: var(--danger); background: var(--danger-bg); }
+@keyframes toast-in {
+  from { opacity: 0; transform: translateY(6px); }
+  to { opacity: 1; transform: translateY(0); }
+}
+.conn-banner {
+  position: fixed;
+  top: 10px;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 310;
+  max-width: calc(100vw - 24px);
+  padding: 6px 14px;
+  border: 1px solid var(--danger);
+  border-radius: 999px;
+  background: var(--danger-bg);
+  color: var(--danger);
+  font-size: 12.5px;
+  line-height: 1.4;
+  text-align: center;
+  box-shadow: 0 6px 18px rgba(0, 0, 0, 0.18);
+  pointer-events: none;
+}
+.conn-banner.hidden { display: none; }
+
+@media (max-width: 720px) {
+  .toast-container { left: 12px; right: 12px; bottom: 12px; max-width: none; align-items: stretch; }
+  .conn-banner { left: 12px; right: 12px; transform: none; max-width: none; border-radius: 10px; }
+  .day-week, .day-filters { max-width: none; }
+  .chat-topbar { padding-top: 8px; padding-bottom: 8px; }
+}
+
+/* 键盘聚焦统一轮廓：只在键盘/辅助技术聚焦时出现，鼠标点击不显示。
+   放在最后并加 !important，以覆盖个别输入控件原有的 outline:none。 */
+:focus-visible {
+  outline: 2px solid var(--accent) !important;
+  outline-offset: 2px;
+}
+/* 深色主题下提亮轮廓色，保证对比度 */
+:root[data-theme="dark"] :focus-visible { outline-color: #7aa7ff !important; }
+/* 图片查看器的遮罩本身只是焦点容器，不给整屏画焦点框（Esc 关闭后焦点回到缩略图） */
+.image-viewer:focus-visible { outline: none !important; }
+
+/* 降低动效：把动画、过渡与平滑滚动降到最小，避免前庭不适 */
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+}

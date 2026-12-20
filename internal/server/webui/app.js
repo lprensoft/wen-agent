@@ -20,6 +20,152 @@ const $ = (sel) => document.querySelector(sel);
 function withLang(url) {
   return url + (url.includes("?") ? "&" : "?") + "lang=" + encodeURIComponent(I18N.lang);
 }
+
+// errText 把异常翻成可直接展示给用户的一句话。服务端返回的 error 原样保留（调用方
+// 已把它包进 Error.message）；断网或服务不可达时 fetch 抛出的 TypeError 各浏览器
+// 措辞不同，统一换成一句能看懂的提示。
+function isNetworkError(e) {
+  if (!e) return false;
+  const msg = String(e.message || "");
+  if (e.name === "TypeError") {
+    return msg === "" || /fetch|network|load failed|connection|socket/i.test(msg);
+  }
+  return /networkerror|failed to fetch|load failed|network request failed/i.test(msg);
+}
+
+function errText(e) {
+  if (e === null || e === undefined) return t("common.unknownError");
+  if (typeof e === "string") return e || t("common.unknownError");
+  if (isNetworkError(e)) return t("common.networkError");
+  return e.message || t("common.unknownError");
+}
+
+// ---------- 全局轻提示（toast） ----------
+// 不拦截点击、可堆叠、自动消失；同一文案重复触发时只重置计时器，不无限堆叠。
+const TOAST_TTL = 4000;
+const TOAST_MAX = 4;
+const toastEntries = new Map(); // kind|msg -> { el, timer }
+
+function dismissToast(key) {
+  const entry = toastEntries.get(key);
+  if (!entry) return;
+  clearTimeout(entry.timer);
+  if (entry.el && entry.el.parentNode) entry.el.remove();
+  toastEntries.delete(key);
+}
+
+function showToast(msg, kind = "info") {
+  if (!msg) return;
+  const container = $("#toast-container");
+  if (!container) return;
+  const k = kind === "success" || kind === "error" ? kind : "info";
+  const key = k + "|" + msg;
+  const existing = toastEntries.get(key);
+  if (existing) {
+    clearTimeout(existing.timer);
+    existing.timer = setTimeout(() => dismissToast(key), TOAST_TTL);
+    return;
+  }
+  while (toastEntries.size >= TOAST_MAX) {
+    dismissToast(toastEntries.keys().next().value);
+  }
+  const el = document.createElement("div");
+  el.className = "toast toast-" + k;
+  el.setAttribute("role", k === "error" ? "alert" : "status");
+  el.textContent = msg;
+  container.appendChild(el);
+  const timer = setTimeout(() => dismissToast(key), TOAST_TTL);
+  toastEntries.set(key, { el, timer });
+}
+
+// ---------- 弹窗焦点管理 ----------
+// 所有 modal-overlay 与图片查看器共用一叠：打开时记住触发元素并把焦点移入，
+// Tab/Shift+Tab 只在最上层循环，关闭时把焦点还给触发元素（若它还在 DOM 里）。
+const modalFocusStack = [];
+
+function focusableIn(root) {
+  const selector = 'a[href], button, input, select, textarea, [tabindex]:not([tabindex="-1"])';
+  return [...root.querySelectorAll(selector)].filter((el) => {
+    if (el.disabled || el.hidden) return false;
+    if (el.getAttribute("aria-hidden") === "true") return false;
+    if (el.closest(".hidden")) return false;
+    const style = window.getComputedStyle(el);
+    return style.display !== "none" && style.visibility !== "hidden" && el.getClientRects().length > 0;
+  });
+}
+
+function pushModalFocus(overlay, initialTarget) {
+  if (!overlay) return;
+  if (!modalFocusStack.some((item) => item.overlay === overlay)) {
+    const active = document.activeElement;
+    const prev = active && active !== document.body ? active : null;
+    modalFocusStack.push({ overlay, prev });
+  }
+  const root = overlay.querySelector(".modal") || overlay;
+  const items = focusableIn(root);
+  const target = initialTarget || items[0] || root;
+  if (target && typeof target.focus === "function") {
+    if (target === root && !root.hasAttribute("tabindex")) root.setAttribute("tabindex", "-1");
+    target.focus({ preventScroll: true });
+  }
+}
+
+function popModalFocus(overlay) {
+  let idx = -1;
+  for (let i = modalFocusStack.length - 1; i >= 0; i--) {
+    if (modalFocusStack[i].overlay === overlay) { idx = i; break; }
+  }
+  if (idx < 0) return;
+  const item = modalFocusStack.splice(idx, 1)[0];
+  if (idx !== modalFocusStack.length) return; // 关的不是最上层：焦点留给更上面那层
+  const prev = item.prev;
+  if (prev && document.contains(prev) && typeof prev.focus === "function") {
+    prev.focus({ preventScroll: true });
+  }
+}
+
+function topModalOverlay() {
+  while (modalFocusStack.length) {
+    const layer = modalFocusStack[modalFocusStack.length - 1];
+    if (!document.contains(layer.overlay) || layer.overlay.classList.contains("hidden")) {
+      modalFocusStack.pop();
+      continue;
+    }
+    return layer.overlay;
+  }
+  return null;
+}
+
+document.addEventListener("keydown", (e) => {
+  if (e.key !== "Tab") return;
+  const overlay = topModalOverlay();
+  if (!overlay) return;
+  const root = overlay.querySelector(".modal") || overlay;
+  const items = focusableIn(root);
+  if (!items.length) {
+    if (!overlay.hasAttribute("tabindex")) overlay.setAttribute("tabindex", "-1");
+    e.preventDefault();
+    overlay.focus({ preventScroll: true });
+    return;
+  }
+  const active = document.activeElement;
+  const idx = items.indexOf(active);
+  if (e.shiftKey) {
+    if (idx <= 0) {
+      e.preventDefault();
+      items[items.length - 1].focus();
+    }
+  } else if (idx === -1 || idx === items.length - 1) {
+    e.preventDefault();
+    items[0].focus();
+  }
+});
+
+// 尊重系统「减少动态效果」偏好：滚动定位从 smooth 退回 auto。
+const reducedMotionQuery = window.matchMedia("(prefers-reduced-motion: reduce)");
+function motionBehavior() {
+  return reducedMotionQuery.matches ? "auto" : "smooth";
+}
 const messagesEl = $("#messages");
 const sessionListEl = $("#session-list");
 const inputEl = $("#input");
@@ -439,7 +585,7 @@ async function quickSwitchModel(provider, model) {
     renderModelLabel();
   } catch (e) {
     modelLabel.textContent = prev;
-    addError(t("chat.modelSwitchFailed", { msg: e.message }));
+    addError(t("chat.modelSwitchFailed", { msg: errText(e) }));
   }
 }
 
@@ -632,6 +778,7 @@ let sessionsSeq = 0; // 列表刷新的序号，防止慢的旧响应盖掉新�
 let sessionsCache = [];
 let sessionQuery = "";
 let showArchived = false;
+let sessionsLoadFailed = false; // 连续失败只提示一次，成功恢复后复位
 
 const SESSION_ICONS = {
   pin: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 17v5"/><path d="M9 10.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24V16a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V7a1 1 0 0 1 1-1 2 2 0 0 0 0-4H8a2 2 0 0 0 0 4 1 1 0 0 1 1 1z"/></svg>',
@@ -659,7 +806,7 @@ async function patchSession(id, patch) {
     await updateSessionMeta(id, patch);
     await loadSessions();
   } catch (err) {
-    addSysBlock(t("session.updateFailed", { msg: err.message || t("common.unknownError") }));
+    addSysBlock(t("session.updateFailed", { msg: errText(err) }));
   }
 }
 
@@ -670,24 +817,26 @@ let confirmResolve = null;
 
 function askConfirm({ title, message, confirmLabel }) {
   return new Promise((resolve) => {
-    if (confirmResolve) confirmResolve(false); // 上一张还没答就来了新的，旧的按取消收场
+    if (confirmResolve) settleConfirm(false); // 上一张还没答就来了新的，旧的按取消收场
     confirmResolve = resolve;
     $("#confirm-title").textContent = title || "";
     $("#confirm-message").textContent = message || "";
     $("#btn-confirm-ok").textContent = confirmLabel || t("common.confirm");
     confirmModal.classList.remove("hidden");
-    setTimeout(() => $("#btn-confirm-cancel").focus(), 0);
+    pushModalFocus(confirmModal, $("#btn-confirm-cancel"));
   });
 }
 
 function settleConfirm(result) {
   if (!confirmResolve) {
     confirmModal.classList.add("hidden");
+    popModalFocus(confirmModal);
     return;
   }
   const resolve = confirmResolve;
   confirmResolve = null;
   confirmModal.classList.add("hidden");
+  popModalFocus(confirmModal);
   resolve(result);
 }
 
@@ -715,13 +864,14 @@ function openRenameModal(m) {
   renameInput.value = m.title || "";
   showRenameError("");
   renameModal.classList.remove("hidden");
-  renameInput.focus();
+  pushModalFocus(renameModal, renameInput);
   renameInput.select();
 }
 
 function closeRenameModal() {
   renameModal.classList.add("hidden");
   renameTargetId = "";
+  popModalFocus(renameModal);
 }
 
 async function submitRename(e) {
@@ -741,7 +891,7 @@ async function submitRename(e) {
     closeRenameModal();
     await loadSessions();
   } catch (err) {
-    showRenameError(t("session.renameFailed", { msg: err.message || t("common.unknownError") }));
+    showRenameError(t("session.renameFailed", { msg: errText(err) }));
   } finally {
     renameSaving = false;
     saveBtn.disabled = false;
@@ -777,7 +927,7 @@ async function deleteSessionMeta(id) {
       throw new Error(err.error || `HTTP ${res.status}`);
     }
   } catch (err) {
-    addSysBlock(t("session.deleteFailed", { msg: err.message || t("common.unknownError") }));
+    showToast(t("session.deleteFailed", { msg: errText(err) }), "error");
     return;
   }
   if (currentSession === id) {
@@ -817,7 +967,7 @@ async function cleanupBackgroundSessions() {
     }
     result = await res.json();
   } catch (err) {
-    addSysBlock(t("session.cleanupRequestFailed", { msg: err.message || t("common.unknownError") }));
+    addSysBlock(t("session.cleanupRequestFailed", { msg: errText(err) }));
     await loadSessions();
     return;
   }
@@ -873,15 +1023,27 @@ async function loadSessions() {
   let metas;
   try {
     const res = await fetch("/api/sessions");
-    if (!res.ok) return;
+    if (!res.ok) throw new Error("HTTP " + res.status);
     metas = await res.json();
-  } catch {
+  } catch (e) {
+    // 失败保留已有列表与 DOM，不清空；30 秒轮询持续失败时只在首次（或状态变化）
+    // 时提示一次，成功恢复后把状态复位。
+    if (seq !== sessionsSeq) return;
+    if (!sessionsLoadFailed) {
+      sessionsLoadFailed = true;
+      showToast(t("session.loadFailed", { msg: errText(e) }), "error");
+    }
     return;
   }
   // 事件流、定时器与用户操作都可能同时拉起刷新：只让最后一次落地。
   if (seq !== sessionsSeq) return;
+  sessionsLoadFailed = false;
   sessionsCache = Array.isArray(metas) ? metas : [];
-  renderSessions();
+  try {
+    renderSessions();
+  } catch (err) {
+    console.error(err);
+  }
 }
 
 function renderSessions() {
@@ -950,6 +1112,7 @@ function renderSessions() {
       + (archived ? " archived" : "");
     li.dataset.id = m.id;
     li.title = label;
+    li.tabIndex = 0; // 键盘可聚焦：Enter / Space 选择会话
 
     const title = document.createElement("span");
     title.className = "title";
@@ -1009,6 +1172,13 @@ function renderSessions() {
     li.appendChild(actions);
 
     li.addEventListener("click", () => selectSession(m.id));
+    li.addEventListener("keydown", (e) => {
+      if (e.target !== li) return; // 内部操作按钮自己处理按键，不冒泡成选择会话
+      if (e.key === "Enter" || e.key === " ") {
+        e.preventDefault();
+        selectSession(m.id);
+      }
+    });
     sessionListEl.appendChild(li);
   }
 
@@ -1037,20 +1207,52 @@ async function newSession() {
 // 不能被「发送中禁止切换」挡住。
 async function selectSession(id, internal = false) {
   if (!internal && (busy || sending)) return;
+  const prevSession = currentSession;
+  const prevDomain = currentDomain;
   currentSession = id;
   currentDomain = "";
-  const res = await fetch(`/api/sessions/${id}`);
+  let res;
+  try {
+    res = await fetch(`/api/sessions/${id}`);
+  } catch (e) {
+    // 网络错误不能把当前会话清空：恢复原选中项，界面保持可用并给出提示。
+    if (currentSession !== id) return;
+    currentSession = prevSession;
+    currentDomain = prevDomain;
+    showToast(t("session.openFailed", { msg: errText(e) }), "error");
+    return;
+  }
   // 等待期间用户可能又点了别的会话：慢回来的旧响应直接丢掉，不能盖掉新选中
   // 的会话，也不能让旧消息按新会话 id 去拼图片与文件地址。
   if (currentSession !== id) return;
   if (!res.ok) {
-    currentSession = null;
-    currentDomain = "";
-    loadPinnedState();
-    await loadSessions();
+    let detail = "HTTP " + res.status;
+    const err = await res.json().catch(() => ({}));
+    if (err && err.error) detail = err.error;
+    if (res.status === 404) {
+      // 会话确实不在了：按原有逻辑清空当前会话并刷新列表。
+      currentSession = null;
+      currentDomain = "";
+      loadPinnedState();
+      await loadSessions();
+    } else {
+      // 其它请求失败（如 500）同样不把当前会话莫名清空。
+      currentSession = prevSession;
+      currentDomain = prevDomain;
+      showToast(t("session.openFailed", { msg: detail }), "error");
+    }
     return;
   }
-  const data = await res.json();
+  let data;
+  try {
+    data = await res.json();
+  } catch (e) {
+    if (currentSession !== id) return;
+    currentSession = prevSession;
+    currentDomain = prevDomain;
+    showToast(t("session.openFailed", { msg: errText(e) }), "error");
+    return;
+  }
   if (currentSession !== id) return;
   currentDomain = domainOf(data.messages);
   renderHistory(data.messages);
@@ -1278,8 +1480,18 @@ function addImages(container, images, before = null) {
     img.src = src;
     img.alt = t("chat.imageAlt");
     img.loading = "lazy";
+    img.tabIndex = 0; // 键盘可聚焦，打开查看器后焦点从这里还原
+    img.setAttribute("role", "button");
+    img.setAttribute("aria-label", t("chat.imageAlt"));
+    img.title = t("chat.imageAlt");
     // 气泡里只放缩略图，点开才按原尺寸看细节
-    img.addEventListener("click", () => openImageViewer(src));
+    img.addEventListener("click", () => openImageViewer(src, img));
+    img.addEventListener("keydown", (e) => {
+      if (e.key === "Enter" || e.key === " ") {
+        e.preventDefault();
+        openImageViewer(src, img);
+      }
+    });
     frag.appendChild(img);
   }
   if (before) container.insertBefore(frag, before);
@@ -1288,7 +1500,7 @@ function addImages(container, images, before = null) {
 
 // openImageViewer 打开一张原图。点击遮罩或按 Esc 关闭；图片本身就是遮罩的一部分，
 // 所以点图也能关，不需要另做关闭按钮。
-function openImageViewer(src) {
+function openImageViewer(src, trigger) {
   const overlay = document.createElement("div");
   overlay.className = "image-viewer";
   overlay.setAttribute("role", "dialog");
@@ -1303,6 +1515,7 @@ function openImageViewer(src) {
     overlay.remove();
     document.removeEventListener("keydown", onKey);
     document.body.classList.remove("viewing-image");
+    popModalFocus(overlay);
   };
   const onKey = (e) => {
     if (e.key === "Escape") close();
@@ -1310,7 +1523,12 @@ function openImageViewer(src) {
   overlay.addEventListener("click", close);
   document.addEventListener("keydown", onKey);
   document.body.classList.add("viewing-image");
+  // 记住真正的触发元素（缩略图）：鼠标点击不一定把焦点给它，先对齐再入栈。
+  if (trigger && trigger.isConnected && document.activeElement !== trigger && typeof trigger.focus === "function") {
+    trigger.focus({ preventScroll: true });
+  }
   document.body.appendChild(overlay);
+  pushModalFocus(overlay);
 }
 
 function formatFileSize(n) {
@@ -1717,7 +1935,7 @@ function addConfirmBlock(ev) {
     } catch (e) {
       allow.disabled = false;
       deny.disabled = false;
-      status.textContent = t("block.confirmSubmitFailed", { msg: e.message });
+      status.textContent = t("block.confirmSubmitFailed", { msg: errText(e) });
     }
   };
   deny.addEventListener("click", () => answer(false));
@@ -1792,6 +2010,7 @@ function renderPendingImages() {
     remove.type = "button";
     remove.textContent = "×";
     remove.title = t("common.delete");
+    remove.setAttribute("aria-label", t("common.delete"));
     remove.addEventListener("click", () => {
       pendingImages.splice(index, 1);
       renderPendingImages();
@@ -2238,7 +2457,7 @@ async function sendMessageNow(targetSession, retry = null) {
     } else if (!settleError && !sawTerminal) {
       // 网络或流中途断开时不知道服务端是否仍在执行或已经完成：不提供一键重试，
       // 结束时按服务端历史强制对齐，回收已经落盘的结果并避免重复副作用。
-      settleError = t("chat.requestFailed", { msg: e.message || t("common.unknownError") });
+      settleError = t("chat.requestFailed", { msg: errText(e) });
     }
   } finally {
     finishBubble();
@@ -2412,7 +2631,7 @@ async function runStatus() {
     if (Array.isArray(st.plugin_lines)) lines.push(...st.plugin_lines);
     addSysBlock(lines.join("\n"));
   } catch (e) {
-    addError(t("status.failed", { msg: e.message }));
+    addError(t("status.failed", { msg: errText(e) }));
   }
 }
 
@@ -2514,7 +2733,7 @@ async function runCompact() {
       addSysBlock(t("compact.done"));
     }
   } catch (e) {
-    addError(t("compact.failed", { msg: e.message }));
+    addError(t("compact.failed", { msg: errText(e) }));
   } finally {
     busy = false;
     sendBtn.disabled = false;
@@ -2527,7 +2746,12 @@ const settingsView = $("#settings-view");
 const settingsPluginsEl = $("#settings-plugins");
 
 async function openSettings() {
+  const wasHidden = settingsView.classList.contains("hidden");
   settingsView.classList.remove("hidden");
+  if (wasHidden) {
+    const backBtn = $("#btn-settings-back");
+    if (backBtn) backBtn.focus({ preventScroll: true });
+  }
   settingsPluginsEl.textContent = t("common.loading");
   loadModels();
   loadEmbedding();
@@ -2545,7 +2769,7 @@ async function loadSettingsPlugins() {
   try {
     renderSettingsPlugins(await fetch(withLang("/api/plugins")).then((r) => r.json()));
   } catch (e) {
-    settingsPluginsEl.textContent = t("settings.plugins.loadFailed", { msg: e.message });
+    settingsPluginsEl.textContent = t("settings.plugins.loadFailed", { msg: errText(e) });
   }
 }
 
@@ -2608,7 +2832,7 @@ async function loadState() {
     renderState(await res.json());
   } catch (e) {
     stateLoadFailed = true;
-    stateEl.textContent = t("settings.state.loadFailed", { msg: e.message });
+    stateEl.textContent = t("settings.state.loadFailed", { msg: errText(e) });
   } finally {
     stateLoading = false;
     if (stateReloadQueued) {
@@ -2944,7 +3168,7 @@ function startStateEdit(payload) {
   showStateEditError("");
   stateEditModal.classList.remove("hidden");
   const first = stateEditForm.querySelector("input,textarea,select");
-  if (first) first.focus();
+  pushModalFocus(stateEditModal, first || undefined);
 }
 
 async function runDirectStateEdit(payload) {
@@ -2953,7 +3177,7 @@ async function runDirectStateEdit(payload) {
   try {
     await submitStateEdit(payload, {}, {});
   } catch (e) {
-    showStatePageError(e.message);
+    showStatePageError(errText(e));
   } finally {
     stateEditSaving = false;
   }
@@ -2962,6 +3186,7 @@ async function runDirectStateEdit(payload) {
 function closeStateEdit() {
   if (stateEditModal) stateEditModal.classList.add("hidden");
   stateEditPending = null;
+  if (stateEditModal) popModalFocus(stateEditModal);
 }
 
 function showStateEditError(msg) {
@@ -3063,7 +3288,7 @@ if (stateEditForm) {
     try {
       await submitStateEdit(stateEditPending, values, originals);
     } catch (err) {
-      showStateEditError(t("settings.state.editFailed", { msg: err.message }));
+      showStateEditError(t("settings.state.editFailed", { msg: errText(err) }));
     } finally {
       stateEditSaving = false;
       if (stateEditSaveBtn) stateEditSaveBtn.disabled = false;
@@ -3120,6 +3345,8 @@ const btnDayPrev = $("#btn-day-prev");
 const btnDayNext = $("#btn-day-next");
 const btnDayToday = $("#btn-day-today");
 const btnDayRefresh = $("#btn-day-refresh");
+const dayWeekEl = $("#day-week");
+const dayFiltersEl = $("#day-filters");
 const DAY_SOURCE_KEYS = {
   memory: "settings.day.source.memory",
   life_event: "settings.day.source.life_event",
@@ -3139,6 +3366,16 @@ let dayWantToday = false;
 let dayToday = "";
 // dayReqSeq 丢弃迟到的响应：连点前一天时后到的旧请求不能盖掉新选的那一天。
 let dayReqSeq = 0;
+// 来源筛选：只过滤时间线展示，不改数据；翻页时若新日期没有该来源则回退到全部。
+let daySourceFilter = "all";
+let lastDaySnap = null;
+// 日期条打点缓存：键为「语言|日期」，60 秒内复用；切换语言后键不同自然失效。
+// 只对这七天并行请求，不逐日扫整月。
+const DAY_DOT_TTL = 60000;
+const dayDotCache = new Map(); // key -> { has, at }
+const dayDotsPending = new Set(); // 正在请求中的缓存键，避免同一天重复发请求
+let dayWeekKey = "";
+let dayWeekSeq = 0;
 
 function pad2(n) {
   return String(n).padStart(2, "0");
@@ -3176,6 +3413,140 @@ function timeStrOf(iso) {
 function daySourceLabel(source) {
   const key = DAY_SOURCE_KEYS[source];
   return key ? t(key) : source || "";
+}
+
+// 来源筛选按 kind/source 归类：日记用日记标题做筛选项，其余用来源翻译。
+function dayFilterKey(ev) {
+  if (ev && ev.kind === "diary") return "diary";
+  return (ev && ev.source) || "other";
+}
+
+function dayFilterLabel(key) {
+  return key === "diary" ? t("settings.day.diaryTitle") : daySourceLabel(key);
+}
+
+function dayCacheKey(date) {
+  return I18N.lang + "|" + date;
+}
+
+function dayCacheGet(date) {
+  const key = dayCacheKey(date);
+  const entry = dayDotCache.get(key);
+  if (!entry) return null;
+  if (Date.now() - entry.at > DAY_DOT_TTL) {
+    dayDotCache.delete(key);
+    return null;
+  }
+  return entry.has;
+}
+
+function dayCacheSet(date, has) {
+  dayDotCache.set(dayCacheKey(date), { has: !!has, at: Date.now() });
+}
+
+function setDayWeekDot(date, has) {
+  if (!dayWeekEl) return;
+  const btn = dayWeekEl.querySelector('.day-week-cell[data-date="' + date + '"]');
+  const dot = btn && btn.querySelector(".day-week-dot");
+  if (dot) dot.classList.toggle("hidden", !has);
+}
+
+function applyDayDotCache() {
+  if (!dayWeekEl) return;
+  for (const btn of dayWeekEl.querySelectorAll(".day-week-cell")) {
+    const cached = dayCacheGet(btn.dataset.date);
+    const dot = btn.querySelector(".day-week-dot");
+    if (dot && cached !== null) dot.classList.toggle("hidden", !cached);
+  }
+}
+
+// fetchDayWeekDots 只对当前七天里未缓存的日期并行请求；选中的那天由主列表的
+// loadDay 在成功时写缓存并打点，这里跳过以免重复请求。失败静默不显示点。
+function fetchDayWeekDots(dates, seq) {
+  const jobs = [];
+  for (const ds of dates) {
+    if (ds === daySelected) continue;
+    const ck = dayCacheKey(ds);
+    if (dayCacheGet(ds) !== null) continue;
+    if (dayDotsPending.has(ck)) continue;
+    dayDotsPending.add(ck);
+    jobs.push((async () => {
+      try {
+        const res = await fetch(withLang("/api/day?date=" + encodeURIComponent(ds)));
+        if (!res.ok) return;
+        const snap = await res.json();
+        const has = !!(snap && Array.isArray(snap.events) && snap.events.length > 0);
+        dayCacheSet(ds, has);
+        // 序号拦住旧一周去动新周历；点按日期定位，这一天若仍在新一周里就补上
+        // 它自己的点（不会覆盖别的日期），已翻走的日期查不到 DOM 自然跳过。
+        if (seq === dayWeekSeq || (dayWeekEl && dayWeekEl.querySelector('.day-week-cell[data-date="' + ds + '"]'))) {
+          setDayWeekDot(ds, has);
+        }
+      } catch {
+        // 打点只是辅助信息：失败不显示点，也不打扰主列表
+      } finally {
+        dayDotsPending.delete(ck);
+      }
+    })());
+  }
+}
+
+// renderDayWeek 以选中日期为中心画七天：选中日高亮、今天有标记、未来日期不可点。
+// 打点基于 /api/day?date=YYYY-MM-DD，只请求这七天里的日期，不扫整月。
+function renderDayWeek() {
+  if (!dayWeekEl) return;
+  const base = parseDateStr(daySelected || dayToday || "");
+  if (!base) {
+    dayWeekEl.textContent = "";
+    dayWeekKey = "";
+    return;
+  }
+  const key = [daySelected, dayToday, I18N.lang].join("|");
+  if (key === dayWeekKey) {
+    applyDayDotCache();
+    const dates = [...dayWeekEl.querySelectorAll(".day-week-cell")].map((el) => el.dataset.date);
+    fetchDayWeekDots(dates, dayWeekSeq);
+    return;
+  }
+  dayWeekKey = key;
+  const seq = ++dayWeekSeq;
+  dayWeekEl.textContent = "";
+  const weekdayFmt = new Intl.DateTimeFormat(I18N.locale, { weekday: "short" });
+  const dates = [];
+  for (let i = -3; i <= 3; i++) {
+    const d = new Date(base.getFullYear(), base.getMonth(), base.getDate() + i);
+    const ds = dateStrOf(d);
+    dates.push(ds);
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "day-week-cell";
+    btn.dataset.date = ds;
+    const future = !!(dayToday && ds > dayToday);
+    if (future) btn.disabled = true;
+    if (ds === daySelected) {
+      btn.classList.add("selected");
+      btn.setAttribute("aria-current", "date");
+    }
+    if (dayToday && ds === dayToday) btn.classList.add("today");
+    const wd = document.createElement("span");
+    wd.className = "day-week-wd";
+    wd.textContent = weekdayFmt.format(d);
+    const num = document.createElement("span");
+    num.className = "day-week-num";
+    num.textContent = String(d.getDate());
+    const dot = document.createElement("span");
+    dot.className = "day-week-dot hidden";
+    dot.setAttribute("aria-hidden", "true");
+    btn.append(wd, num, dot);
+    let label = t("settings.day.pickDate", { date: ds });
+    if (dayToday && ds === dayToday) label += " · " + t("settings.day.today");
+    btn.title = label;
+    btn.setAttribute("aria-label", label);
+    if (!future) btn.addEventListener("click", () => loadDay(ds));
+    dayWeekEl.appendChild(btn);
+  }
+  applyDayDotCache();
+  fetchDayWeekDots(dates, seq);
 }
 
 function syncDayControls() {
@@ -3216,6 +3587,12 @@ async function loadDay(date) {
     syncDayControls();
   }
 
+  if (daySelected || dayToday) renderDayWeek();
+  if (dayFiltersEl) {
+    dayFiltersEl.textContent = "";
+    dayFiltersEl.classList.add("hidden");
+  }
+
   const seq = ++dayReqSeq;
   dayEl.textContent = t("common.loading");
   dayMetaEl.classList.remove("error");
@@ -3236,10 +3613,13 @@ async function loadDay(date) {
     daySelected = dayLoaded;
     dayWantToday = false;
     syncDayControls();
+    // 主列表这一份顺手写进打点缓存，周历里选中的那天不必再单独请求。
+    dayCacheSet(dayLoaded, Array.isArray(snap.events) && snap.events.length > 0);
+    renderDayWeek();
     renderDay(snap);
   } catch (e) {
     if (seq !== dayReqSeq) return;
-    dayEl.textContent = t("settings.day.loadFailed", { msg: e.message });
+    dayEl.textContent = t("settings.day.loadFailed", { msg: errText(e) });
   }
 }
 
@@ -3286,12 +3666,47 @@ function renderDayEvent(ev, showTime = false) {
   return card;
 }
 
+function renderDayFilters(keys) {
+  if (!dayFiltersEl) return;
+  dayFiltersEl.textContent = "";
+  if (!keys.length) {
+    dayFiltersEl.classList.add("hidden");
+    return;
+  }
+  dayFiltersEl.classList.remove("hidden");
+  const add = (value, label) => {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "day-filter-chip" + (daySourceFilter === value ? " active" : "");
+    btn.setAttribute("aria-pressed", daySourceFilter === value ? "true" : "false");
+    btn.textContent = label;
+    btn.addEventListener("click", () => {
+      if (daySourceFilter === value) return;
+      daySourceFilter = value;
+      if (lastDaySnap) renderDay(lastDaySnap); // 只重排展示，不重新请求、不改数据
+    });
+    dayFiltersEl.appendChild(btn);
+  };
+  add("all", t("settings.day.filter.all"));
+  for (const key of keys) add(key, dayFilterLabel(key));
+}
+
 function renderDay(snap) {
   if (!dayEl) return;
+  lastDaySnap = snap || null;
   const events = (snap && snap.events) || [];
   dayEl.textContent = "";
   dayMetaEl.classList.remove("error");
   dayMetaEl.textContent = t("settings.day.count", { n: events.length });
+
+  // 按当天实际出现的来源/种类生成筛选项；之前选的来源在新日期不存在时回退到全部。
+  const filterKeys = [];
+  for (const ev of events) {
+    const k = dayFilterKey(ev);
+    if (!filterKeys.includes(k)) filterKeys.push(k);
+  }
+  if (daySourceFilter !== "all" && !filterKeys.includes(daySourceFilter)) daySourceFilter = "all";
+  renderDayFilters(filterKeys);
 
   if (!events.length) {
     const empty = document.createElement("div");
@@ -3302,11 +3717,28 @@ function renderDay(snap) {
     return;
   }
 
+  // 筛选统一作用于事件列表（含日记摘要与其他故事线），不改原始数据。
+  const active = daySourceFilter === "all"
+    ? events
+    : events.filter((ev) => dayFilterKey(ev) === daySourceFilter);
+  if (daySourceFilter === "all") {
+    dayMetaEl.textContent = t("settings.day.count", { n: events.length });
+  } else {
+    dayMetaEl.textContent = t("settings.day.countFiltered", { total: events.length, n: active.length });
+  }
+  if (!active.length) {
+    const empty = document.createElement("div");
+    empty.className = "state-empty";
+    empty.textContent = t("settings.day.filterEmpty");
+    dayEl.append(empty);
+    return;
+  }
+
   // 当前人格只展开自己的域（没有当前人格时只认共享域），其余故事线默认折叠。
   const domain = currentDomain;
   const primary = [];
   const others = [];
-  for (const ev of events) {
+  for (const ev of active) {
     const mine = domain === "" ? !ev.domain : ev.domain === domain;
     if (mine) primary.push(ev);
     else others.push(ev);
@@ -3338,7 +3770,11 @@ function renderDay(snap) {
   }
 
   // 今天还没收束：已经有定时事件却还没有当日摘要时提示一句。
-  if (dayToday && dayLoaded === dayToday && timed.length && !summaries.length) {
+  // 这一判断用未筛选的完整事件，避免筛选藏掉摘要后误报。
+  const own = (ev) => (domain === "" ? !ev.domain : ev.domain === domain);
+  const hasOwnTimed = events.some((ev) => own(ev) && !!ev.at);
+  const hasOwnSummary = events.some((ev) => own(ev) && !ev.at);
+  if (dayToday && dayLoaded === dayToday && hasOwnTimed && !hasOwnSummary) {
     const note = document.createElement("div");
     note.className = "state-more";
     note.textContent = t("settings.day.todayPending");
@@ -3450,7 +3886,7 @@ async function jumpToStateEdit(ev) {
     } catch (e) {
       if (seq !== stateJumpSeq || !stateSectionActive()) return;
       stateMetaEl.classList.add("error");
-      stateMetaEl.textContent = t("settings.day.editLoadFailed", { msg: e.message || t("common.unknownError") });
+      stateMetaEl.textContent = t("settings.day.editLoadFailed", { msg: errText(e) });
       return;
     }
     if (seq !== stateJumpSeq || !stateSectionActive() || stateEditOpen()) return;
@@ -3472,7 +3908,7 @@ async function jumpToStateEdit(ev) {
     const parent = det.parentElement;
     det = parent ? parent.closest("details") : null;
   }
-  target.scrollIntoView({ block: "center", behavior: "smooth" });
+  target.scrollIntoView({ block: "center", behavior: motionBehavior() });
   target.classList.add("state-jump-highlight");
   setTimeout(() => target.classList.remove("state-jump-highlight"), 2000);
   const btns = [...target.querySelectorAll(".state-row-actions .state-edit-btn[data-has-fields='1']")];
@@ -3511,7 +3947,22 @@ if (btnDayToday) {
   btnDayToday.addEventListener("click", () => loadDay(""));
 }
 if (btnDayRefresh) {
-  btnDayRefresh.addEventListener("click", () => loadSelectedDay());
+  btnDayRefresh.addEventListener("click", () => {
+    // 手动刷新连打点缓存一起作废，立即重新取这一周有没有记录。
+    dayDotCache.clear();
+    dayWeekKey = "";
+    loadSelectedDay();
+  });
+}
+
+// 聊天页顶部「她的一天」入口：打开设置页对应栏目并要求服务端今天（跨时区以服务端为准）。
+const chatDayBtn = $("#btn-open-day");
+if (chatDayBtn) {
+  chatDayBtn.addEventListener("click", () => {
+    dayWantToday = true; // openSettings 里的 loadSelectedDay 会请求服务端今天
+    showSettingsSection("day");
+    openSettings();
+  });
 }
 
 // ---------- 访问控制 ----------
@@ -3542,7 +3993,7 @@ async function loadAccessState() {
     for (const id of ["#access-current", "#access-new", "#access-confirm"]) $(id).disabled = locked;
   } catch (e) {
     accessStateEl.className = "access-state warn";
-    accessStateEl.textContent = t("access.stateFailed", { msg: e.message });
+    accessStateEl.textContent = t("access.stateFailed", { msg: errText(e) });
   }
 }
 
@@ -3572,7 +4023,7 @@ $("#access-form").addEventListener("submit", async (e) => {
     await loadAccessState();
     // 改口令会踢掉所有会话。本机来源靠回环免认证仍在，远程来源会在下一个请求上被弹回登录页。
   } catch (err) {
-    accessErrorEl.textContent = t("access.saveFailedMsg", { msg: err.message });
+    accessErrorEl.textContent = t("access.saveFailedMsg", { msg: errText(err) });
     accessErrorEl.classList.remove("hidden");
   }
 });
@@ -3587,6 +4038,8 @@ function closeSettings() {
   // 关闭后马上重新打开也一样，旧跳转的序号已经不在了。
   stateJumpSeq++;
   settingsView.classList.add("hidden");
+  const gear = $("#btn-settings");
+  if (gear) gear.focus({ preventScroll: true });
   // 设置页里也能改当前模型，回到聊天界面时把工具条上的显示对齐
   loadModelSwitcher();
   // 被盖住期间到达的内容还没画出来，也就不该算已读：回聊天时先同步再刷列表。
@@ -3600,13 +4053,90 @@ function closeSettings() {
 // 与 internal/plugin 的 SourceBuiltin / SourceExternal 对应
 const SOURCE_LABEL_KEYS = { builtin: "settings.plugins.source.builtin", external: "settings.plugins.source.external" };
 
+const pluginSearchEl = $("#plugin-search");
+const pluginFilterEl = $("#plugin-filter");
+const pluginBadgeEl = $("#plugins-badge");
+let pluginsCache = [];
+let pluginsLoaded = false;
+let pluginQuery = "";
+let pluginFilter = "all";
+
+function pluginStatusMatches(p) {
+  const wanted = p.wanted ?? p.enabled; // 与卡片开关一致：表示「想开」而不是「此刻跑着」
+  if (pluginFilter === "enabled") return !!wanted;
+  if (pluginFilter === "disabled") return !wanted;
+  if (pluginFilter === "problem") {
+    return !!p.init_error
+      || (p.unmet || []).length > 0
+      || (!!p.enabled && (p.conflicting || []).length > 0);
+  }
+  return true;
+}
+
+function pluginSearchText(p) {
+  const parts = [p.name, p.description, p.category, p.category_key, p.source];
+  if (SOURCE_LABEL_KEYS[p.source]) parts.push(t(SOURCE_LABEL_KEYS[p.source]));
+  if (p.has_prompt) parts.push(t("settings.plugins.hasPrompt"));
+  if ((p.requires || []).length) parts.push(t("settings.plugins.requires", { names: I18N.list(p.requires) }));
+  if ((p.conflicting || []).length) parts.push(t("settings.plugins.conflicts", { names: I18N.list(p.conflicting) }));
+  if ((p.unmet || []).length) parts.push(t("settings.plugins.blocked", { names: I18N.list(p.unmet) }));
+  if (p.init_error) parts.push(t("settings.plugins.initFailed"), p.init_error);
+  return parts.filter(Boolean).join(" ").toLowerCase();
+}
+
+function updatePluginsBadge(list) {
+  if (!pluginBadgeEl) return;
+  const count = (list || []).filter((p) => p && p.init_error).length;
+  pluginBadgeEl.classList.toggle("hidden", count === 0);
+  pluginBadgeEl.textContent = count ? String(count) : "";
+  if (count) {
+    const label = t("settings.plugins.errorBadge", { n: count });
+    pluginBadgeEl.title = label;
+    pluginBadgeEl.setAttribute("aria-label", label);
+  } else {
+    pluginBadgeEl.removeAttribute("title");
+    pluginBadgeEl.removeAttribute("aria-label");
+  }
+}
+
+function syncPluginFilterButtons() {
+  if (!pluginFilterEl) return;
+  for (const btn of pluginFilterEl.querySelectorAll("[data-plugin-filter]")) {
+    btn.classList.toggle("active", btn.dataset.pluginFilter === pluginFilter);
+  }
+}
+
 // 按功能分组分节展示：组间与组内都保持注册顺序（分组名随每个插件由后端给出），
 // 未声明分组的插件（如外源插件）由后端归入「其他」，自然落在最后。
+// 搜索/筛选状态放在模块变量里，切换插件开关或保存配置后重渲染不会丢失。
 function renderSettingsPlugins(list) {
+  pluginsCache = Array.isArray(list) ? list : [];
+  pluginsLoaded = true;
+  updatePluginsBadge(pluginsCache);
+  renderSettingsPluginsView();
+}
+
+function renderSettingsPluginsView() {
+  if (!pluginsLoaded) return;
   settingsPluginsEl.textContent = "";
+  const q = pluginQuery.trim().toLowerCase();
+  const filtered = pluginsCache.filter((p) => {
+    if (!pluginStatusMatches(p)) return false;
+    if (!q) return true;
+    return pluginSearchText(p).includes(q);
+  });
+  if (!filtered.length) {
+    const empty = document.createElement("div");
+    empty.className = "state-empty plugin-empty";
+    empty.textContent = pluginsCache.length === 0
+      ? t("settings.plugins.empty")
+      : t("settings.plugins.noMatch");
+    settingsPluginsEl.appendChild(empty);
+    return;
+  }
   const order = [];
   const byCat = new Map();
-  for (const p of list) {
+  for (const p of filtered) {
     // 按稳定标识分组、按译名展示：分组的展示名会随界面语言变，拿它当身份的话，
     // 同一组会因为译名不同而裂成两组。后端未声明分组的插件已被归进 other。
     const key = p.category_key || "other";
@@ -3626,6 +4156,23 @@ function renderSettingsPlugins(list) {
     settingsPluginsEl.append(title, grid);
   }
 }
+
+if (pluginSearchEl) {
+  pluginSearchEl.addEventListener("input", () => {
+    pluginQuery = pluginSearchEl.value;
+    renderSettingsPluginsView();
+  });
+}
+if (pluginFilterEl) {
+  pluginFilterEl.addEventListener("click", (e) => {
+    const btn = e.target.closest("[data-plugin-filter]");
+    if (!btn) return;
+    pluginFilter = btn.dataset.pluginFilter || "all";
+    syncPluginFilterButtons();
+    renderSettingsPluginsView();
+  });
+}
+syncPluginFilterButtons();
 
 function buildPluginCard(p) {
   const card = document.createElement("div");
@@ -3657,6 +4204,7 @@ function buildPluginCard(p) {
     gear.type = "button";
     gear.className = "btn-icon btn-square btn-gear";
     gear.title = t("settings.plugins.configure");
+    gear.setAttribute("aria-label", t("settings.plugins.configure"));
     gear.innerHTML = gearIconSVG;
     gear.addEventListener("click", () => openPluginConfig(p));
     actions.appendChild(gear);
@@ -3738,7 +4286,7 @@ function buildPluginCard(p) {
     } catch (e) {
       input.checked = !want; // 先回滚；服务端可能仍然保存了「想开」的意图
       input.disabled = false;
-      addError(t("settings.plugins.toggleFailed", { msg: e.message }));
+      showToast(t("settings.plugins.toggleFailed", { msg: errText(e) }), "error");
       // 初始化失败时 wanted 仍为 true，重新拉一次才能显示成「开 + 初始化失败」，
       // 用户才有机会再关掉、取消下次启动的自动重试。
       try {
@@ -3763,7 +4311,8 @@ document.addEventListener("keydown", (e) => {
   else if (!providerModal.classList.contains("hidden")) closeProviderModal();
   else if (!modelModal.classList.contains("hidden")) closeModelModal();
   else if (!actionModal.classList.contains("hidden")) closePluginAction();
-  else if (!configModal.classList.contains("hidden")) closePluginConfig();
+  else if (!configModal.classList.contains("hidden")) requestClosePluginConfig();
+  else if (stateEditModal && !stateEditModal.classList.contains("hidden")) closeStateEdit();
   else if (!settingsView.classList.contains("hidden")) closeSettings();
 });
 
@@ -3799,10 +4348,14 @@ function renderActionState(st) {
 // 触发插件操作并弹出进展窗；长流程由插件在后台推进，这里只轮询展示。
 // draft 是配置弹窗里当前填写、尚未保存的值，随请求带给插件，使「测试」类操作
 // 能验证还没保存的配置。
-async function startPluginAction(pluginName, actionDef, draft) {
+async function startPluginAction(pluginName, actionDef, draft, trigger) {
   actionTitleEl.textContent = pluginName + " · " + actionDef.label;
   renderActionState({ message: t("settings.plugins.actionStarting") });
   actionModal.classList.remove("hidden");
+  if (trigger && trigger.isConnected && document.activeElement !== trigger && typeof trigger.focus === "function") {
+    trigger.focus({ preventScroll: true });
+  }
+  pushModalFocus(actionModal);
   const url =
     "/api/plugins/" + encodeURIComponent(pluginName) +
     "/actions/" + encodeURIComponent(actionDef.key);
@@ -3819,7 +4372,7 @@ async function startPluginAction(pluginName, actionDef, draft) {
       throw new Error(err.error || "HTTP " + res.status);
     }
   } catch (e) {
-    renderActionState({ status: "error", message: t("settings.plugins.actionStartFailed", { msg: e.message }) });
+    renderActionState({ status: "error", message: t("settings.plugins.actionStartFailed", { msg: errText(e) }) });
     return;
   }
   // 连不上时不立刻判死：有的操作会把服务重启掉（程序更新就是），那期间这里必然
@@ -3859,7 +4412,7 @@ async function startPluginAction(pluginName, actionDef, draft) {
     } catch (e) {
       misses += 1;
       if (misses > maxMisses) {
-        renderActionState({ status: "error", message: t("settings.plugins.actionPollFailed", { msg: e.message }) });
+        renderActionState({ status: "error", message: t("settings.plugins.actionPollFailed", { msg: errText(e) }) });
         actionPollTimer = null;
         return;
       }
@@ -3883,6 +4436,7 @@ function closePluginAction() {
     clearTimeout(actionPollTimer);
     actionPollTimer = null;
   }
+  popModalFocus(actionModal);
 }
 
 $("#btn-action-close").addEventListener("click", closePluginAction);
@@ -3904,6 +4458,8 @@ const configErrorEl = $("#plugin-config-error");
 const configSaveBtn = $("#btn-config-save");
 
 let configPlugin = null; // 当前编辑的插件状态
+let configInitial = null; // 打开弹窗时的表单值快照（readConfigValues 的 JSON）
+let configClosePending = false; // 未保存确认进行中：避免连点重复弹确认
 let configInputs = new Map(); // 配置项 key -> 输入元素
 // 操作 key -> {btn, desc, action}：操作结束后就地更新文案用。action 是这个按钮此刻对应的
 // 那份操作声明，点击时现取——它带着展示凭据（token），文案刷新了而凭据还是旧的，
@@ -3935,7 +4491,7 @@ function openPluginConfig(p) {
     // 点击时现取这个按钮当前对应的操作声明，不用闭包里捕获的那份：弹窗开着时文案与
     // 凭据会随 refreshOpenPluginActions 一起换新
     const entry = { btn: null, desc: null, action: a };
-    btn.addEventListener("click", () => startPluginAction(p.name, entry.action, readConfigValues()));
+    btn.addEventListener("click", () => startPluginAction(p.name, entry.action, readConfigValues(), btn));
     row.appendChild(btn);
     const desc = document.createElement("div");
     desc.className = "field-desc";
@@ -3951,9 +4507,11 @@ function openPluginConfig(p) {
   const hasFields = fields.length > 0;
   configSaveBtn.classList.toggle("hidden", !hasFields);
   $("#btn-config-reset").classList.toggle("hidden", !hasFields);
+  configClosePending = false;
+  configInitial = JSON.stringify(readConfigValues()); // 初始快照：关闭前判断有无未保存改动
   configModal.classList.remove("hidden");
   const first = configFormEl.querySelector("input, select, textarea");
-  if (first) first.focus();
+  pushModalFocus(configModal, first || undefined);
 }
 
 // 操作结束后就地更新配置弹窗里那几个按钮的文案。
@@ -3989,6 +4547,37 @@ async function refreshOpenPluginActions(name) {
 function closePluginConfig() {
   configModal.classList.add("hidden");
   configPlugin = null;
+  configInitial = null;
+  configClosePending = false;
+  popModalFocus(configModal);
+}
+
+// configIsDirty 按 readConfigValues() 的取值比较表单与打开时的快照：
+// 布尔/数字/文本沿用保存时的同一份归一规则，不另造一套比较语义。
+function configIsDirty() {
+  if (!configPlugin || configInitial === null) return false;
+  return JSON.stringify(readConfigValues()) !== configInitial;
+}
+
+// 用户主动关闭（取消 / 右上角 / 点遮罩 / Esc）时若有未保存改动先确认；
+// 取消确认就保持弹窗打开，保存成功走 closePluginConfig 不弹确认。
+async function requestClosePluginConfig() {
+  if (!configPlugin || configClosePending) return;
+  if (!configIsDirty()) {
+    closePluginConfig();
+    return;
+  }
+  configClosePending = true;
+  try {
+    const ok = await askConfirm({
+      title: t("settings.plugins.discardTitle"),
+      message: t("settings.plugins.discardConfirm"),
+      confirmLabel: t("settings.plugins.discardAction"),
+    });
+    if (ok) closePluginConfig();
+  } finally {
+    configClosePending = false;
+  }
 }
 
 // buildConfigField 按字段声明生成一行表单项，并登记其输入元素
@@ -4102,15 +4691,17 @@ async function savePluginConfig() {
     renderSettingsPlugins(await res.json());
     closePluginConfig();
   } catch (e) {
-    showConfigError(t("settings.plugins.saveFailed", { msg: e.message }));
+    const msg = t("settings.plugins.saveFailed", { msg: errText(e) });
+    showConfigError(msg);
+    showToast(msg, "error");
   } finally {
     configSaveBtn.disabled = false;
   }
 }
 
 $("#btn-config-save").addEventListener("click", savePluginConfig);
-$("#btn-config-cancel").addEventListener("click", closePluginConfig);
-$("#btn-config-close").addEventListener("click", closePluginConfig);
+$("#btn-config-cancel").addEventListener("click", requestClosePluginConfig);
+$("#btn-config-close").addEventListener("click", requestClosePluginConfig);
 $("#btn-config-reset").addEventListener("click", () => {
   if (!configPlugin) return;
   for (const f of configPlugin.config_fields || []) {
@@ -4123,7 +4714,7 @@ configFormEl.addEventListener("submit", (e) => {
   savePluginConfig();
 });
 configModal.addEventListener("mousedown", (e) => {
-  if (e.target === configModal) closePluginConfig(); // 点击遮罩关闭
+  if (e.target === configModal) requestClosePluginConfig(); // 点击遮罩关闭（未保存先确认）
 });
 
 // ---------- 模型配置 ----------
@@ -4149,7 +4740,7 @@ async function loadModels() {
     // 服务端按请求语言取的，不带的话页内切了语言这几处仍留在原来那门语言上。
     renderModels(await fetch(withLang("/api/models")).then((r) => r.json()));
   } catch (e) {
-    modelsEl.textContent = t("models.loadFailed", { msg: e.message });
+    modelsEl.textContent = t("models.loadFailed", { msg: errText(e) });
   }
 }
 
@@ -4263,6 +4854,7 @@ function fallbackButton(label, title, onClick, disabled) {
   btn.className = "btn-icon btn-square";
   btn.textContent = label;
   btn.title = title;
+  btn.setAttribute("aria-label", title);
   btn.disabled = !!disabled;
   btn.addEventListener("click", onClick);
   return btn;
@@ -4375,10 +4967,11 @@ async function saveFallbacks(fallbacks) {
   try {
     await putModels(payload);
   } catch (e) {
-    const msg = t("models.fallbacksSaveFailed", { msg: e.message });
+    const msg = t("models.fallbacksSaveFailed", { msg: errText(e) });
     // renderModels 开头会清空错误提示；先恢复界面，再把失败原因显示出来。
     renderModels(modelsDoc);
     showModelsError(msg);
+    showToast(msg, "error");
   }
 }
 
@@ -4493,6 +5086,7 @@ function iconButton(svg, title, onClick, extraClass) {
   btn.type = "button";
   btn.className = "btn-icon btn-square btn-gear" + (extraClass ? " " + extraClass : "");
   btn.title = title;
+  btn.setAttribute("aria-label", title);
   btn.innerHTML = svg;
   btn.addEventListener("click", onClick);
   return btn;
@@ -4513,7 +5107,9 @@ async function switchModel(provider, model) {
     }
     renderModels(await res.json());
   } catch (e) {
-    showModelsError(t("models.switchFailed", { msg: e.message }));
+    const msg = t("models.switchFailed", { msg: errText(e) });
+    showModelsError(msg);
+    showToast(msg, "error");
   }
 }
 
@@ -4526,7 +5122,9 @@ async function deleteProvider(name) {
   try {
     await putModels(payload);
   } catch (e) {
-    showModelsError(t("models.deleteFailed", { msg: e.message }));
+    const msg = t("models.deleteFailed", { msg: errText(e) });
+    showModelsError(msg);
+    showToast(msg, "error");
   }
 }
 
@@ -4542,7 +5140,9 @@ async function deleteModel(provider, id) {
   try {
     await putModels(payload);
   } catch (e) {
-    showModelsError(t("models.deleteFailed", { msg: e.message }));
+    const msg = t("models.deleteFailed", { msg: errText(e) });
+    showModelsError(msg);
+    showToast(msg, "error");
   }
 }
 
@@ -4571,7 +5171,7 @@ async function loadEmbedding() {
     if (!res.ok) throw new Error("HTTP " + res.status);
     renderEmbedding(await res.json());
   } catch (e) {
-    showEmbeddingMsg(t("embedding.loadFailed", { msg: e.message }));
+    showEmbeddingMsg(t("embedding.loadFailed", { msg: errText(e) }));
   }
 }
 
@@ -4678,7 +5278,9 @@ async function saveEmbedding() {
     renderEmbedding(await embeddingRequest("PUT", "/api/embedding", embeddingPayload()));
     showEmbeddingMsg(t("embedding.saved"), "ok");
   } catch (e) {
-    showEmbeddingMsg(t("embedding.saveFailed", { msg: e.message }));
+    const msg = t("embedding.saveFailed", { msg: errText(e) });
+    showEmbeddingMsg(msg);
+    showToast(msg, "error");
   } finally {
     saveBtn.disabled = false;
   }
@@ -4693,7 +5295,7 @@ async function testEmbedding() {
     const out = await embeddingRequest("POST", "/api/embedding/test", embeddingPayload());
     showEmbeddingMsg(t("embedding.testOk", { dimensions: out.dimensions }), "ok");
   } catch (e) {
-    showEmbeddingMsg(e.message);
+    showEmbeddingMsg(errText(e));
   } finally {
     testBtn.disabled = false;
   }
@@ -4717,11 +5319,12 @@ function openPresetModal() {
   presetListEl.appendChild(customPresetRow());
   presetModal.classList.remove("hidden");
   const first = presetListEl.querySelector("button");
-  if (first) first.focus();
+  pushModalFocus(presetModal, first || undefined);
 }
 
 function closePresetModal() {
   presetModal.classList.add("hidden");
+  popModalFocus(presetModal);
 }
 
 function presetRow(preset) {
@@ -4851,7 +5454,7 @@ function openProviderModal(name, preset) {
     base_url: urlInput, api_key: keyInput, prompt_cache: cacheSwitch.input };
 
   providerModal.classList.remove("hidden");
-  nameInput.focus();
+  pushModalFocus(providerModal, nameInput);
 }
 
 function closeProviderModal() {
@@ -4859,6 +5462,7 @@ function closeProviderModal() {
   providerEditing = null;
   providerEditingRef = "";
   pendingPresetModels = null;
+  popModalFocus(providerModal);
 }
 
 // kind：error（默认，红）/ info（进行中，蓝）/ ok（成功，绿）
@@ -4897,7 +5501,9 @@ async function saveProvider() {
     await putModels(payload);
     closeProviderModal();
   } catch (e) {
-    showProviderError(t("provider.saveFailed", { msg: e.message }));
+    const msg = t("provider.saveFailed", { msg: errText(e) });
+    showProviderError(msg);
+    showToast(msg, "error");
   }
 }
 
@@ -4935,7 +5541,7 @@ async function testProvider() {
     }
     showProviderError(t("provider.testOk", { model: model.id }), "ok");
   } catch (e) {
-    showProviderError(e.message);
+    showProviderError(errText(e));
   } finally {
     testBtn.disabled = false;
   }
@@ -5019,12 +5625,13 @@ function openModelModal(provider, id) {
   };
 
   modelModal.classList.remove("hidden");
-  idInput.focus();
+  pushModalFocus(modelModal, idInput);
 }
 
 function closeModelModal() {
   modelModal.classList.add("hidden");
   modelEditing = null;
+  popModalFocus(modelModal);
 }
 
 function showModelError(msg) {
@@ -5118,7 +5725,9 @@ async function saveModel() {
     await putModels(payload);
     closeModelModal();
   } catch (e) {
-    showModelError(t("model.saveFailed", { msg: e.message }));
+    const msg = t("model.saveFailed", { msg: errText(e) });
+    showModelError(msg);
+    showToast(msg, "error");
   }
 }
 
@@ -5172,7 +5781,7 @@ async function loadUsage() {
     // 换月份失败时不能让上一个月的数字留在屏幕上：那几个数会被当成新月份的。
     lastUsage = null;
     clearUsageBody();
-    usageEls.note.textContent = t("settings.usage.loadFailed", { msg: e.message });
+    usageEls.note.textContent = t("settings.usage.loadFailed", { msg: errText(e) });
     usageEls.note.classList.add("error");
   }
 }
@@ -5468,8 +6077,10 @@ async function saveUsageBudget(inputs, baseline, errEl, saveBtn, forceApply) {
     await loadUsage();
   } catch (e) {
     // 服务端校验失败的原话（负限额、未知 over）直接给用户看，不自造一句。
-    errEl.textContent = t("settings.usage.budgetSaveFailed", { msg: e.message });
+    const msg = t("settings.usage.budgetSaveFailed", { msg: errText(e) });
+    errEl.textContent = msg;
     errEl.classList.remove("hidden");
+    showToast(msg, "error");
   } finally {
     saveBtn.disabled = false;
   }
@@ -5861,6 +6472,7 @@ $("#btn-new").addEventListener("click", () => {
 // 不整页刷新，是因为那会丢掉输入框里没发出去的内容与消息区的滚动位置——而语言是
 // 装完调一次的设置，为它清空正在写的一段话不值当。
 function retranslate() {
+  dayDotCache.clear(); // 打点缓存按语言分开，切换语言后旧语言的缓存一并丢掉
   markLangSeg();
   markNotifySeg();
   setSending(busy);
@@ -5955,8 +6567,61 @@ function notifyTurn(n) {
   };
 }
 
+// ---------- 连接状态提示 ----------
+// SSE /api/events 断开（error 事件或 readyState 非 OPEN）与浏览器 offline 都算断开；
+// 延迟一小段再显示，避免短暂重连时横幅闪烁；恢复（open / online）立即隐藏与复位。
+// 重连仍由 EventSource 自带逻辑与 CLOSED 后的 5 秒兜底负责，这里只做状态展示。
+let sseDisconnected = false;
+let browserOnline = navigator.onLine !== false;
+let connBannerTimer = null;
+let connBannerShown = false;
+
+function connIsDown() {
+  return !browserOnline || sseDisconnected;
+}
+
+function updateConnBanner() {
+  const banner = $("#conn-banner");
+  if (!banner) return;
+  if (connIsDown()) {
+    if (connBannerShown || connBannerTimer) return;
+    const delay = browserOnline ? 800 : 0;
+    connBannerTimer = setTimeout(() => {
+      connBannerTimer = null;
+      if (!connIsDown() || connBannerShown) return;
+      connBannerShown = true;
+      banner.classList.remove("hidden");
+      showToast(t("conn.offline"), "error");
+    }, delay);
+  } else {
+    if (connBannerTimer) {
+      clearTimeout(connBannerTimer);
+      connBannerTimer = null;
+    }
+    if (connBannerShown) {
+      connBannerShown = false;
+      banner.classList.add("hidden");
+    }
+  }
+}
+
+window.addEventListener("offline", () => {
+  browserOnline = false;
+  updateConnBanner();
+});
+window.addEventListener("online", () => {
+  browserOnline = true;
+  updateConnBanner();
+  loadSessions();
+});
+updateConnBanner(); // 页面就是离线打开的：等 SSE 报错或立刻把离线状态显示出来
+
 function subscribeNotices() {
   const es = new EventSource("/api/events");
+  es.addEventListener("open", () => {
+    sseDisconnected = false;
+    updateConnBanner();
+  });
   es.addEventListener("notice", (e) => {
     let n;
     try {
@@ -5982,8 +6647,12 @@ function subscribeNotices() {
     if (n.session_id) handleTurn(n);
   });
 
-  // EventSource 自带重连；这里只在彻底关闭时兜一次底
+  // EventSource 自带重连；这里记录断线状态，只在彻底关闭时兜一次底。
   es.addEventListener("error", () => {
+    if (es.readyState !== EventSource.OPEN) {
+      sseDisconnected = true;
+      updateConnBanner();
+    }
     if (es.readyState === EventSource.CLOSED) setTimeout(subscribeNotices, 5000);
   });
 }
