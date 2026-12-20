@@ -264,11 +264,13 @@ let sessionSelectSeq = 0;
 // 在途的后台同步/指纹校准发现代际变了就丢弃，不能把旧会话的数据写回来。
 let sessionEpoch = 0;
 let busy = false;          // 正在等待回复
+let flowEpoch = 0;         // 发送/压缩等独占流程的代际：开始新流程即作废在途的后台轮询
 let chatAbort = null;      // 进行中对话的中断控制器，非 null 表示可停止
 
 // 发送按钮在等待回复期间变为「停止」，点击可中断本轮生成。
 // 两个图标都在 DOM 里，由 .stop 决定显示哪个，因此这里只需切类。
 function setSending(on) {
+  if (on) flowEpoch++;
   busy = on;
   sendBtn.classList.toggle("stop", on);
   sendBtn.title = on ? t("chat.stop") : t("chat.send");
@@ -1316,6 +1318,11 @@ async function newSession() {
     showToast(t("session.createFailed", { msg: t("common.unknownError") }), "error");
     return "";
   }
+  if (deletedSessions.has(meta.id)) {
+    // 响应回来前新会话已被删除：不能把已删会话重新选成当前会话，也不能拿它当发送目标。
+    loadSessions();
+    return "";
+  }
   currentSession = meta.id;
   currentDomain = "";
   sessionEpoch++;
@@ -1385,6 +1392,13 @@ async function selectSession(id, internal = false) {
       return;
     }
     if (seq !== sessionSelectSeq) return;
+    if (deletedSessions.has(id)) {
+      // 迟到响应指向已删除会话：不得提交为当前会话；若它正是当前显示的则清空并刷新列表。
+      if (currentSession === id) clearCommittedSession();
+      syncSessionActiveItem();
+      loadSessions();
+      return;
+    }
     // 加载成功才提交：会话 id、域、历史、已读与侧栏高亮一次对齐。
     currentSession = id;
     currentDomain = domainOf(data.messages);
@@ -1435,16 +1449,17 @@ async function syncCurrentSession(force = false) {
   if (!currentSession || busy) return;
   const sid = currentSession;
   const epoch = sessionEpoch;
+  const flow = flowEpoch;
   // 强制重绘先让指纹失效：若这次同步本身也因断网失败，之后的普通轮询仍会按
   // 服务端历史重画，不会因为指纹没变把残缺回复一直留在屏幕上。
   if (force) renderedFp = "";
   try {
     const res = await fetch(`/api/sessions/${sid}`);
-    // 期间用户切了/清空了会话：这份内容已经不属于当前的聊天区，丢掉。
-    if (!res.ok || currentSession !== sid || sessionEpoch !== epoch) return;
+    // 期间用户切了/清空了会话，或开始了发送/压缩：这份内容已经不属于当前的聊天区，丢掉。
+    if (!res.ok || currentSession !== sid || sessionEpoch !== epoch || busy || flowEpoch !== flow) return;
     const data = await res.json();
-    // res.json() 也是异步等待，期间可能已经切走/重载/新建：写任何状态前再核验一次。
-    if (currentSession !== sid || sessionEpoch !== epoch) return;
+    // res.json() 也是异步等待，期间可能已经切走/重载/新建/开始发送：写任何状态前再核验一次。
+    if (currentSession !== sid || sessionEpoch !== epoch || busy || flowEpoch !== flow) return;
     // 域先更新：refreshFp 也会把指纹对齐，轮询随即因指纹相同提前返回，
     // 否则聊天里切换人格后 currentDomain 会一直停在上一个人格。
     currentDomain = domainOf(data.messages);
@@ -1475,14 +1490,15 @@ async function syncCurrentSession(force = false) {
 
 // 静默校准指纹（内容已经在流式过程中渲染到界面上，不需要重画）
 async function refreshFp() {
-  if (!currentSession) return;
+  if (!currentSession || busy) return;
   const sid = currentSession;
   const epoch = sessionEpoch;
+  const flow = flowEpoch;
   try {
     const res = await fetch(`/api/sessions/${sid}`);
-    if (!res.ok || currentSession !== sid || sessionEpoch !== epoch) return;
+    if (!res.ok || currentSession !== sid || sessionEpoch !== epoch || busy || flowEpoch !== flow) return;
     const data = await res.json();
-    if (currentSession !== sid || sessionEpoch !== epoch) return;
+    if (currentSession !== sid || sessionEpoch !== epoch || busy || flowEpoch !== flow) return;
     currentDomain = domainOf(data.messages);
     // 这一轮的内容是流式画上去的，不用重画；但它确实已经看过了。
     if (chatVisible() && data.messages.length) {
@@ -2849,6 +2865,7 @@ async function runCompact() {
     addSysBlock(t("compact.noSession"));
     return;
   }
+  flowEpoch++; // 作废在途轮询，压缩过程不能被旧历史覆盖
   busy = true;
   sendBtn.disabled = true;
   // 压缩过程的动态展示块：摘要内容实时流入
@@ -4771,6 +4788,8 @@ const configErrorEl = $("#plugin-config-error");
 const configSaveBtn = $("#btn-config-save");
 
 let configPlugin = null; // 当前编辑的插件状态
+let configOpenSeq = 0; // 配置弹窗打开序号
+let configOpenId = 0; // 当前弹窗实例；0 表示未打开。旧保存响应只有匹配它才允许动弹窗
 let configInitial = null; // 打开弹窗时的表单值快照（readConfigValues 的 JSON）
 let configClosePending = false; // 未保存确认进行中：避免连点重复弹确认
 let configInputs = new Map(); // 配置项 key -> 输入元素
@@ -4781,6 +4800,7 @@ let configActionEls = new Map();
 
 function openPluginConfig(p) {
   configPlugin = p;
+  configOpenId = ++configOpenSeq;
   configInputs = new Map();
   configTitleEl.textContent = t("settings.plugins.configTitle", { name: p.name });
   configFormEl.textContent = "";
@@ -4819,6 +4839,7 @@ function openPluginConfig(p) {
   // 没有配置项（纯操作入口）时保存与恢复默认没有意义
   const hasFields = fields.length > 0;
   configSaveBtn.classList.toggle("hidden", !hasFields);
+  configSaveBtn.disabled = false; // 新弹窗不继承旧请求留下的禁用状态
   $("#btn-config-reset").classList.toggle("hidden", !hasFields);
   configClosePending = false;
   configInitial = JSON.stringify(readConfigValues()); // 初始快照：关闭前判断有无未保存改动
@@ -4860,6 +4881,7 @@ async function refreshOpenPluginActions(name) {
 function closePluginConfig() {
   configModal.classList.add("hidden");
   configPlugin = null;
+  configOpenId = 0;
   configInitial = null;
   configClosePending = false;
   popModalFocus(configModal);
@@ -4880,6 +4902,7 @@ async function requestClosePluginConfig() {
     closePluginConfig();
     return;
   }
+  const token = configOpenId;
   configClosePending = true;
   try {
     const ok = await askConfirm({
@@ -4887,9 +4910,9 @@ async function requestClosePluginConfig() {
       message: t("settings.plugins.discardConfirm"),
       confirmLabel: t("settings.plugins.discardAction"),
     });
-    if (ok) closePluginConfig();
+    if (ok && configOpenId === token) closePluginConfig();
   } finally {
-    configClosePending = false;
+    if (configOpenId === token) configClosePending = false;
   }
 }
 
@@ -4990,6 +5013,8 @@ function showConfigError(msg) {
 async function savePluginConfig() {
   if (!configPlugin) return;
   const name = configPlugin.name;
+  const token = configOpenId;
+  const stillOpen = () => configOpenId === token && !!configPlugin && configPlugin.name === name;
   configSaveBtn.disabled = true;
   const seq = ++pluginsLoadSeq;
   try {
@@ -5005,18 +5030,22 @@ async function savePluginConfig() {
     const list = await res.json();
     if (!Array.isArray(list)) throw new Error(t("common.unknownError"));
     if (!renderSettingsPlugins(list, seq)) {
-      // 配置已保存但响应过期：拉当前语言/状态的权威清单，弹窗仍按成功关闭。
+      // 配置已保存但响应过期：拉当前语言/状态的权威清单；只有原弹窗还开着才关闭。
       loadSettingsPlugins();
-      closePluginConfig();
+      if (stillOpen()) closePluginConfig();
       return;
     }
-    closePluginConfig();
+    if (stillOpen()) closePluginConfig();
   } catch (e) {
     const msg = t("settings.plugins.saveFailed", { msg: errText(e) });
-    showConfigError(msg);
+    // 旧弹窗的保存失败不能把错误写进后来打开的弹窗，也不能动它的保存按钮。
+    if (stillOpen()) showConfigError(msg);
     showToast(msg, "error");
+    // 保存占用过清单序号：被顶掉的加载请求不会回来清加载态，失败时重拉权威清单。
+    if (seq === pluginsLoadSeq) loadSettingsPlugins();
   } finally {
-    configSaveBtn.disabled = false;
+    // 只有仍是同一个弹窗才恢复按钮；新弹窗的按钮状态归新弹窗自己的请求。
+    if (configOpenId === token) configSaveBtn.disabled = false;
   }
 }
 
