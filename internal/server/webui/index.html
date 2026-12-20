@@ -40,20 +40,20 @@
       <button id="btn-cleanup-bg" class="btn-ghost sidebar-cleanup hidden" type="button"></button>
       <div class="sidebar-footer">
         <div class="footer-left">
-          <button id="btn-settings" class="btn-icon btn-square" data-i18n-title="settings.open">
+          <button id="btn-settings" class="btn-icon btn-square" data-i18n-title="settings.open" data-i18n-aria-label="settings.open">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
           </button>
           <span id="version-label" class="version-label"></span>
         </div>
         <div id="theme-seg" class="theme-seg" data-i18n-title="theme.title">
           <span class="theme-seg-thumb"></span>
-          <button class="theme-seg-btn" data-theme-opt="system" data-i18n-title="theme.system">
+          <button class="theme-seg-btn" data-theme-opt="system" data-i18n-title="theme.system" data-i18n-aria-label="theme.system">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="3" width="20" height="14" rx="2" ry="2"/><line x1="8" y1="21" x2="16" y2="21"/><line x1="12" y1="17" x2="12" y2="21"/></svg>
           </button>
-          <button class="theme-seg-btn" data-theme-opt="light" data-i18n-title="theme.light">
+          <button class="theme-seg-btn" data-theme-opt="light" data-i18n-title="theme.light" data-i18n-aria-label="theme.light">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="5"/><line x1="12" y1="1" x2="12" y2="3"/><line x1="12" y1="21" x2="12" y2="23"/><line x1="4.22" y1="4.22" x2="5.64" y2="5.64"/><line x1="18.36" y1="18.36" x2="19.78" y2="19.78"/><line x1="1" y1="12" x2="3" y2="12"/><line x1="21" y1="12" x2="23" y2="12"/><line x1="4.22" y1="19.78" x2="5.64" y2="18.36"/><line x1="18.36" y1="5.64" x2="19.78" y2="4.22"/></svg>
           </button>
-          <button class="theme-seg-btn" data-theme-opt="dark" data-i18n-title="theme.dark">
+          <button class="theme-seg-btn" data-theme-opt="dark" data-i18n-title="theme.dark" data-i18n-aria-label="theme.dark">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/></svg>
           </button>
         </div>
@@ -61,10 +61,16 @@
     </aside>
 
     <main class="chat">
-      <button id="chat-state" class="chat-state hidden" type="button" data-i18n-aria-label="chat.state.openTitle">
-        <span class="chat-state-label" data-i18n="chat.state.prefix"></span>
-        <span id="chat-state-text" class="chat-state-text"></span>
-      </button>
+      <div class="chat-topbar">
+        <button id="chat-state" class="chat-state hidden" type="button" data-i18n-aria-label="chat.state.openTitle">
+          <span class="chat-state-label" data-i18n="chat.state.prefix"></span>
+          <span id="chat-state-text" class="chat-state-text"></span>
+        </button>
+        <button id="btn-open-day" class="chat-day-btn" type="button" data-i18n-title="chat.dayEntryTitle" data-i18n-aria-label="chat.dayEntryTitle">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg>
+          <span data-i18n="chat.dayEntry"></span>
+        </button>
+      </div>
       <div id="messages" class="messages">
         <div class="empty-hint" id="empty-hint" data-i18n="chat.empty"></div>
       </div>
@@ -77,7 +83,7 @@
           <textarea id="input" rows="1" data-i18n-placeholder="chat.placeholder"></textarea>
           <div class="composer-bar">
             <input id="image-input" type="file" multiple hidden>
-            <button type="button" id="btn-attach" class="chip chip-icon" data-i18n-title="chat.attachTitle">
+            <button type="button" id="btn-attach" class="chip chip-icon" data-i18n-title="chat.attachTitle" data-i18n-aria-label="chat.attachTitle">
               <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21.4 11.6l-8.5 8.5a6 6 0 0 1-8.5-8.5l8.5-8.5a4 4 0 0 1 5.7 5.7l-8.6 8.5a2 2 0 0 1-2.8-2.8l7.8-7.8"/></svg>
             </button>
             <div class="composer-anchor">
@@ -106,7 +112,7 @@
 
   <div id="settings-view" class="settings-view hidden">
     <div class="settings-header">
-      <button id="btn-settings-back" class="btn-icon btn-square" data-i18n-title="common.back">
+      <button id="btn-settings-back" class="btn-icon btn-square" data-i18n-title="common.back" data-i18n-aria-label="common.back">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M19 12H5"/><path d="M12 19l-7-7 7-7"/></svg>
       </button>
       <span class="settings-title" data-i18n="settings.title"></span>
@@ -128,6 +134,7 @@
         <button class="settings-nav-item" data-section="plugins">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M6 4h3a3 3 0 0 0 6 0h3a2 2 0 0 1 2 2v3a3 3 0 0 0 0 6v3a2 2 0 0 1-2 2h-3a3 3 0 0 1-6 0H6a2 2 0 0 1-2-2v-3a3 3 0 0 1 0-6V6a2 2 0 0 1 2-2z"/></svg>
           <span data-i18n="settings.nav.plugins"></span>
+          <span id="plugins-badge" class="nav-badge hidden"></span>
         </button>
         <button class="settings-nav-item" data-section="access">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="11" width="18" height="11" rx="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg>
@@ -194,11 +201,22 @@
             <span id="day-meta" class="state-meta"></span>
             <button id="btn-day-refresh" class="btn-ghost" type="button" data-i18n="settings.day.refresh"></button>
           </div>
+          <div id="day-week" class="day-week" role="group" data-i18n-aria-label="settings.day.weekLabel"></div>
+          <div id="day-filters" class="day-filters hidden" role="group" data-i18n-aria-label="settings.day.sourceFilterLabel"></div>
           <div id="settings-day" class="day-view"></div>
         </section>
         <section class="settings-section hidden" id="section-plugins">
           <h3 data-i18n="settings.plugins.title"></h3>
           <p class="settings-desc" data-i18n="settings.plugins.desc"></p>
+          <div class="plugin-toolbar">
+            <input id="plugin-search" class="plugin-search" type="search" data-i18n-placeholder="settings.plugins.search" data-i18n-aria-label="settings.plugins.search" autocomplete="off">
+            <div id="plugin-filter" class="seg-group plugin-filters" role="group" data-i18n-aria-label="settings.plugins.filterLabel">
+              <button type="button" class="seg-btn" data-plugin-filter="all" data-i18n="settings.plugins.filter.all"></button>
+              <button type="button" class="seg-btn" data-plugin-filter="enabled" data-i18n="settings.plugins.filter.enabled"></button>
+              <button type="button" class="seg-btn" data-plugin-filter="disabled" data-i18n="settings.plugins.filter.disabled"></button>
+              <button type="button" class="seg-btn" data-plugin-filter="problem" data-i18n="settings.plugins.filter.problem"></button>
+            </div>
+          </div>
           <div id="settings-plugins"></div>
         </section>
         <section class="settings-section hidden" id="section-access">
@@ -280,7 +298,7 @@
     <div class="modal" role="dialog" aria-modal="true" aria-labelledby="plugin-config-title">
       <div class="modal-head">
         <span class="modal-title" id="plugin-config-title" data-i18n="settings.plugins.configModalTitle"></span>
-        <button id="btn-config-close" class="btn-icon btn-square" type="button" data-i18n-title="common.close">
+        <button id="btn-config-close" class="btn-icon btn-square" type="button" data-i18n-title="common.close" data-i18n-aria-label="common.close">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
         </button>
       </div>
@@ -299,7 +317,7 @@
     <div class="modal" role="dialog" aria-modal="true" aria-labelledby="state-edit-title">
       <div class="modal-head">
         <span class="modal-title" id="state-edit-title"></span>
-        <button id="btn-state-edit-close" class="btn-icon btn-square" type="button" data-i18n-title="common.close">
+        <button id="btn-state-edit-close" class="btn-icon btn-square" type="button" data-i18n-title="common.close" data-i18n-aria-label="common.close">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
         </button>
       </div>
@@ -317,7 +335,7 @@
     <div class="modal" role="dialog" aria-modal="true" aria-labelledby="plugin-action-title">
       <div class="modal-head">
         <span class="modal-title" id="plugin-action-title" data-i18n="settings.plugins.actionModalTitle"></span>
-        <button id="btn-action-close" class="btn-icon btn-square" type="button" data-i18n-title="common.close">
+        <button id="btn-action-close" class="btn-icon btn-square" type="button" data-i18n-title="common.close" data-i18n-aria-label="common.close">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
         </button>
       </div>
@@ -336,7 +354,7 @@
     <div class="modal" role="dialog" aria-modal="true" aria-labelledby="preset-modal-title">
       <div class="modal-head">
         <span class="modal-title" id="preset-modal-title" data-i18n="preset.modalTitle"></span>
-        <button id="btn-preset-close" class="btn-icon btn-square" type="button" data-i18n-title="common.close">
+        <button id="btn-preset-close" class="btn-icon btn-square" type="button" data-i18n-title="common.close" data-i18n-aria-label="common.close">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
         </button>
       </div>
@@ -355,7 +373,7 @@
     <div class="modal" role="dialog" aria-modal="true" aria-labelledby="provider-modal-title">
       <div class="modal-head">
         <span class="modal-title" id="provider-modal-title" data-i18n="provider.modalTitle"></span>
-        <button id="btn-provider-close" class="btn-icon btn-square" type="button" data-i18n-title="common.close">
+        <button id="btn-provider-close" class="btn-icon btn-square" type="button" data-i18n-title="common.close" data-i18n-aria-label="common.close">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
         </button>
       </div>
@@ -374,7 +392,7 @@
     <div class="modal" role="dialog" aria-modal="true" aria-labelledby="model-modal-title">
       <div class="modal-head">
         <span class="modal-title" id="model-modal-title" data-i18n="model.modalTitle"></span>
-        <button id="btn-model-close" class="btn-icon btn-square" type="button" data-i18n-title="common.close">
+        <button id="btn-model-close" class="btn-icon btn-square" type="button" data-i18n-title="common.close" data-i18n-aria-label="common.close">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
         </button>
       </div>
@@ -392,7 +410,7 @@
     <div class="modal" role="dialog" aria-modal="true" aria-labelledby="rename-modal-title">
       <div class="modal-head">
         <span class="modal-title" id="rename-modal-title" data-i18n="session.renameTitle"></span>
-        <button id="btn-rename-close" class="btn-icon btn-square" type="button" data-i18n-title="common.close">
+        <button id="btn-rename-close" class="btn-icon btn-square" type="button" data-i18n-title="common.close" data-i18n-aria-label="common.close">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
         </button>
       </div>
@@ -426,6 +444,11 @@
       </div>
     </div>
   </div>
+
+  <div id="conn-banner" class="conn-banner hidden" role="status" aria-live="polite">
+    <span data-i18n="conn.offline"></span>
+  </div>
+  <div id="toast-container" class="toast-container" aria-live="polite" aria-atomic="false"></div>
 
   <script src="vendor/marked.min.js"></script>
   <script src="vendor/purify.min.js"></script>

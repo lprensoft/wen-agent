@@ -20,6 +20,213 @@ const $ = (sel) => document.querySelector(sel);
 function withLang(url) {
   return url + (url.includes("?") ? "&" : "?") + "lang=" + encodeURIComponent(I18N.lang);
 }
+
+// errText 把异常翻成可直接展示给用户的一句话。服务端返回的 error 原样保留（调用方
+// 已把它包进 Error.message）；断网或服务不可达时 fetch 抛出的 TypeError 各浏览器
+// 措辞不同，统一换成一句能看懂的提示。
+function isNetworkError(e) {
+  if (!e) return false;
+  const msg = String(e.message || "");
+  if (e.name === "TypeError") {
+    return msg === "" || /fetch|network|load failed|connection|socket/i.test(msg);
+  }
+  return /networkerror|failed to fetch|load failed|network request failed/i.test(msg);
+}
+
+function errText(e) {
+  if (e === null || e === undefined) return t("common.unknownError");
+  if (typeof e === "string") return e || t("common.unknownError");
+  if (isNetworkError(e)) return t("common.networkError");
+  return e.message || t("common.unknownError");
+}
+
+// ---------- 全局轻提示（toast） ----------
+// 不拦截点击、可堆叠、自动消失；同一文案重复触发时只重置计时器，不无限堆叠。
+const TOAST_TTL = 4000;
+const TOAST_MAX = 4;
+const toastEntries = new Map(); // kind|msg -> { el, timer }
+
+function dismissToast(key) {
+  const entry = toastEntries.get(key);
+  if (!entry) return;
+  clearTimeout(entry.timer);
+  if (entry.el && entry.el.parentNode) entry.el.remove();
+  toastEntries.delete(key);
+}
+
+function showToast(msg, kind = "info") {
+  if (!msg) return;
+  const container = $("#toast-container");
+  if (!container) return;
+  const k = kind === "success" || kind === "error" ? kind : "info";
+  const key = k + "|" + msg;
+  const existing = toastEntries.get(key);
+  if (existing) {
+    clearTimeout(existing.timer);
+    existing.timer = setTimeout(() => dismissToast(key), TOAST_TTL);
+    return;
+  }
+  while (toastEntries.size >= TOAST_MAX) {
+    dismissToast(toastEntries.keys().next().value);
+  }
+  const el = document.createElement("div");
+  el.className = "toast toast-" + k;
+  el.setAttribute("role", k === "error" ? "alert" : "status");
+  el.textContent = msg;
+  container.appendChild(el);
+  const timer = setTimeout(() => dismissToast(key), TOAST_TTL);
+  toastEntries.set(key, { el, timer });
+}
+
+// ---------- 弹窗焦点管理 ----------
+// 所有 modal-overlay 与图片查看器共用一叠：打开时记住触发元素并把焦点移入，
+// Tab/Shift+Tab 只在最上层循环，关闭时把焦点还给触发元素（若它还在 DOM 里）。
+const modalFocusStack = [];
+
+// canFocusTarget 判断元素此刻能否真正接住焦点：脱离 DOM、被隐藏、禁用或没有
+// 布局盒子的都不算，否则兜底焦点会落空。
+function canFocusTarget(el) {
+  if (!el || !document.contains(el) || typeof el.focus !== "function" || el.disabled) return false;
+  if (el.closest(".hidden")) return false;
+  return el.getClientRects().length > 0;
+}
+
+// defaultModalFallbackFocus 在触发元素已被列表重渲染移除时给出一个稳定落点：
+// 设置页里回当前栏目入口，聊天界面回设置按钮或输入框。
+function defaultModalFallbackFocus() {
+  const view = $("#settings-view");
+  const candidates = [];
+  if (view && !view.classList.contains("hidden")) {
+    candidates.push($(".settings-nav-item.active"), $("#plugin-search"), $("#btn-settings-back"));
+  } else {
+    candidates.push($("#btn-settings"), $("#input"));
+  }
+  return candidates.find(canFocusTarget) || null;
+}
+
+function focusableIn(root) {
+  const selector = 'a[href], button, input, select, textarea, [tabindex]:not([tabindex="-1"])';
+  return [...root.querySelectorAll(selector)].filter((el) => {
+    if (el.disabled || el.hidden) return false;
+    if (el.getAttribute("aria-hidden") === "true") return false;
+    if (el.closest(".hidden")) return false;
+    // tabindex="-1" 的控件（如数字步进器）不进 Tab 循环，但仍可被点击。
+    if (el.tabIndex < 0) return false;
+    const style = window.getComputedStyle(el);
+    return style.display !== "none" && style.visibility !== "hidden" && el.getClientRects().length > 0;
+  });
+}
+
+function pushModalFocus(overlay, initialTarget, fallback) {
+  if (!overlay) return;
+  const existing = modalFocusStack.find((item) => item.overlay === overlay);
+  if (existing) {
+    if (fallback) existing.fallback = fallback;
+  } else {
+    const active = document.activeElement;
+    const prev = active && active !== document.body ? active : null;
+    modalFocusStack.push({ overlay, prev, fallback: fallback || null });
+  }
+  const root = overlay.querySelector(".modal") || overlay;
+  const items = focusableIn(root);
+  const target = initialTarget || items[0] || root;
+  if (target && typeof target.focus === "function") {
+    if (target === root && !root.hasAttribute("tabindex")) root.setAttribute("tabindex", "-1");
+    target.focus({ preventScroll: true });
+  }
+}
+
+function popModalFocus(overlay) {
+  let idx = -1;
+  for (let i = modalFocusStack.length - 1; i >= 0; i--) {
+    if (modalFocusStack[i].overlay === overlay) { idx = i; break; }
+  }
+  if (idx < 0) return;
+  const item = modalFocusStack.splice(idx, 1)[0];
+  if (idx !== modalFocusStack.length) return; // 关的不是最上层：焦点留给更上面那层
+  const prev = item.prev;
+  if (prev && document.contains(prev) && typeof prev.focus === "function") {
+    prev.focus({ preventScroll: true });
+    return;
+  }
+  // 触发元素可能随列表重渲染被换掉：先按调用方给的定位函数找回新元素，
+  // 再退到当前栏目的稳定入口，焦点不落到 body。
+  let target = null;
+  if (typeof item.fallback === "function") {
+    try {
+      target = item.fallback();
+    } catch {
+      target = null;
+    }
+  }
+  if (!canFocusTarget(target)) target = defaultModalFallbackFocus();
+  if (target) target.focus({ preventScroll: true });
+}
+
+function topModalOverlay() {
+  while (modalFocusStack.length) {
+    const layer = modalFocusStack[modalFocusStack.length - 1];
+    if (!document.contains(layer.overlay) || layer.overlay.classList.contains("hidden")) {
+      modalFocusStack.pop();
+      continue;
+    }
+    return layer.overlay;
+  }
+  return null;
+}
+
+document.addEventListener("keydown", (e) => {
+  if (e.key !== "Tab") return;
+  const overlay = topModalOverlay();
+  const view = $("#settings-view");
+  const settingsOpen = !!view && !view.classList.contains("hidden");
+  const root = overlay ? (overlay.querySelector(".modal") || overlay) : (settingsOpen ? view : null);
+  if (!root) return;
+  const items = focusableIn(root);
+  if (!items.length) {
+    if (!root.hasAttribute("tabindex")) root.setAttribute("tabindex", "-1");
+    e.preventDefault();
+    root.focus({ preventScroll: true });
+    return;
+  }
+  const active = document.activeElement;
+  const idx = items.indexOf(active);
+  if (e.shiftKey) {
+    if (idx <= 0) {
+      e.preventDefault();
+      items[items.length - 1].focus();
+    }
+  } else if (idx === -1 || idx === items.length - 1) {
+    e.preventDefault();
+    items[0].focus();
+  }
+});
+
+// 设置页可见时不让焦点跑进被遮住的 .app：inert 已挡住支持的浏览器，
+// 这里兜住不支持 inert 的情况；盖在设置页上的弹窗不在 .app 里，要放行。
+document.addEventListener("focusin", (e) => {
+  const view = $("#settings-view");
+  if (!view || view.classList.contains("hidden")) return;
+  const target = e.target;
+  if (!(target instanceof Element)) return;
+  if (view.contains(target)) return;
+  const modal = target.closest(".modal-overlay");
+  if (modal && !modal.classList.contains("hidden")) return;
+  const overlay = topModalOverlay();
+  if (overlay && overlay.contains(target)) return;
+  const back = $("#btn-settings-back");
+  if (canFocusTarget(back)) back.focus({ preventScroll: true });
+  else {
+    view.setAttribute("tabindex", "-1");
+    view.focus({ preventScroll: true });
+  }
+});
+
+// 尊重系统「减少动态效果」偏好：滚动定位从 smooth 退回 auto。
+const reducedMotionQuery = window.matchMedia("(prefers-reduced-motion: reduce)");
+function motionBehavior() {
+  return reducedMotionQuery.matches ? "auto" : "smooth";
+}
 const messagesEl = $("#messages");
 const sessionListEl = $("#session-list");
 const inputEl = $("#input");
@@ -47,14 +254,24 @@ let imageReadPromise = Promise.resolve();
 let fileReadPromise = Promise.resolve();
 let sending = false;
 
-let currentSession = null; // 当前 session id
+let currentSession = null; // 已成功加载并显示在屏幕上的 session id，也是发送目标
 let currentDomain = ""; // 当前会话最后一条消息所属的可见域，供角色状态页折叠其它人格
+// 正在请求的会话与请求序号：只有最新一次 selectSession 能提交，加载成功前
+// currentSession/currentDomain 保持不变，避免屏幕是 A 而发送目标变成 B。
+let pendingSelectId = null;
+let sessionSelectSeq = 0;
+// 已提交会话的代际：currentSession 提交、清空、新建时递增。
+// 在途的后台同步/指纹校准发现代际变了就丢弃，不能把旧会话的数据写回来。
+let sessionEpoch = 0;
 let busy = false;          // 正在等待回复
+let flowEpoch = 0;         // 发送/压缩等独占流程的代际：开始新流程即作废在途的后台轮询
+let promptTurnId = 0;      // 当前发送轮次：补同步重绘时只保留这一轮的调试提示词块
 let chatAbort = null;      // 进行中对话的中断控制器，非 null 表示可停止
 
 // 发送按钮在等待回复期间变为「停止」，点击可中断本轮生成。
 // 两个图标都在 DOM 里，由 .stop 决定显示哪个，因此这里只需切类。
 function setSending(on) {
+  if (on) flowEpoch++;
   busy = on;
   sendBtn.classList.toggle("stop", on);
   sendBtn.title = on ? t("chat.stop") : t("chat.send");
@@ -439,7 +656,7 @@ async function quickSwitchModel(provider, model) {
     renderModelLabel();
   } catch (e) {
     modelLabel.textContent = prev;
-    addError(t("chat.modelSwitchFailed", { msg: e.message }));
+    addError(t("chat.modelSwitchFailed", { msg: errText(e) }));
   }
 }
 
@@ -560,6 +777,9 @@ function setReadAt(id, ts) {
 // 时钟：浏览器快几分钟时，用 Date.now() 会把接下来那几分钟的消息一起吞掉。
 function markRead(id, ts) {
   if (!id || !(ts > 0)) return;
+  // 已读只允许前进：并发请求乱序返回时，旧快照不能把已读位置退回更早的时刻。
+  const prev = readAtOf(id);
+  if (prev !== null && prev > ts) return;
   setReadAt(id, ts);
 }
 
@@ -632,6 +852,7 @@ let sessionsSeq = 0; // 列表刷新的序号，防止慢的旧响应盖掉新�
 let sessionsCache = [];
 let sessionQuery = "";
 let showArchived = false;
+let sessionsLoadFailed = false; // 连续失败只提示一次，成功恢复后复位
 
 const SESSION_ICONS = {
   pin: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 17v5"/><path d="M9 10.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24V16a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V7a1 1 0 0 1 1-1 2 2 0 0 0 0-4H8a2 2 0 0 0 0 4 1 1 0 0 1 1 1z"/></svg>',
@@ -659,7 +880,7 @@ async function patchSession(id, patch) {
     await updateSessionMeta(id, patch);
     await loadSessions();
   } catch (err) {
-    addSysBlock(t("session.updateFailed", { msg: err.message || t("common.unknownError") }));
+    addSysBlock(t("session.updateFailed", { msg: errText(err) }));
   }
 }
 
@@ -670,24 +891,26 @@ let confirmResolve = null;
 
 function askConfirm({ title, message, confirmLabel }) {
   return new Promise((resolve) => {
-    if (confirmResolve) confirmResolve(false); // 上一张还没答就来了新的，旧的按取消收场
+    if (confirmResolve) settleConfirm(false); // 上一张还没答就来了新的，旧的按取消收场
     confirmResolve = resolve;
     $("#confirm-title").textContent = title || "";
     $("#confirm-message").textContent = message || "";
     $("#btn-confirm-ok").textContent = confirmLabel || t("common.confirm");
     confirmModal.classList.remove("hidden");
-    setTimeout(() => $("#btn-confirm-cancel").focus(), 0);
+    pushModalFocus(confirmModal, $("#btn-confirm-cancel"));
   });
 }
 
 function settleConfirm(result) {
   if (!confirmResolve) {
     confirmModal.classList.add("hidden");
+    popModalFocus(confirmModal);
     return;
   }
   const resolve = confirmResolve;
   confirmResolve = null;
   confirmModal.classList.add("hidden");
+  popModalFocus(confirmModal);
   resolve(result);
 }
 
@@ -715,13 +938,14 @@ function openRenameModal(m) {
   renameInput.value = m.title || "";
   showRenameError("");
   renameModal.classList.remove("hidden");
-  renameInput.focus();
+  pushModalFocus(renameModal, renameInput);
   renameInput.select();
 }
 
 function closeRenameModal() {
   renameModal.classList.add("hidden");
   renameTargetId = "";
+  popModalFocus(renameModal);
 }
 
 async function submitRename(e) {
@@ -741,7 +965,7 @@ async function submitRename(e) {
     closeRenameModal();
     await loadSessions();
   } catch (err) {
-    showRenameError(t("session.renameFailed", { msg: err.message || t("common.unknownError") }));
+    showRenameError(t("session.renameFailed", { msg: errText(err) }));
   } finally {
     renameSaving = false;
     saveBtn.disabled = false;
@@ -759,6 +983,7 @@ renameModal.addEventListener("mousedown", (e) => {
 // 立即取消对应请求，避免继续往已删会话上产生副作用与界面残留。
 function forgetDeletedSession(id) {
   deletedSessions.add(id);
+  clearSessionNotice(id);
   releaseFailedDraft(id);
   if (activeSendSession === id && chatAbort) chatAbort.abort();
 }
@@ -771,21 +996,17 @@ async function deleteSessionMeta(id) {
   });
   if (!ok) return;
   try {
-    const res = await fetch(`/api/sessions/${encodeURIComponent(id)}`, { method: "DELETE" });
+    const res = await fetch(withLang("/api/sessions/" + encodeURIComponent(id)), { method: "DELETE" });
     if (!res.ok) {
       const err = await res.json().catch(() => ({}));
       throw new Error(err.error || `HTTP ${res.status}`);
     }
   } catch (err) {
-    addSysBlock(t("session.deleteFailed", { msg: err.message || t("common.unknownError") }));
+    showToast(t("session.deleteFailed", { msg: errText(err) }), "error");
     return;
   }
-  if (currentSession === id) {
-    currentSession = null;
-    currentDomain = "";
-    clearMessages();
-    loadPinnedState();
-  }
+  if (currentSession === id) clearCommittedSession();
+  invalidatePendingSelect(id);
   forgetRead(id);
   sessionTitles.delete(id);
   forgetDeletedSession(id);
@@ -817,19 +1038,15 @@ async function cleanupBackgroundSessions() {
     }
     result = await res.json();
   } catch (err) {
-    addSysBlock(t("session.cleanupRequestFailed", { msg: err.message || t("common.unknownError") }));
+    addSysBlock(t("session.cleanupRequestFailed", { msg: errText(err) }));
     await loadSessions();
     return;
   }
   const deleted = Array.isArray(result.deleted) ? result.deleted : [];
   const failed = Number(result.failed) || 0;
   for (const id of deleted) {
-    if (currentSession === id) {
-      currentSession = null;
-      currentDomain = "";
-      clearMessages();
-      loadPinnedState();
-    }
+    if (currentSession === id) clearCommittedSession();
+    invalidatePendingSelect(id);
     forgetRead(id);
     sessionTitles.delete(id);
     forgetDeletedSession(id);
@@ -873,15 +1090,27 @@ async function loadSessions() {
   let metas;
   try {
     const res = await fetch("/api/sessions");
-    if (!res.ok) return;
+    if (!res.ok) throw new Error("HTTP " + res.status);
     metas = await res.json();
-  } catch {
+  } catch (e) {
+    // 失败保留已有列表与 DOM，不清空；30 秒轮询持续失败时只在首次（或状态变化）
+    // 时提示一次，成功恢复后把状态复位。
+    if (seq !== sessionsSeq) return;
+    if (!sessionsLoadFailed) {
+      sessionsLoadFailed = true;
+      showToast(t("session.loadFailed", { msg: errText(e) }), "error");
+    }
     return;
   }
   // 事件流、定时器与用户操作都可能同时拉起刷新：只让最后一次落地。
   if (seq !== sessionsSeq) return;
+  sessionsLoadFailed = false;
   sessionsCache = Array.isArray(metas) ? metas : [];
-  renderSessions();
+  try {
+    renderSessions();
+  } catch (err) {
+    console.error(err);
+  }
 }
 
 function renderSessions() {
@@ -950,6 +1179,7 @@ function renderSessions() {
       + (archived ? " archived" : "");
     li.dataset.id = m.id;
     li.title = label;
+    li.tabIndex = 0; // 键盘可聚焦：Enter / Space 选择会话
 
     const title = document.createElement("span");
     title.className = "title";
@@ -1009,6 +1239,13 @@ function renderSessions() {
     li.appendChild(actions);
 
     li.addEventListener("click", () => selectSession(m.id));
+    li.addEventListener("keydown", (e) => {
+      if (e.target !== li) return; // 内部操作按钮自己处理按键，不冒泡成选择会话
+      if (e.key === "Enter" || e.key === " ") {
+        e.preventDefault();
+        selectSession(m.id);
+      }
+    });
     sessionListEl.appendChild(li);
   }
 
@@ -1020,47 +1257,182 @@ function renderSessions() {
   }
 }
 
+// 恢复选中项后把侧栏高亮对齐：失败回滚不一定伴随列表重渲染，
+// 高亮会停在请求失败的那个会话上。
+function syncSessionActiveItem() {
+  for (const li of sessionListEl.querySelectorAll(".session-item")) {
+    li.classList.toggle("active", li.dataset.id === currentSession);
+  }
+}
+
+// invalidatePendingSelect 作废正在途中的 selectSession（可只针对某个 id）：
+// 新会话创建、删除会话等权威状态变更后，旧请求不能再把界面提交回去。
+function invalidatePendingSelect(matchId) {
+  if (matchId === undefined || pendingSelectId === matchId) {
+    sessionSelectSeq++;
+    pendingSelectId = null;
+  }
+}
+
+// clearCommittedSession 清空已提交会话的界面与发送目标；
+// 只影响当前真正显示的会话，不打断另一个正在请求的会话。
+function clearCommittedSession() {
+  currentSession = null;
+  currentDomain = "";
+  syncDirty = false;
+  redrawPending = false;
+  syncQueued = false;
+  sessionEpoch++;
+  resetShownNotices(null); // 清空/删除当前会话：注记去重集合一并释放
+  clearMessages();
+  loadPinnedState();
+  syncSessionActiveItem();
+}
+
+// newSession 与 selectSession 共用 sessionSelectSeq：发起即作废在途切换；
+// 返回时若已被其它选择/发送/删除作废，只刷新列表让新会话出现，
+// 不切 currentSession、不清空聊天区、不抢焦点。失败返回空串供调用方安全中止。
 async function newSession() {
-  const res = await fetch("/api/sessions", { method: "POST" });
-  const meta = await res.json();
+  const seq = ++sessionSelectSeq;
+  pendingSelectId = null;
+  let res;
+  try {
+    res = await fetch("/api/sessions", { method: "POST" });
+  } catch (e) {
+    if (seq === sessionSelectSeq) showToast(t("session.createFailed", { msg: errText(e) }), "error");
+    return "";
+  }
+  if (seq !== sessionSelectSeq) {
+    if (res.ok) loadSessions(); // 会话可能已创建：列表同步，但界面选择权已归更新的操作
+    return "";
+  }
+  let meta;
+  try {
+    if (!res.ok) {
+      const err = await res.json().catch(() => ({}));
+      if (seq !== sessionSelectSeq) return "";
+      throw new Error((err && err.error) || "HTTP " + res.status);
+    }
+    meta = await res.json();
+  } catch (e) {
+    if (seq !== sessionSelectSeq) return "";
+    showToast(t("session.createFailed", { msg: errText(e) }), "error");
+    return "";
+  }
+  if (seq !== sessionSelectSeq) {
+    loadSessions();
+    return "";
+  }
+  if (!meta || !meta.id) {
+    showToast(t("session.createFailed", { msg: t("common.unknownError") }), "error");
+    return "";
+  }
+  if (deletedSessions.has(meta.id)) {
+    // 响应回来前新会话已被删除：不能把已删会话重新选成当前会话，也不能拿它当发送目标。
+    loadSessions();
+    return "";
+  }
   currentSession = meta.id;
   currentDomain = "";
+  syncDirty = false;
+  syncQueued = false;
+  sessionEpoch++;
+  resetShownNotices(currentSession); // 新建会话：注记去重作用域切到新会话
   clearMessages();
   loadPinnedState();
   renderedFp = historyFp([]);
+  redrawPending = false;
+  syncSessionActiveItem();
   await loadSessions();
-  inputEl.focus();
+  if (seq === sessionSelectSeq) inputEl.focus();
   return meta.id;
 }
 
 // internal=true 用于停止生成、压缩完成后的收尾重载：那是当前发送流程的一部分，
 // 不能被「发送中禁止切换」挡住。
+//
+// currentSession 只表示「已成功加载并显示在屏幕上、也是发送目标」的会话；
+// 点击另一个会话只登记 pendingSelectId 与请求序号，加载成功才一次性提交。
+// 这样快速 A→B→C 时，旧响应与失败响应都不会把发送目标改成屏幕上看不到的会话。
 async function selectSession(id, internal = false) {
   if (!internal && (busy || sending)) return;
-  currentSession = id;
-  currentDomain = "";
-  const res = await fetch(`/api/sessions/${id}`);
-  // 等待期间用户可能又点了别的会话：慢回来的旧响应直接丢掉，不能盖掉新选中
-  // 的会话，也不能让旧消息按新会话 id 去拼图片与文件地址。
-  if (currentSession !== id) return;
-  if (!res.ok) {
-    currentSession = null;
-    currentDomain = "";
+  const seq = ++sessionSelectSeq;
+  pendingSelectId = id;
+  try {
+    let res;
+    try {
+      res = await fetch(withLang("/api/sessions/" + encodeURIComponent(id)));
+    } catch (e) {
+      if (seq !== sessionSelectSeq) return;
+      // 网络错误不能把当前会话清空：仍停留在屏幕上已显示的会话并给出提示。
+      syncSessionActiveItem();
+      showToast(t("session.openFailed", { msg: errText(e) }), "error");
+      return;
+    }
+    // 等待期间用户可能又点了别的会话：慢回来的旧响应直接丢掉，不能盖掉新选中
+    // 的会话，也不能让旧消息按新会话 id 去拼图片与文件地址。
+    if (seq !== sessionSelectSeq) return;
+    if (!res.ok) {
+      let detail = "HTTP " + res.status;
+      const err = await res.json().catch(() => ({}));
+      // 读错误体也是异步等待：期间用户可能已切到别的会话，旧请求不能再提交/提示。
+      if (seq !== sessionSelectSeq) return;
+      if (err && err.error) detail = err.error;
+      if (res.status === 404) {
+        if (currentSession === id) {
+          // 正在显示（或重载）的会话确实不在了：清空界面并刷新列表。
+          clearCommittedSession();
+        } else {
+          // 点开的另一条会话已不存在：保留当前显示的会话，只刷新列表并提示。
+          showToast(t("session.openFailed", { msg: detail }), "error");
+        }
+        syncSessionActiveItem();
+        await loadSessions();
+        return;
+      }
+      // 其它请求失败（如 500）同样不把当前显示的会话莫名清空。
+      syncSessionActiveItem();
+      showToast(t("session.openFailed", { msg: detail }), "error");
+      return;
+    }
+    let data;
+    try {
+      data = await res.json();
+    } catch (e) {
+      if (seq !== sessionSelectSeq) return;
+      syncSessionActiveItem();
+      showToast(t("session.openFailed", { msg: errText(e) }), "error");
+      return;
+    }
+    if (seq !== sessionSelectSeq) return;
+    if (deletedSessions.has(id)) {
+      // 迟到响应指向已删除会话：不得提交为当前会话；若它正是当前显示的则清空并刷新列表。
+      if (currentSession === id) clearCommittedSession();
+      syncSessionActiveItem();
+      loadSessions();
+      return;
+    }
+    // 加载成功才提交：会话 id、域、历史、已读与侧栏高亮一次对齐。
+    currentSession = id;
+    currentDomain = domainOf(data.messages);
+    syncDirty = false;
+    syncQueued = false;
+    sessionEpoch++;
+    pendingSelectId = null;
+    renderHistory(data.messages);
+    scrollBottom();
+    renderedFp = historyFp(data.messages);
+    redrawPending = false;
+    if (chatVisible() && data.messages.length) {
+      markRead(id, readMarkOf(data));
+    }
+    syncSessionActiveItem();
+    loadSessions();
     loadPinnedState();
-    await loadSessions();
-    return;
+  } finally {
+    // 只清理属于本次最新请求的 pending；更新一次的选择已经接管的不要动。
+    if (seq === sessionSelectSeq && pendingSelectId === id) pendingSelectId = null;
   }
-  const data = await res.json();
-  if (currentSession !== id) return;
-  currentDomain = domainOf(data.messages);
-  renderHistory(data.messages);
-  scrollBottom();
-  renderedFp = historyFp(data.messages);
-  if (chatVisible() && data.messages.length) {
-    markRead(id, readMarkOf(data));
-  }
-  loadSessions();
-  loadPinnedState();
 }
 
 // ---------- 当前会话的后台同步 ----------
@@ -1068,6 +1440,29 @@ async function selectSession(id, internal = false) {
 // 用「条数 + 末条时间戳」做指纹，变了才整体重渲染，避免无谓的闪动。
 
 let renderedFp = ""; // 消息区当前渲染内容对应的指纹
+// 强制重绘代际：开始/结束强制同步都会推进。更早发起或与强制重绘重叠的
+// refreshFp 在写回前发现代际变化就丢弃自己的指纹/已读校准，不能把它当成已展示。
+let fpEpoch = 0;
+let forceSyncActive = 0; // 在途强制同步请求数（计数；refreshFp 放行看最新有效在途请求与指纹代际）
+// 后台同步请求代际：每次发起同步自增。后发起的请求胜出，迟到的旧响应（例如前一次
+// 慢的强制同步）不得把更新的渲染、指纹、已读与可见域回退到旧快照。
+let syncReqSeq = 0;
+// 发送/压缩等独占流程期间有轮询被跳过或丢弃：收尾时必须强制重同步完整历史，
+// 不能只对齐指纹把漏掉的背景消息标成「已经显示过」。
+let syncDirty = false;
+// 消息区欠一次强制重画：强制同步开始就置位，直到有完整历史真正渲染进 DOM 才清除。
+// 与 syncDirty 分开，是因为 resyncIfDirty 会先清 dirty，而重画意图在请求失败、
+// 被更新请求作废或 refreshFp 竞态时都必须保留到真正渲染为止。
+let redrawPending = false;
+// 在途的后台同步请求：reqGen -> { sid, epoch, flow }。普通轮询遵循「单请求在途 +
+// 合并后续刷新」：在途期间到达的普通轮询只记一次待刷新，不新开请求、不推进
+// syncReqSeq，慢请求因此不会被 5 秒轮询反复作废而永远无法渲染；显式强制同步
+// （force=true）仍可并发作废旧请求，保持「最新胜出」。
+let activeSyncReqs = new Map();
+let syncQueued = false; // 在途期间被合并的普通刷新：在途请求结束后补发一次
+// 后台历史同步请求超时（毫秒）：覆盖等待响应头与读取响应体两个阶段。响应体
+// 一直不返回时若不超时，在途登记永不释放，单飞合并会让该会话的后台轮询停摆。
+let syncTimeoutMs = 25000;
 
 // domainOf 取会话里最后一条带标签的消息所属的域。状态页据此把其它人格
 // 折叠起来；没有标签（共享域）时返回空串。
@@ -1089,17 +1484,573 @@ function historyFp(msgs) {
   return msgs.length + "|" + (last ? last.ts : "");
 }
 
+// noteSyncDiscarded 记录「这次同步因为发送/压缩占用或流程代际变化被丢弃」。
+// 只有仍停在原会话时才需要补同步：切走/新建/重载后的会话内容已经另有来源。
+function noteSyncDiscarded(sid, epoch, flow) {
+  if (currentSession === sid && sessionEpoch === epoch && (busy || flowEpoch !== flow)) {
+    syncDirty = true;
+  }
+}
+
+// hasValidSyncInFlight 判断「最新一次」后台同步是否仍在途且仍属于当前会话/代际/流程。
+// 被更新请求取代的旧请求、旧会话或旧代际/流程的陈旧请求都不算：它们的内容会被
+// 丢弃，不能拿来阻断普通轮询合并、补发或 refreshFp，否则挂起的旧请求会让该会话
+// 的后台刷新永久停摆。
+function hasValidSyncInFlight() {
+  const v = activeSyncReqs.get(syncReqSeq);
+  return !!(v && v.sid === currentSession && v.epoch === sessionEpoch && v.flow === flowEpoch);
+}
+
+// normalizeAnchorText 统一空白，避免 DOM 文本与历史消息的换行/缩进差异导致签名对不上。
+function normalizeAnchorText(s) {
+  return String(s || "").replace(/\s+/g, " ").trim();
+}
+
+// userAnchorSig 从一条用户气泡的 DOM 提取可跨重绘匹配的签名：文本、图片数量、附件名。
+// 乐观气泡里的图片是本地 data URL、附件是 blob URL，重绘后换成服务端地址，因此只比
+// 数量与附件名，不比较地址。命令气泡（/status 等）没有对应历史，不参与锚定。
+function userAnchorSig(wrap) {
+  const bubble = (wrap && typeof wrap.querySelector === "function"
+    ? wrap.querySelector(".bubble") : null) || wrap;
+  let text = "";
+  let images = 0;
+  const files = [];
+  const visit = (node) => {
+    if (!node) return;
+    const cls = node.classList;
+    if (cls && cls.contains("chat-image")) {
+      images++;
+      return;
+    }
+    if (cls && cls.contains("chat-file")) {
+      const nameEl = typeof node.querySelector === "function"
+        ? node.querySelector(".chat-file-name") : null;
+      const name = normalizeAnchorText((nameEl && nameEl.textContent) || node.textContent);
+      if (name) files.push(name);
+      return;
+    }
+    const kids = node.children || [];
+    if (kids.length === 0) {
+      if (node.textContent) text += node.textContent;
+      return;
+    }
+    for (const c of kids) visit(c);
+  };
+  const kids = (bubble && bubble.children) || [];
+  for (const c of kids) visit(c);
+  files.sort();
+  return { text: normalizeAnchorText(text), images, files };
+}
+
+function sameAnchorSig(a, b) {
+  if (!a || !b) return false;
+  if (a.text !== b.text || a.images !== b.images) return false;
+  if (a.files.length !== b.files.length) return false;
+  for (let i = 0; i < a.files.length; i++) {
+    if (a.files[i] !== b.files[i]) return false;
+  }
+  return true;
+}
+
+function isUserBubbleNode(node) {
+  const cls = node && node.classList;
+  return !!(cls && cls.contains("msg") && cls.contains("user"));
+}
+
+// isHistoryUserBubble 判断用户气泡是否由 renderHistory 从服务端历史渲染而来。
+// 未落盘的乐观气泡（失败残留、重试补挂）与本地命令气泡没有对应的历史条目，
+// 计数锚点相对位置时必须排除，否则重发同文消息会被误判成歧义。
+function isHistoryUserBubble(node) {
+  return isUserBubbleNode(node) && !!(node.dataset && node.dataset.fromHistory === "1");
+}
+
+// promptBlockSigFromDom 从提示词块所在位置向前找最近一条 .msg.user（跳过中间可能
+// 存在的回复、思考、工具与系统块），提取该用户气泡的签名；找不到前置用户消息时返回 null。
+// 同时记下锚点之前「真正来自历史渲染」的同签名气泡条数 beforeSame：重绘后同签名
+// 气泡总数必须等于 beforeSame + 1（锚点自身），才能确定本轮消息仍处在同一相对位置；
+// 重复/归一化后同文的场景只靠文本无法区分归属，多一条或少一条都按歧义处理。
+// 乐观气泡与命令气泡不计入 beforeSame：它们不会出现在重绘后的历史里。
+function promptBlockSigFromDom(el) {
+  const kids = (messagesEl && messagesEl.children) || [];
+  let at = -1;
+  for (let i = 0; i < kids.length; i++) {
+    if (kids[i] === el) {
+      at = i;
+      break;
+    }
+  }
+  let anchorAt = -1;
+  for (let i = at - 1; i >= 0; i--) {
+    if (isUserBubbleNode(kids[i])) {
+      anchorAt = i;
+      break;
+    }
+  }
+  if (anchorAt < 0) return null;
+  const sig = userAnchorSig(kids[anchorAt]);
+  let beforeSame = 0;
+  for (let i = 0; i < anchorAt; i++) {
+    if (isHistoryUserBubble(kids[i]) && sameAnchorSig(sig, userAnchorSig(kids[i]))) beforeSame++;
+  }
+  return { text: sig.text, images: sig.images, files: sig.files, beforeSame };
+}
+
+// capturePromptBlocks 保存当前轮次仅由 SSE 产生的调试提示词块：强制补同步会清空
+// 消息区，但提示词不落盘，不能让它随历史重绘一起消失。只收当前会话且属于当前
+// 发送轮次的块，上一轮留下的旧块仍按原有行为在重绘时清掉。
+// 同时记住每个块锚定的用户气泡签名：重绘后历史里的用户消息顺序可能与发送时不同
+// （其他端先落盘、命令气泡、未落盘重试），不能靠发送瞬间的序号猜。
+function capturePromptBlocks(sid) {
+  if (!messagesEl || typeof messagesEl.querySelectorAll !== "function") return [];
+  const out = [];
+  for (const el of messagesEl.querySelectorAll(".prompt-block")) {
+    if (!el || !el.dataset) continue;
+    if (el.dataset.session && el.dataset.session !== sid) continue;
+    if (el.dataset.turn !== undefined && String(el.dataset.turn) !== String(promptTurnId)) continue;
+    // 已经锚定过的块沿用首次记录的签名：兜底挂到末尾后不能在下一次重绘时把末尾
+    // 其他用户的 .msg.user 误当成它的锚点。
+    if (!el._promptAnchorCaptured) {
+      el._promptAnchorSig = promptBlockSigFromDom(el);
+      el._promptAnchorCaptured = true;
+    }
+    out.push({ el, sig: el._promptAnchorSig || null });
+  }
+  return out;
+}
+
+// restorePromptBlocks 把保留的提示词块挂回重绘后的历史：按签名在新渲染的 .msg.user
+// 里找匹配，并核对同签名气泡总数与捕获时一致后定位到对应序号那一项，紧跟其后再
+// 接回复；同一锚点的多个块保持原顺序。重复或归一化后同文的气泡在以下歧义场景
+// 一律按「找不到匹配」回退末尾，绝不猜测挂到别人的用户消息下：
+//   - 本轮消息尚未落盘（同签名条数少于捕获时预期）；
+//   - 本轮消息落盘后其他端又发了同文消息（同签名条数多于预期）。
+// 落盘后数量一致的正常同文场景仍能定位到本轮对应的那条，后续重绘按首次记录的
+// 签名与 beforeSame 继续匹配。
+function restorePromptBlocks(entries) {
+  if (!entries || entries.length === 0) return;
+  const existing = new Set(
+    typeof messagesEl.querySelectorAll === "function"
+      ? messagesEl.querySelectorAll(".prompt-block")
+      : [],
+  );
+  // 只在历史渲染出的 .msg.user 里找锚点：乐观气泡/命令气泡不属于落盘历史。
+  const renderedUsers = typeof messagesEl.querySelectorAll === "function"
+    ? messagesEl.querySelectorAll(".msg.user")
+    : [];
+  const users = [];
+  for (const u of renderedUsers) {
+    if (isHistoryUserBubble(u)) users.push(u);
+  }
+  const userSigs = [];
+  for (const u of users) userSigs.push(userAnchorSig(u));
+  const afterByAnchor = new Map();
+  const afterFor = (entry) => {
+    const sig = entry && entry.sig ? entry.sig : null;
+    let anchor = null;
+    if (sig) {
+      const same = [];
+      for (let i = 0; i < users.length; i++) {
+        if (sameAnchorSig(sig, userSigs[i])) same.push(users[i]);
+      }
+      const beforeSame = Number.isInteger(sig.beforeSame) && sig.beforeSame >= 0
+        ? sig.beforeSame : null;
+      // 数量一致才定位：同签名气泡里第 beforeSame 个（0 基）就是捕获时的锚点。
+      // 数量不一致说明本轮消息未落盘或混入了其他端的同文消息，回退末尾。
+      if (beforeSame !== null && same.length === beforeSame + 1) {
+        anchor = same[beforeSame] || null;
+      }
+    }
+    const key = anchor || "end";
+    if (afterByAnchor.has(key)) return afterByAnchor.get(key);
+    const after = anchor && anchor.parentNode === messagesEl ? anchor.nextSibling : null;
+    afterByAnchor.set(key, after);
+    return after;
+  };
+  let inserted = 0;
+  for (const entry of entries) {
+    const el = entry && entry.el ? entry.el : entry;
+    if (!el || existing.has(el)) continue;
+    if (el.parentNode) el.parentNode.removeChild(el);
+    const after = afterFor(entry);
+    if (after && after.parentNode === messagesEl) {
+      messagesEl.insertBefore(el, after);
+    } else {
+      messagesEl.appendChild(el);
+    }
+    inserted++;
+  }
+  // 空历史的强制重绘会保留空态提示；提示词块挂回后它就不再是空历史了。
+  if (inserted > 0) hideHint();
+}
+
+// makeBlockSig 生成消息区可见历史块的统一签名：按 renderHistory 的渲染顺序逐块
+// 与 DOM 比对，覆盖气泡、摘要、注记、一次性/心跳来源行、思考块与工具调用块。
+function makeBlockSig(kind, text, images, files) {
+  return {
+    kind,
+    text: normalizeAnchorText(text),
+    images: images || 0,
+    files: files || [],
+    toolName: "",
+    toolArgs: "",
+    toolResult: null,
+  };
+}
+
+// normalizeFileNames 与 renderHistory 一致：过滤无名字的附件、用界面兜底名并按名字
+// 排序，避免同一组附件因字段顺序不同被误判成不一致。
+function normalizeFileNames(files) {
+  const out = [];
+  for (const f of files || []) {
+    if (!f || !(f.name || f.stored)) continue;
+    const name = normalizeAnchorText(f.name || t("chat.fileFallback"));
+    if (name) out.push(name);
+  }
+  out.sort();
+  return out;
+}
+
+// nodeChildren 统一真实 DOM（childNodes，含文本节点）与测试桩（children）的子节点读取。
+function nodeChildren(n) {
+  if (!n) return [];
+  if (n.childNodes && n.childNodes.length) return n.childNodes;
+  return n.children || [];
+}
+
+// contentSig 提取一个容器的可见文本、图片数与附件名（跳过附件卡片自带的文件名/大小
+// 文本），用于摘要与思考等非气泡块与历史字段对齐。
+function contentSig(container) {
+  let text = "";
+  let images = 0;
+  const files = [];
+  const walk = (n) => {
+    if (!n) return;
+    if (n.nodeType === 3 || n.tagName === "#TEXT") {
+      text += n.textContent || n._textContent || "";
+      return;
+    }
+    const cls = n.classList;
+    if (cls && cls.contains("chat-image")) {
+      images++;
+      return;
+    }
+    if (cls && cls.contains("chat-file")) {
+      const nameEl = typeof n.querySelector === "function" ? n.querySelector(".chat-file-name") : null;
+      const name = normalizeAnchorText((nameEl && nameEl.textContent) || n.textContent);
+      if (name) files.push(name);
+      return;
+    }
+    // 测试桩把 textContent 直接存在元素上；真实 DOM 的文本在 childNodes 文本节点里。
+    if (typeof n._textContent === "string" && n._textContent) text += n._textContent;
+    for (const c of nodeChildren(n)) walk(c);
+  };
+  walk(container);
+  files.sort();
+  return { text: normalizeAnchorText(text), images, files };
+}
+
+// bubbleSigFromNode 从一条 .msg 气泡提取可比对签名：角色、原始文本（助手用
+// _rawText，避免 Markdown 渲染格式差异；用户用子树归一化文本）、图片数量与附件名。
+function bubbleSigFromNode(node) {
+  const user = !!(node.classList && node.classList.contains("user"));
+  const sig = userAnchorSig(node);
+  if (user) {
+    return makeBlockSig("user", sig.text, sig.images, sig.files);
+  }
+  const bubble = (typeof node.querySelector === "function" ? node.querySelector(".bubble") : null) || node;
+  let text = sig.text;
+  if (bubble && typeof bubble._rawText === "string") text = normalizeAnchorText(bubble._rawText);
+  return makeBlockSig("assistant", text, sig.images, []);
+}
+
+// toolSigFromNode 从工具块提取名字、参数与结果：运行中（只有运行中标签）的结果记
+// 为 null，与历史里还没有对应 tool 结果消息的调用对齐。
+function toolSigFromNode(node) {
+  const nameEl = typeof node.querySelector === "function" ? node.querySelector(".tool-name") : null;
+  const detail = typeof node.querySelector === "function" ? node.querySelector(".tool-detail") : null;
+  let args = "";
+  let result = null;
+  let running = false;
+  if (detail) {
+    // 真实 i18n 文案带尾随空格（如 "参数: " / "Arguments: "），比较前双方都要
+    // 过 normalizeAnchorText，否则标签永远匹配不上、参数与结果都会被漏掉。
+    const argsLabel = normalizeAnchorText(t("block.toolArgs"));
+    const resultLabel = normalizeAnchorText(t("block.toolResult"));
+    const runningLabel = normalizeAnchorText(t("block.toolRunning"));
+    let mode = "";
+    const scan = (n) => {
+      for (const c of nodeChildren(n)) {
+        if (!c) continue;
+        if (c.nodeType === 3 || c.tagName === "#TEXT") {
+          const txt = c.textContent || c._textContent || "";
+          if (mode === "args") args += txt;
+          else if (mode === "result") result = (result === null ? "" : result) + txt;
+          continue;
+        }
+        const cls = c.classList;
+        if (cls && cls.contains("label")) {
+          const label = normalizeAnchorText(c.textContent);
+          if (label === argsLabel) mode = "args";
+          else if (label === resultLabel) { mode = "result"; result = ""; }
+          else if (label === runningLabel) { mode = ""; running = true; }
+          continue;
+        }
+        scan(c);
+      }
+    };
+    scan(detail);
+  }
+  const sig = makeBlockSig("tool", "", 0, []);
+  sig.toolName = normalizeAnchorText(nameEl ? nameEl.textContent : "");
+  sig.toolArgs = normalizeAnchorText(args);
+  sig.toolResult = running ? null : (result === null ? null : normalizeAnchorText(result));
+  return sig;
+}
+
+// domHistorySigs 按 DOM 顺序收集当前消息区里所有「来自历史的可见块」：
+//   - 气泡：助手气泡全部参与；用户气泡只计入历史渲染或落盘确认后打过 fromHistory
+//     标记的，命令气泡与未落盘乐观气泡不参与；
+//   - 非气泡块：摘要、注记、一次性输入/心跳来源行、思考块、工具块及其结果；
+//   - 纯 UI 节点（调试提示词块、错误/失败草稿、会话临时提示、空态提示、确认块、
+//     流内压缩进度块等）忽略。
+// 消息区不可检查时返回 null 表示无法确认（按不一致处理，走重画）。
+function domHistorySigs() {
+  const kids = messagesEl && messagesEl.children;
+  if (!kids || typeof kids.length !== "number") return null;
+  const out = [];
+  for (let i = 0; i < kids.length; i++) {
+    const node = kids[i];
+    const cls = node && node.classList;
+    if (!cls) continue;
+    if (cls.contains("prompt-block") || cls.contains("msg-error")
+        || cls.contains("session-notice") || cls.contains("empty-hint")
+        || cls.contains("confirm-block")) continue;
+    if (cls.contains("msg")) {
+      if (cls.contains("user")) {
+        if (!isHistoryUserBubble(node)) continue;
+        out.push(bubbleSigFromNode(node));
+      } else if (cls.contains("assistant")) {
+        // 流式媒体临时气泡在定稿前不参与历史比对；定稿会移除该标记并计入签名。
+        if (!(node.dataset && node.dataset.streamTemp)) out.push(bubbleSigFromNode(node));
+      }
+      continue;
+    }
+    if (cls.contains("sys-block")) {
+      const kind = node.dataset && node.dataset.kind;
+      if (kind === "notice") {
+        out.push(makeBlockSig("notice", node.textContent, 0, []));
+      } else if (kind === "heartbeat" || kind === "ephemeral") {
+        out.push(makeBlockSig(kind, node.textContent, 0, []));
+      }
+      // 其它无来源标记的 sys-block（已停止、已自动压缩、图片提示等）是纯 UI 提示。
+      continue;
+    }
+    if (cls.contains("thinking-block")) {
+      const kind = node.dataset && node.dataset.kind;
+      const content = typeof node.querySelector === "function" ? node.querySelector(".thinking-content") : null;
+      if (kind === "thinking") {
+        const sig = contentSig(content || node);
+        out.push(makeBlockSig("thinking", sig.text, 0, []));
+      } else if (!kind) {
+        const sig = contentSig(content || node);
+        out.push(makeBlockSig("summary", sig.text, sig.images, sig.files));
+      }
+      // data-kind 为其它值（如流内自动压缩进度块）的是纯 UI 节点。
+      continue;
+    }
+    if (cls.contains("tool-block")) {
+      out.push(toolSigFromNode(node));
+    }
+  }
+  return out;
+}
+
+// historyBlockSigs 按 renderHistory 的同一判定与顺序提取服务端历史实际会渲染的
+// 全部可见块签名（摘要、注记、一次性/心跳来源行、用户气泡、思考块、助手气泡、
+// 工具调用块及结果）。与 renderHistory 一样，工具结果按 tool_call_id 原地更新。
+function historyBlockSigs(messages) {
+  const out = [];
+  const toolByCall = new Map();
+  for (const m of messages || []) {
+    if (!m) continue;
+    if (m.kind === "summary") {
+      const images = (m.media || []).filter((img) => img && img.name).length;
+      out.push(makeBlockSig("summary", m.content, images, normalizeFileNames(m.files)));
+    } else if (m.kind === "notice") {
+      out.push(makeBlockSig("notice", m.content, 0, []));
+    } else if (m.role === "user" && (m.kind === "ephemeral" || m.origin === "heartbeat")) {
+      const text = m.origin === "heartbeat"
+        ? t("block.heartbeat")
+        : t("block.backgroundWake", { origin: m.origin || t("block.backgroundWakeSystem") });
+      out.push(makeBlockSig(m.origin === "heartbeat" ? "heartbeat" : "ephemeral", text, 0, []));
+    } else if (m.role === "user") {
+      const images = (m.images || []).filter((img) => img && img.name).length;
+      out.push(makeBlockSig("user", m.content, images, normalizeFileNames(m.files)));
+    } else if (m.role === "assistant") {
+      if (m.reasoning_content) {
+        out.push(makeBlockSig("thinking", m.reasoning_content, 0, []));
+      }
+      const images = (m.media || []).filter((img) => img && img.name).length;
+      if (m.content || images) {
+        out.push(makeBlockSig("assistant", m.content, images, []));
+      }
+      for (const tc of m.tool_calls || []) {
+        const sig = makeBlockSig("tool", "", 0, []);
+        sig.toolName = normalizeAnchorText(tc && tc.name);
+        sig.toolArgs = normalizeAnchorText(formatArgs(tc && tc.arguments));
+        out.push(sig);
+        if (tc && tc.id) toolByCall.set(tc.id, sig);
+      }
+    } else if (m.role === "tool") {
+      const sig = toolByCall.get(m.tool_call_id);
+      if (sig && m.content !== undefined && m.content !== null) {
+        sig.toolResult = normalizeAnchorText(m.content);
+      }
+    }
+  }
+  return out;
+}
+
+function sameStringList(a, b) {
+  const x = a || [];
+  const y = b || [];
+  if (x.length !== y.length) return false;
+  for (let i = 0; i < x.length; i++) {
+    if (x[i] !== y[i]) return false;
+  }
+  return true;
+}
+
+// sameBubbleSig 逐字段比较两块签名：块类型、文本、图片数、附件名（含顺序）、
+// 工具名/参数/结果（null 表示尚未返回）。
+function sameBubbleSig(a, b) {
+  if (!a || !b) return false;
+  if (a.kind !== b.kind || a.text !== b.text || a.images !== b.images) return false;
+  if ((a.toolName || "") !== (b.toolName || "")) return false;
+  if ((a.toolArgs || "") !== (b.toolArgs || "")) return false;
+  const ra = a.toolResult === undefined ? null : a.toolResult;
+  const rb = b.toolResult === undefined ? null : b.toolResult;
+  if (ra !== rb) return false;
+  return sameStringList(a.files, b.files);
+}
+
+// historyMatchesDom 判断服务端历史里所有会渲染出来的可见块是否已经按顺序上屏。
+// refreshFp 只在一致时才能校准指纹与已读；不一致说明还有后台消息/注记/摘要/思考/
+// 工具变化没显示，交由强制重画补齐，绝不能把未展示内容提前标成已读。
+function historyMatchesDom(messages) {
+  const dom = domHistorySigs();
+  if (!dom) return false;
+  const want = historyBlockSigs(messages);
+  if (dom.length !== want.length) return false;
+  for (let i = 0; i < want.length; i++) {
+    if (!sameBubbleSig(want[i], dom[i])) return false;
+  }
+  return true;
+}
+
+// withSyncTimeout 给后台同步请求加超时，覆盖「等待响应头」与「读取响应体」两个
+// 阶段。超时后中止请求（若环境支持 AbortController）并按失败路径清理，避免挂起
+// 的请求永久占用在途登记、让单飞合并停止刷新。
+function withSyncTimeout(promise, ms, onTimeout) {
+  if (!(ms > 0)) return promise;
+  let timer = null;
+  const timeout = new Promise((_, reject) => {
+    timer = setTimeout(() => {
+      try {
+        if (onTimeout) onTimeout();
+      } catch { /* 忽略中止失败 */ }
+      reject(new Error("sync timeout"));
+    }, ms);
+    // Node 测试环境下让挂起的计时器不阻止进程退出（浏览器为数字无 unref）
+    if (timer && typeof timer.unref === "function") timer.unref();
+  });
+  return Promise.race([promise, timeout]).finally(() => {
+    if (timer !== null) clearTimeout(timer);
+  });
+}
+
 async function syncCurrentSession(force = false) {
-  if (!currentSession || busy) return;
+  if (!currentSession) return;
+  if (busy) {
+    // 发送/压缩期间轮询被跳过：收尾时不能只对齐指纹，必须补一次完整重同步。
+    syncDirty = true;
+    return;
+  }
+  // 普通轮询不新开请求：已有当前会话/代际/流程的同步在途时合并到它结束后的一次
+  // 补发刷新，避免慢请求被 5 秒轮询反复作废而永远无法渲染。显式强制同步（force）
+  // 仍可并发发起并作废在途请求，收尾/切换语言等路径保持优先。
+  if (!force && hasValidSyncInFlight()) {
+    syncQueued = true;
+    return;
+  }
+  // 迟到的脏标记由下一次普通轮询消费：按强制重画处理，否则指纹相同会被
+  // 当成「已经显示过」，后台新消息永久漏显。先记下本次是否消费了脏标记，
+  // 请求失败且仍停在原会话/代际时恢复它，不能开始一次就永久丢掉。
+  const consumedDirty = syncDirty;
+  if (syncDirty) {
+    syncDirty = false;
+    force = true;
+  }
+  // 指纹已失效或还有未完成的重画意图（强制同步失败/被更新请求作废/语言切换）：
+  // 普通轮询也必须按强制重画完整历史，不能只对齐指纹把漏掉的消息当成已显示。
+  if (redrawPending || renderedFp === "") force = true;
   const sid = currentSession;
-  // 强制重绘先让指纹失效：若这次同步本身也因断网失败，之后的普通轮询仍会按
-  // 服务端历史重画，不会因为指纹没变把残缺回复一直留在屏幕上。
-  if (force) renderedFp = "";
+  const epoch = sessionEpoch;
+  const flow = flowEpoch;
+  // 本次同步的请求代际：后发起的同步胜出。收尾强制同步很慢时，发送期间补发的
+  // 轮询（消费 dirty）可能先完成并渲染更新历史；旧请求迟到不得再写回旧状态。
+  const reqGen = ++syncReqSeq;
+  // 新请求取代此前合并等待的普通刷新：它的内容比刚补发的那次请求更新。
+  syncQueued = false;
+  activeSyncReqs.set(reqGen, { sid, epoch, flow });
+  // 任何后台同步开始都推进指纹代际：更早发起或与之重叠的 refreshFp 不能在这份
+  // 历史渲染进 DOM 之前抢先校准指纹、已读与域（普通同步同样会真实渲染）。
+  fpEpoch++;
+  if (force) {
+    forceSyncActive++;
+    renderedFp = "";
+    redrawPending = true;
+  }
+  const ctrl = typeof AbortController === "function" ? new AbortController() : null;
+  const abortSync = () => {
+    if (ctrl) {
+      try { ctrl.abort(); } catch { /* 忽略中止失败 */ }
+    }
+  };
+  const init = ctrl ? { signal: ctrl.signal } : undefined;
   try {
-    const res = await fetch(`/api/sessions/${sid}`);
-    // 期间用户切了会话：这份内容已经不属于当前的聊天区，丢掉。
-    if (!res.ok || currentSession !== sid) return;
-    const data = await res.json();
+    const res = await withSyncTimeout(fetch(`/api/sessions/${sid}`, init), syncTimeoutMs, abortSync);
+    if (!res.ok) {
+      noteSyncDiscarded(sid, epoch, flow);
+      if (consumedDirty && reqGen === syncReqSeq
+          && currentSession === sid && sessionEpoch === epoch) {
+        syncDirty = true; // 请求失败但仍在原会话/代际：保留待同步，下次轮询继续重画
+      }
+      return;
+    }
+    // 期间用户切了/清空了会话，或开始了发送/压缩：这份内容已经不属于当前的聊天区，丢掉。
+    if (currentSession !== sid || sessionEpoch !== epoch || busy || flowEpoch !== flow) {
+      noteSyncDiscarded(sid, epoch, flow);
+      return;
+    }
+    const data = await withSyncTimeout(res.json(), syncTimeoutMs, abortSync);
+    // res.json() 也是异步等待，期间可能已经切走/重载/新建/开始发送：写任何状态前再核验一次。
+    if (currentSession !== sid || sessionEpoch !== epoch || busy || flowEpoch !== flow) {
+      noteSyncDiscarded(sid, epoch, flow);
+      return;
+    }
+    // 已有更新的同步请求开始（例如两个强制同步重叠、后一次轮询消费 dirty）：这份
+    // 旧快照静默作废，不写域/已读/指纹也不重画，避免把新结果回退。若被作废的是
+    // 强制重画或消费了待同步标记且更新请求尚未成功渲染（renderedFp 仍失效），
+    // 必须保留重画意图，由后续请求/轮询真正渲染；若更新请求已渲染成功，则不再
+    // 制造额外待同步，避免脏标记残留导致重复重画。
+    if (reqGen !== syncReqSeq) {
+      if ((force || consumedDirty) && renderedFp === ""
+          && currentSession === sid && sessionEpoch === epoch) {
+        redrawPending = true;
+      }
+      return;
+    }
     // 域先更新：refreshFp 也会把指纹对齐，轮询随即因指纹相同提前返回，
     // 否则聊天里切换人格后 currentDomain 会一直停在上一个人格。
     currentDomain = domainOf(data.messages);
@@ -1115,8 +2066,13 @@ async function syncCurrentSession(force = false) {
     // 重画前记住用户是不是在底部：在底部就继续跟随新内容，上翻阅读时保留位置并提示。
     const wasNearBottom = followStick;
     const prevTop = messagesEl.scrollTop;
+    // 任何同会话历史重绘都会清空消息区：先收好当前轮的调试提示词块，画完历史
+    // 再挂回（强制重绘与普通轮询重绘同样保留；旧轮次块由 capture 按 turn 过滤）。
+    const keptPrompts = capturePromptBlocks(sid);
     renderHistory(data.messages);
+    if (keptPrompts.length) restorePromptBlocks(keptPrompts);
     renderedFp = fp;
+    redrawPending = false;
     if (wasNearBottom) {
       scrollBottom();
     } else {
@@ -1125,17 +2081,88 @@ async function syncCurrentSession(force = false) {
       if (scrollLatestBtn) scrollLatestBtn.classList.remove("hidden");
     }
     loadPinnedState();
-  } catch { /* 网络抖动下次再试 */ }
+  } catch {
+    // 网络抖动：只要仍停在原会话/代际且没有更新的同步接管，恢复这次消费掉的
+    // 待同步状态，让下一次普通轮询继续按完整历史重画；切走/重载后不把脏标记带到别的会话。
+    if (consumedDirty && reqGen === syncReqSeq
+        && currentSession === sid && sessionEpoch === epoch) {
+      syncDirty = true;
+    }
+  } finally {
+    activeSyncReqs.delete(reqGen);
+    if (force) forceSyncActive = Math.max(0, forceSyncActive - 1);
+    // 只有仍属于当前会话/代际/流程的最新请求结束才推进指纹代际，作废期间发起或
+    // 返回的 refreshFp。被切换/发送作废、或被更新请求取代的陈旧请求不影响当前
+    // 视图，不得无谓作废当前会话刚发起的 refreshFp（其开始已推进过一次代际）。
+    const stillCurrent = reqGen === syncReqSeq && currentSession === sid
+      && sessionEpoch === epoch && flowEpoch === flow;
+    if (stillCurrent) fpEpoch++;
+    // 在途期间合并的普通刷新：等最新有效请求结束后补发一次。当前会话或代际已变
+    // 时不补发，避免把刷新意图带到切换后的会话。
+    if (syncQueued && currentSession === sid && sessionEpoch === epoch
+        && !hasValidSyncInFlight()) {
+      syncQueued = false;
+      syncCurrentSession();
+    }
+  }
 }
 
 // 静默校准指纹（内容已经在流式过程中渲染到界面上，不需要重画）
 async function refreshFp() {
   if (!currentSession) return;
+  if (busy) {
+    syncDirty = true;
+    return;
+  }
   const sid = currentSession;
+  const epoch = sessionEpoch;
+  const flow = flowEpoch;
+  const fpGen = fpEpoch;
+  const ctrl = typeof AbortController === "function" ? new AbortController() : null;
+  const abortSync = () => {
+    if (ctrl) {
+      try { ctrl.abort(); } catch { /* 忽略中止失败 */ }
+    }
+  };
+  const init = ctrl ? { signal: ctrl.signal } : undefined;
   try {
-    const res = await fetch(`/api/sessions/${sid}`);
-    if (!res.ok || currentSession !== sid) return;
-    const data = await res.json();
+    const res = await withSyncTimeout(fetch(`/api/sessions/${sid}`, init), syncTimeoutMs, abortSync);
+    if (!res.ok || currentSession !== sid || sessionEpoch !== epoch || busy || flowEpoch !== flow) {
+      noteSyncDiscarded(sid, epoch, flow);
+      return;
+    }
+    // 已有强制重绘开始/完成：这份迟到的指纹校准过期了，静默丢弃，
+    // 不再写 renderedFp/已读/域，也不追加脏标记（待同步由强制重绘路径负责）。
+    if (fpGen !== fpEpoch || hasValidSyncInFlight()) return;
+    // 消息区还没有对齐到当前历史（强制重绘失败/被更新请求作废/语言切换）：
+    // 这份快照不能当成「已显示」去校准指纹与已读，否则后台消息会被永久漏掉。
+    // 保留待重画意图，交给下一次同步强制渲染完整历史。
+    if (redrawPending || renderedFp === "") {
+      redrawPending = true;
+      syncDirty = true;
+      return;
+    }
+    const data = await withSyncTimeout(res.json(), syncTimeoutMs, abortSync);
+    if (currentSession !== sid || sessionEpoch !== epoch || busy || flowEpoch !== flow) {
+      noteSyncDiscarded(sid, epoch, flow);
+      return;
+    }
+    if (fpGen !== fpEpoch || hasValidSyncInFlight()) return;
+    if (redrawPending || renderedFp === "") {
+      redrawPending = true;
+      syncDirty = true;
+      return;
+    }
+    // 指纹只代表「条数 + 末条时间」，不能证明服务端历史里的每条消息都已上屏：
+    // 其他客户端可能先写了消息而本页尚未收到通知/重绘。写回前核对历史气泡序列与
+    // 当前 DOM 是否逐条一致；不一致或无法确认时绝不推进指纹/已读/域，改走完整
+    // 强制重绘，把后台消息显示出来（已读只在真实渲染时推进）。
+    if (!historyMatchesDom(data.messages)) {
+      redrawPending = true;
+      syncDirty = true;
+      syncCurrentSession(true);
+      return;
+    }
     currentDomain = domainOf(data.messages);
     // 这一轮的内容是流式画上去的，不用重画；但它确实已经看过了。
     if (chatVisible() && data.messages.length) {
@@ -1144,6 +2171,29 @@ async function refreshFp() {
     renderedFp = historyFp(data.messages);
     loadPinnedState();
   } catch { /* 忽略 */ }
+}
+
+// resyncIfDirty 在独占流程（发送/压缩）结束、busy 复位后调用：期间被跳过或丢弃的
+// 轮询不能只靠 refreshFp 对齐指纹，否则后台新消息会被当成「已经显示过」永久漏掉。
+// 强制同步会先让 renderedFp 失效，即使这次请求失败，下一次普通轮询也会重画。
+async function resyncIfDirty() {
+  if (!syncDirty || !currentSession || busy) return false;
+  syncDirty = false;
+  await syncCurrentSession(true);
+  return true;
+}
+
+// syncAfterTurn 是发送成功收尾的同步出口：有脏标记就强制重同步完整历史；
+// 指纹已失效或还有待重画意图时同样必须真实重画，不能只调用 refreshFp 把
+// 尚未显示的后台消息校准成「已经看过」；只有消息区与当前历史已对齐时才走
+// 轻量的指纹校准。
+async function syncAfterTurn() {
+  if (await resyncIfDirty()) return;
+  if (redrawPending || renderedFp === "") {
+    await syncCurrentSession(true);
+    return;
+  }
+  refreshFp();
 }
 
 setInterval(syncCurrentSession, 5000);
@@ -1165,6 +2215,8 @@ document.addEventListener("visibilitychange", () => {
 
 function clearMessages() {
   messagesEl.textContent = "";
+  // 重绘/切换会话会丢弃等待中的确认卡片，滚动锁也必须随之清空。
+  releaseAllConfirmScrollLocks();
   followStick = true;
   hideScrollLatest();
   const hint = document.createElement("div");
@@ -1195,16 +2247,229 @@ function hideScrollLatest() {
   if (scrollLatestBtn) scrollLatestBtn.classList.add("hidden");
 }
 
+// 操作确认卡片在等待回答期间必须留在视口内：如果内容更新仍照常跟随底部，
+// 高于视口的临时媒体气泡会把卡片与按钮顶到视口上方，而这一轮正阻塞在等回答。
+// 分两个集合管理：pending 是所有待确认卡片（不管用户是否在跟随），pinned 是
+// 当前纳入自动跟随锁定、需要保住可见的卡片。原本跟随底部或用户点「回到最新」
+// 后把待确认卡片纳入 pinned；全部确认结束后再按最终意图恢复跟随底部。
+const confirmPendingCards = new Set();
+const confirmPinnedCards = new Set();
+let confirmScrollResumeStick = false;
+// 锁定期间记录最近一次已知的滚动位置（程序化滚动后的位置或用户滚动处理后的基准）。
+// scroll 事件里只有 scrollTop 真的变了才算用户主动滚动；位置没变的事件（程序化滚动
+// 自己触发的异步事件、测试 dispatch）不得被误判成上翻。
+let confirmKnownScrollTop = null;
+
+function confirmScrollLocked() {
+  return confirmPinnedCards.size > 0;
+}
+
+function confirmScrollHasPending() {
+  return confirmPendingCards.size > 0;
+}
+
+// 真正滚到可滚动范围底部（不套用 nearBottom 的 80px 容差）：有待确认卡片但
+// 尚未锁定时，只有用户确实回到底部才重新纳入锁定，避免小幅上翻被容差拉回。
+function confirmAtBottom() {
+  return messagesEl.scrollHeight - (messagesEl.scrollTop || 0) - (messagesEl.clientHeight || 0) <= 1;
+}
+
+// confirmVisibleHeight 计算消息区真正可见的高度：悬浮输入框盖住底部时，
+// 有效下界取消息区底边与输入框顶边的较小值；无测量或输入框不遮挡时退回完整高度。
+function confirmVisibleHeight(viewRect, fullHeight) {
+  if (!(fullHeight > 0)) return 0;
+  const composer = typeof composerBox !== "undefined" ? composerBox : null;
+  if (!composer || typeof composer.getBoundingClientRect !== "function") return fullHeight;
+  if (!viewRect || typeof viewRect.top !== "number" || typeof viewRect.bottom !== "number") {
+    return fullHeight;
+  }
+  const composerRect = composer.getBoundingClientRect();
+  if (!composerRect || typeof composerRect.top !== "number") return fullHeight;
+  const visible = Math.min(viewRect.bottom, composerRect.top) - viewRect.top;
+  if (!(visible > 0)) return fullHeight;
+  return Math.min(fullHeight, visible);
+}
+
+// measureConfirmElement 把元素位置换算到滚动内容坐标：真实浏览器用 getBoundingClientRect，
+// 缺测量能力时回退 offsetTop/offsetHeight。
+function measureConfirmElement(el, viewRect, scrollTop) {
+  if (!el) return null;
+  if (viewRect && typeof el.getBoundingClientRect === "function") {
+    const rect = el.getBoundingClientRect();
+    if (rect && typeof rect.top === "number" && typeof rect.height === "number") {
+      return { top: rect.top - (viewRect.top || 0) + scrollTop, height: rect.height };
+    }
+  }
+  if (typeof el.offsetTop === "number" || typeof el.offsetHeight === "number") {
+    return {
+      top: typeof el.offsetTop === "number" ? el.offsetTop : 0,
+      height: typeof el.offsetHeight === "number" ? el.offsetHeight : 0,
+    };
+  }
+  return null;
+}
+
+// revealConfirmCard 用真实布局把确认卡片完整摆进有效可见区：卡片能整张放进有效区时
+// 保证整卡可见；卡片高于有效区时以底部 .confirm-actions 操作区为目标，保证整块
+// 按钮区完整可见（操作区已完整可见则不动）；缺失操作区测量时回退到卡片底部可见。
+function revealConfirmCard(box) {
+  if (!box) return;
+  const fullHeight = messagesEl.clientHeight || 0;
+  if (fullHeight <= 0) return; // 界面不可见或无法测量时不改变滚动位置
+  const viewRect = typeof messagesEl.getBoundingClientRect === "function"
+    ? messagesEl.getBoundingClientRect()
+    : null;
+  const viewHeight = confirmVisibleHeight(viewRect, fullHeight);
+  if (viewHeight <= 0) return;
+  const scrollTop = messagesEl.scrollTop || 0;
+  const card = measureConfirmElement(box, viewRect, scrollTop);
+  if (!card) return;
+  const cardTop = card.top;
+  const cardHeight = card.height;
+  const viewTop = scrollTop;
+  const viewBottom = scrollTop + viewHeight;
+  const cardBottom = cardTop + cardHeight;
+  let next = scrollTop;
+  if (cardHeight <= viewHeight) {
+    // 卡片能完整放进有效可见区：保持整卡可见逻辑，已完整可见时不动
+    if (cardTop < viewTop) {
+      next = cardTop; // 卡片顶部滚出可见区上方：上移到卡片顶部贴齐
+    } else if (cardBottom > viewBottom) {
+      next = cardBottom - viewHeight; // 卡片底部在可见区下方：下移到卡片底部贴齐
+    } else {
+      return;
+    }
+  } else {
+    // 卡片高于有效可见区：以底部操作区为目标，保证按钮区完整可见
+    const actions = typeof box.querySelector === "function"
+      ? box.querySelector(".confirm-actions")
+      : null;
+    const actionsBox = actions ? measureConfirmElement(actions, viewRect, scrollTop) : null;
+    if (actionsBox && actionsBox.height > 0) {
+      const actionTop = actionsBox.top;
+      const actionBottom = actionTop + actionsBox.height;
+      if (actionsBox.height >= viewHeight) {
+        // 操作区本身高于有效区：优先保证其底部（按钮）可见，已可见则不动
+        if (actionBottom > viewBottom || actionBottom < viewTop) next = actionBottom - viewHeight;
+        else return;
+      } else if (actionTop < viewTop) {
+        next = actionTop; // 操作区顶部滚出上方：上移到操作区顶部贴齐
+      } else if (actionBottom > viewBottom) {
+        next = actionBottom - viewHeight; // 操作区底部滚出下方：下移到操作区底部贴齐
+      } else {
+        return; // 操作区已经完整可见：保持当前位置，不无谓跳动
+      }
+    } else if (cardBottom > viewBottom || cardBottom < viewTop) {
+      // 缺失操作区测量时回退到保证卡片底部可见
+      next = cardBottom - viewHeight;
+    } else {
+      return;
+    }
+  }
+  // 上界仍按真实可滚动范围夹取，不能用扣掉输入框后的高度，否则干脆滚不到卡片。
+  const maxScroll = Math.max(0, (messagesEl.scrollHeight || 0) - fullHeight);
+  if (next < 0) next = 0;
+  if (next > maxScroll) next = maxScroll;
+  if (next !== scrollTop) {
+    messagesEl.scrollTop = next;
+    // 写入后立刻校准已知位置，程序化滚动产生的 scroll 事件不会被当成用户上翻。
+    if (confirmScrollLocked()) confirmKnownScrollTop = messagesEl.scrollTop || 0;
+  }
+}
+
+function revealLockedConfirmCards() {
+  for (const box of confirmPinnedCards) revealConfirmCard(box);
+  if (confirmScrollLocked()) confirmKnownScrollTop = messagesEl.scrollTop || 0;
+}
+
+function pinPendingConfirmCards() {
+  if (confirmPendingCards.size === 0) return;
+  for (const box of confirmPendingCards) {
+    confirmPinnedCards.add(box);
+    confirmScrollResumeStick = true;
+  }
+  revealLockedConfirmCards();
+  confirmKnownScrollTop = messagesEl.scrollTop || 0;
+}
+
+// lockConfirmScroll 在确认请求到达时调用：任何确认请求都先登记为待确认卡片；
+// 原本跟随底部时立即纳入锁定并摆进有效可见区；原本上翻阅读时不移动滚动、
+// 不自动锁定，只亮出「回到最新」提示。
+function lockConfirmScroll(box) {
+  if (!box) return;
+  confirmPendingCards.add(box);
+  if (!followStick) {
+    followBottom();
+    return;
+  }
+  pinPendingConfirmCards();
+  hideScrollLatest();
+}
+
+// releaseConfirmScrollLock 在确认收尾时逐块解锁：还有待确认卡片就保留剩余
+// 锁定并摆回有效可见区；全部结束后按最终意图收尾（跟随则恢复并滚到底部，
+// 一直上翻则保持原位置与 followStick=false）。
+function releaseConfirmScrollLock(box) {
+  if (!box) return;
+  const wasPending = confirmPendingCards.delete(box);
+  confirmPinnedCards.delete(box);
+  if (!wasPending) return;
+  if (confirmPendingCards.size > 0) {
+    if (confirmScrollLocked()) revealLockedConfirmCards();
+    return;
+  }
+  const resume = confirmScrollResumeStick;
+  confirmScrollResumeStick = false;
+  confirmPinnedCards.clear();
+  confirmKnownScrollTop = null;
+  if (!resume) return;
+  followStick = true;
+  messagesEl.scrollTop = messagesEl.scrollHeight;
+  hideScrollLatest();
+}
+
+function releaseAllConfirmScrollLocks() {
+  confirmPendingCards.clear();
+  confirmPinnedCards.clear();
+  confirmKnownScrollTop = null;
+  if (!confirmScrollResumeStick) return;
+  confirmScrollResumeStick = false;
+  followStick = true;
+  messagesEl.scrollTop = messagesEl.scrollHeight;
+  hideScrollLatest();
+}
+
 // scrollBottom 用于「明确要求看最新」的场合：选中会话、发出自己的消息、点回到底部。
 function scrollBottom() {
   followStick = true;
+  if (confirmPendingCards.size > 0) {
+    // 存在待确认卡片：把它们全部纳入锁定并优先展示卡片，不直接滚到底把卡片滚走
+    pinPendingConfirmCards();
+    hideScrollLatest();
+    return;
+  }
+  if (confirmScrollLocked()) {
+    revealLockedConfirmCards();
+    return;
+  }
   messagesEl.scrollTop = messagesEl.scrollHeight;
   hideScrollLatest();
 }
 
 // followBottom 用于流式输出与后台新消息：原本贴着底就继续跟随，已经上翻时保留位置并亮出提示。
 function followBottom() {
+  if (confirmScrollLocked()) {
+    // 等待确认期间：后续新内容/流式跟随不得把确认卡片再次滚出视口
+    revealLockedConfirmCards();
+    return;
+  }
   if (followStick) {
+    if (confirmPendingCards.size > 0) {
+      // 已在跟随且仍有待确认卡片：优先锁定并展示卡片，不拉到底部把卡片滚走
+      pinPendingConfirmCards();
+      hideScrollLatest();
+      return;
+    }
     messagesEl.scrollTop = messagesEl.scrollHeight;
     hideScrollLatest();
   } else if (scrollLatestBtn) {
@@ -1216,6 +2481,41 @@ if (scrollLatestBtn) {
   scrollLatestBtn.addEventListener("click", () => scrollBottom());
 }
 messagesEl.addEventListener("scroll", () => {
+  const scrollTop = messagesEl.scrollTop || 0;
+  if (confirmScrollLocked()) {
+    // 位置没变的事件（程序化滚动自身触发的异步事件、测试 dispatch）不是用户滚动
+    if (confirmKnownScrollTop !== null && scrollTop === confirmKnownScrollTop) return;
+    const known = confirmKnownScrollTop !== null ? confirmKnownScrollTop : scrollTop;
+    if (scrollTop > known && nearBottom()) {
+      // 用户向下滚回底部：切回跟随，重新纳入锁定并优先展示确认卡片
+      followStick = true;
+      pinPendingConfirmCards();
+      hideScrollLatest();
+    } else {
+      // 方向优先：scrollTop 变小即使用户主动上翻，不套用 nearBottom() 的 80px
+      // 容差；向下滚但未接近底部同样不拉回、不重新 pin。解除自动跟随但保留
+      // 待确认记录，保持当前阅读位置。
+      confirmPinnedCards.clear();
+      confirmScrollResumeStick = false;
+      confirmKnownScrollTop = null;
+      followStick = false;
+      if (scrollLatestBtn) scrollLatestBtn.classList.remove("hidden");
+    }
+    return;
+  }
+  if (confirmPendingCards.size > 0) {
+    // 有待确认卡片但未锁定：只有真正到底部才重新纳入锁定；普通滚动事件不得
+    // 借用 nearBottom() 容差把刚上翻的用户重新拉回卡片位置。
+    if (nearBottom() && confirmAtBottom()) {
+      followStick = true;
+      pinPendingConfirmCards();
+      hideScrollLatest();
+    } else {
+      followStick = false;
+      if (scrollLatestBtn) scrollLatestBtn.classList.remove("hidden");
+    }
+    return;
+  }
   followStick = nearBottom();
   if (followStick) hideScrollLatest();
 });
@@ -1228,9 +2528,10 @@ function addBubble(role, text, images = [], files = []) {
   bubble.className = "bubble";
   if (role === "assistant") {
     bubble.classList.add("md");
-    renderMarkdown(bubble, text);
-    // 图片是在工具执行中发出去的，接着才是这一轮的话：排在正文之前。
-    addImages(bubble, images, bubble.firstChild);
+    // 图片容器与 Markdown 正文容器分离：流式增量只刷新正文，图片节点保持不变。
+    // 图片是在工具执行中发出去的，接着才是这一轮的话：图片容器排在正文之前。
+    if (images && images.length) addImages(ensureBubbleMedia(bubble), images);
+    renderMarkdown(ensureBubbleBody(bubble), text);
   } else {
     addImages(bubble, images);
     addFileCards(bubble, files);
@@ -1268,6 +2569,32 @@ function imageSrc(name) {
   return `/api/sessions/${encodeURIComponent(currentSession)}/images/${encodeURIComponent(name)}`;
 }
 
+// ensureBubbleMedia 取/建助手气泡里的图片容器。图片容器固定在正文容器之前，
+// 流式增量只重建正文，图片节点（及图片查看器的焦点）因此跨 delta 保持同一份。
+function ensureBubbleMedia(bubble) {
+  const existing = typeof bubble.querySelector === "function"
+    ? bubble.querySelector(".bubble-media") : null;
+  if (existing) return existing;
+  const media = document.createElement("div");
+  media.className = "bubble-media";
+  const body = typeof bubble.querySelector === "function"
+    ? bubble.querySelector(".bubble-body") : null;
+  if (body) bubble.insertBefore(media, body);
+  else bubble.appendChild(media);
+  return media;
+}
+
+// ensureBubbleBody 取/建助手气泡里的 Markdown 正文容器。
+function ensureBubbleBody(bubble) {
+  const existing = typeof bubble.querySelector === "function"
+    ? bubble.querySelector(".bubble-body") : null;
+  if (existing) return existing;
+  const body = document.createElement("div");
+  body.className = "bubble-body";
+  bubble.appendChild(body);
+  return body;
+}
+
 // addImages 把一组图片地址塞进容器；before 非空时插在它前面（用于「先图后话」）。
 function addImages(container, images, before = null) {
   if (!images || images.length === 0) return;
@@ -1278,8 +2605,18 @@ function addImages(container, images, before = null) {
     img.src = src;
     img.alt = t("chat.imageAlt");
     img.loading = "lazy";
+    img.tabIndex = 0; // 键盘可聚焦，打开查看器后焦点从这里还原
+    img.setAttribute("role", "button");
+    img.setAttribute("aria-label", t("chat.imageAlt"));
+    img.title = t("chat.imageAlt");
     // 气泡里只放缩略图，点开才按原尺寸看细节
-    img.addEventListener("click", () => openImageViewer(src));
+    img.addEventListener("click", () => openImageViewer(src, img));
+    img.addEventListener("keydown", (e) => {
+      if (e.key === "Enter" || e.key === " ") {
+        e.preventDefault();
+        openImageViewer(src, img);
+      }
+    });
     frag.appendChild(img);
   }
   if (before) container.insertBefore(frag, before);
@@ -1288,7 +2625,7 @@ function addImages(container, images, before = null) {
 
 // openImageViewer 打开一张原图。点击遮罩或按 Esc 关闭；图片本身就是遮罩的一部分，
 // 所以点图也能关，不需要另做关闭按钮。
-function openImageViewer(src) {
+function openImageViewer(src, trigger) {
   const overlay = document.createElement("div");
   overlay.className = "image-viewer";
   overlay.setAttribute("role", "dialog");
@@ -1303,6 +2640,7 @@ function openImageViewer(src) {
     overlay.remove();
     document.removeEventListener("keydown", onKey);
     document.body.classList.remove("viewing-image");
+    popModalFocus(overlay);
   };
   const onKey = (e) => {
     if (e.key === "Escape") close();
@@ -1310,7 +2648,12 @@ function openImageViewer(src) {
   overlay.addEventListener("click", close);
   document.addEventListener("keydown", onKey);
   document.body.classList.add("viewing-image");
+  // 记住真正的触发元素（缩略图）：鼠标点击不一定把焦点给它，先对齐再入栈。
+  if (trigger && trigger.isConnected && document.activeElement !== trigger && typeof trigger.focus === "function") {
+    trigger.focus({ preventScroll: true });
+  }
   document.body.appendChild(overlay);
+  pushModalFocus(overlay);
 }
 
 function formatFileSize(n) {
@@ -1350,11 +2693,13 @@ function addFileCards(container, files) {
 }
 
 // kind 供显示内容筛选按块过滤；不传表示不受筛选影响（如「已停止生成」这类提示）
-function addSysBlock(text, kind) {
+function addSysBlock(text, kind, ts) {
   hideHint();
   const div = document.createElement("div");
   div.className = "sys-block";
   if (kind) div.dataset.kind = kind;
+  // 历史注记带时间戳：与常驻 SSE 的 notice 事件按会话 + ts 去重。
+  if (ts) div.dataset.ts = String(ts);
   div.textContent = text;
   messagesEl.appendChild(div);
   followBottom();
@@ -1380,7 +2725,7 @@ function addSummaryBlock(text, files = [], images = []) {
   return details;
 }
 
-function addThinkingBlock(text, open) {
+function addThinkingBlock(text, open, before = null) {
   hideHint();
   const details = document.createElement("details");
   details.className = "thinking-block";
@@ -1393,12 +2738,15 @@ function addThinkingBlock(text, open) {
   div.className = "thinking-content";
   div.textContent = text;
   details.appendChild(div);
-  messagesEl.appendChild(details);
+  // before 指向流式临时媒体气泡时插在它之前（思考属于这条即将生成的 assistant，
+  // 必须排在气泡之前）；不移动媒体节点本身。
+  if (before && before.parentNode === messagesEl) messagesEl.insertBefore(details, before);
+  else messagesEl.appendChild(details);
   followBottom();
   return details;
 }
 
-function addToolBlock(name, args, result) {
+function addToolBlock(name, args, result, before = null) {
   hideHint();
   const details = document.createElement("details");
   details.className = "tool-block";
@@ -1417,7 +2765,9 @@ function addToolBlock(name, args, result) {
   setToolDetail(detail, args, result);
   details.appendChild(detail);
 
-  messagesEl.appendChild(details);
+  // 流式期间工具块先于下一条 assistant 的媒体气泡：插在临时媒体气泡之前。
+  if (before && before.parentNode === messagesEl) messagesEl.insertBefore(details, before);
+  else messagesEl.appendChild(details);
   followBottom();
   return details;
 }
@@ -1445,11 +2795,13 @@ function setToolDetail(detailEl, args, result) {
 
 // addPromptBlock 展示本次调用实际提交给模型的请求体。内容可能有几十万字，
 // 因此默认折叠且延迟到展开那一刻才格式化并写进 DOM——每轮都渲染一遍会明显卡顿。
-function addPromptBlock(payload) {
+function addPromptBlock(payload, before = null) {
   hideHint();
   const details = document.createElement("details");
   details.className = "prompt-block";
   details.dataset.kind = "prompt";
+  details.dataset.session = currentSession || "";
+  details.dataset.turn = String(promptTurnId);
 
   const text = JSON.stringify(payload, null, 2);
   const summary = document.createElement("summary");
@@ -1472,7 +2824,9 @@ function addPromptBlock(payload) {
     content.textContent = text;
   });
 
-  messagesEl.appendChild(details);
+  // 流式期间提示词块属于下一次调用，排在下一条 assistant 媒体气泡之前。
+  if (before && before.parentNode === messagesEl) messagesEl.insertBefore(details, before);
+  else messagesEl.appendChild(details);
   followBottom();
   return details;
 }
@@ -1524,7 +2878,12 @@ function renderFailedDraft() {
   // currentSession，旧按钮必须核对身份，不能去操作新会话的草稿。
   const sid = currentSession;
   const draft = failedDrafts.get(sid);
-  if (!draft) return;
+  if (!draft) {
+    // 放弃/恢复掉最后一条失败草稿后，空历史需要把空态提示补回来；
+    // 若仍有消息、提示词块或会话提示，restoreEmptyHintIfNeeded 不会误插。
+    restoreEmptyHintIfNeeded();
+    return;
+  }
   hideHint();
   const div = document.createElement("div");
   div.className = "msg-error draft-recovery";
@@ -1657,9 +3016,88 @@ function restoreFailedDraft(sessionId, draft) {
   clearFailedDraft(sessionId);
 }
 
+// ---------- 会话级临时提示（按会话保存） ----------
+// 可重试错误（含 retry_of 回调）、无正文提示、自动/手动压缩失败这类 DOM-only 提示
+// 不落盘，但发送/压缩收尾的补同步重绘会清空消息区；按会话记住它们，由
+// renderHistory 末尾统一重挂，切换会话不会串，也不会因迟到旧轮询触发的后续重绘
+// 而丢失。同一会话可以同时有多条（如压缩失败与无正文提示、失败压缩与旧重试入口），
+// 按加入顺序全部挂出；同一内容重复设置只更新那一条，不重复堆叠。
+let sessionNotices = new Map(); // sessionId -> [{ kind: "error"|"sys", text, retry? }]
+
+// 提示清空后若消息区已经没有任何实质内容，把空态提示放回去；仍有消息、提示词块、
+// 失败草稿、系统块、会话提示等时不动，避免在非空内容里误插。
+// （renderSessionNotice 会先移除自己的 .session-notice；这里保留对其它提示的检测，
+// 供 renderFailedDraft 等调用方复用，不会误把还挂着的提示清掉。）
+function restoreEmptyHintIfNeeded() {
+  if (!messagesEl || !messagesEl.children) return;
+  const kids = Array.from(messagesEl.children);
+  const hasHint = kids.some((n) => n && n.classList && n.classList.contains("empty-hint"));
+  const hasContent = kids.some((n) => n && n.classList && !n.classList.contains("empty-hint"));
+  if (hasContent || hasHint) return;
+  clearMessages();
+}
+
+function renderSessionNotice() {
+  for (const n of messagesEl.querySelectorAll(".session-notice")) n.remove();
+  if (!currentSession) return;
+  const notices = sessionNotices.get(currentSession) || [];
+  if (notices.length === 0) {
+    restoreEmptyHintIfNeeded();
+    return;
+  }
+  hideHint();
+  const sessionId = currentSession;
+  for (const notice of notices) {
+    if (notice.kind === "sys") {
+      const div = document.createElement("div");
+      div.className = "sys-block session-notice";
+      div.textContent = notice.text;
+      messagesEl.appendChild(div);
+      continue;
+    }
+    const div = document.createElement("div");
+    div.className = "msg-error session-notice";
+    div.textContent = notice.text;
+    if (notice.retry) {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "btn-ghost msg-retry";
+      btn.textContent = t("chat.retry");
+      btn.addEventListener("click", () => {
+        if (busy || sending) return;
+        if (currentSession !== sessionId || deletedSessions.has(sessionId)) return;
+        btn.disabled = true;
+        // 重试意味着这一轮重来：清掉该会话全部临时提示（含并存的压缩失败等），
+        // 再由 retry 回调发起新一轮发送。
+        clearSessionNotice(sessionId);
+        notice.retry();
+      });
+      div.appendChild(btn);
+    }
+    messagesEl.appendChild(div);
+  }
+  followBottom();
+}
+
+function setSessionNotice(sessionId, notice) {
+  if (!sessionId || deletedSessions.has(sessionId) || !notice || !notice.text) return;
+  const list = sessionNotices.get(sessionId) || [];
+  const idx = list.findIndex((n) => n && n.kind === notice.kind && n.text === notice.text);
+  if (idx >= 0) list[idx] = notice;
+  else list.push(notice);
+  sessionNotices.set(sessionId, list);
+  if (currentSession === sessionId) renderSessionNotice();
+}
+
+function clearSessionNotice(sessionId) {
+  if (!sessionId || !sessionNotices.has(sessionId)) return;
+  sessionNotices.delete(sessionId);
+  if (currentSession === sessionId) renderSessionNotice();
+}
+
 // addConfirmBlock 渲染一次操作确认请求。这一轮对话正阻塞在这里等回答，
 // 因此不设默认动作：必须显式点一个按钮，或让它超时（按拒绝处理）。
-function addConfirmBlock(ev) {
+function addConfirmBlock(ev, before = null) {
   hideHint();
   const box = document.createElement("div");
   box.className = "confirm-block";
@@ -1717,7 +3155,7 @@ function addConfirmBlock(ev) {
     } catch (e) {
       allow.disabled = false;
       deny.disabled = false;
-      status.textContent = t("block.confirmSubmitFailed", { msg: e.message });
+      status.textContent = t("block.confirmSubmitFailed", { msg: errText(e) });
     }
   };
   deny.addEventListener("click", () => answer(false));
@@ -1725,15 +3163,72 @@ function addConfirmBlock(ev) {
 
   actions.append(status, deny, allow);
   box.appendChild(actions);
-  messagesEl.appendChild(box);
-  followBottom();
+  // 确认卡片在等待回答期间先于下一条 assistant 媒体气泡（答复正文排在卡片之后）。
+  // 滚动位置由调用方的 lockConfirmScroll 负责摆进视口；这里不跟随底部，否则媒体
+  // 气泡高于视口时会把卡片与操作按钮顶到视口上方。
+  if (before && before.parentNode === messagesEl) messagesEl.insertBefore(box, before);
+  else messagesEl.appendChild(box);
   return { el: box, settle };
+}
+
+// ---------- 会话注记去重 ----------
+// 历史渲染与常驻 SSE 通道可能先后送达同一条已落盘注记（同一会话 + 同一时间戳）：
+// 例如 refreshFp 先强制重画显示了已落盘的注记，随后延迟的 notice 事件才到达。
+// 去重只需要当前正在显示会话的 ts：只维护一份集合 + 所属会话，切换/清空/删除
+// 当前会话时重置，访问过的会话再多也不会累积旧条目。没有 ts 的旧报文照常追加。
+let shownNoticeSession = null;
+let shownNoticeTs = new Set();
+
+// resetShownNotices 以一次历史渲染为权威快照重置当前会话已显示的注记集合：切换
+// 会话不串状态，重新渲染历史后也只认快照里真实出现过的注记（不会误压制其它 ts）。
+function resetShownNotices(sessionId) {
+  shownNoticeSession = sessionId || null;
+  shownNoticeTs = new Set();
+}
+
+// ensureShownNoticeScope 惰性对齐当前会话：实时 notice 在当前会话已切换但还没走
+// 历史渲染时到达，也按新会话作用域清空集合，不沿用旧会话的 ts 误压制。
+function ensureShownNoticeScope() {
+  if (shownNoticeSession !== (currentSession || null)) {
+    resetShownNotices(currentSession);
+  }
+}
+
+function noticeWasShown(ts) {
+  if (!ts) return false;
+  ensureShownNoticeScope();
+  return shownNoticeTs.has(String(ts));
+}
+
+function rememberShownNotice(ts) {
+  if (!ts) return;
+  ensureShownNoticeScope();
+  shownNoticeTs.add(String(ts));
+}
+
+// handleNoticeEvent 处理一条实时 notice 事件：当前会话且未显示过的注记才追加。
+// 重复事件仍刷新会话列表与已读（markRead 只前进，无副作用），只是不再重复挂节点。
+function handleNoticeEvent(n) {
+  if (!n || !n.content) return;
+  // 注记同样更新了那个会话的 last_message_at：列表刷一下，未读点才跟得上，
+  // 不管这条注记是不是当前会话的。
+  loadSessions();
+  if (n.session_id !== currentSession) return;
+  if (!noticeWasShown(n.ts)) {
+    addSysBlock(n.content, "notice", n.ts);
+    rememberShownNotice(n.ts);
+  }
+  if (chatVisible()) markRead(n.session_id, parseTS(n.ts));
 }
 
 function renderHistory(messages) {
   clearMessages();
+  // 历史渲染是当前会话的权威快照：重置该会话已显示注记的集合（按快照里的
+  // 注记 ts 重建），切换会话不串状态，重新渲染也不会误压制其它注记。
+  resetShownNotices(currentSession);
   if (!messages || messages.length === 0) {
     renderFailedDraft();
+    renderSessionNotice();
     return;
   }
   hideHint();
@@ -1745,7 +3240,9 @@ function renderHistory(messages) {
       addSummaryBlock(m.content, files, media);
     } else if (m.kind === "notice") {
       // 会话注记：只给人看的一行，模型从来看不到它
-      addSysBlock(m.content, "notice");
+      addSysBlock(m.content, "notice", m.ts);
+      // 记下已显示的注记 ts：延迟到达的同一条实时 notice 事件不再重复追加。
+      rememberShownNotice(m.ts);
     } else if (m.role === "user" && (m.kind === "ephemeral" || m.origin === "heartbeat")) {
       // 机器注入的一次性输入：不渲染成用户气泡，只留一行来源提示。
       // origin=heartbeat 的兜底覆盖标记机制上线前落盘的旧心跳。
@@ -1753,13 +3250,17 @@ function renderHistory(messages) {
         m.origin === "heartbeat"
           ? t("block.heartbeat")
           : t("block.backgroundWake", { origin: m.origin || t("block.backgroundWakeSystem") }),
-        m.origin === "heartbeat" ? "heartbeat" : "");
+        m.origin === "heartbeat" ? "heartbeat" : "ephemeral");
     } else if (m.role === "user") {
       const images = (m.images || [])
         .filter((img) => img.name)
         .map((img) => imageSrc(img.name));
       const files = (m.files || []).filter((file) => file.name || file.stored);
-      addBubble("user", m.content, images, files);
+      const bubble = addBubble("user", m.content, images, files);
+      const wrap = bubble && bubble.parentElement;
+      // 打上历史来源标记：提示词锚点的 beforeSame 只统计真正来自历史渲染的用户
+      // 气泡，乐观气泡与命令气泡不参与计数，避免重发同文时误判成歧义。
+      if (wrap && wrap.dataset) wrap.dataset.fromHistory = "1";
     } else if (m.role === "assistant") {
       if (m.reasoning_content) addThinkingBlock(m.reasoning_content, false);
       // 她发出去的图片挂在 assistant 消息上（m.media），只给界面看
@@ -1773,8 +3274,9 @@ function renderHistory(messages) {
       if (tb) setToolDetail(tb.el.querySelector(".tool-detail"), tb.args, m.content);
     }
   }
-  // 重绘清掉了消息区：当前会话若留有失败草稿，把恢复入口重新挂出来。
+  // 重绘清掉了消息区：当前会话若留有失败草稿或临时提示，把它们重新挂出来。
   renderFailedDraft();
+  renderSessionNotice();
 }
 
 // ---------- 发送消息 + SSE 流 ----------
@@ -1792,6 +3294,7 @@ function renderPendingImages() {
     remove.type = "button";
     remove.textContent = "×";
     remove.title = t("common.delete");
+    remove.setAttribute("aria-label", t("common.delete"));
     remove.addEventListener("click", () => {
       pendingImages.splice(index, 1);
       renderPendingImages();
@@ -1993,6 +3496,9 @@ chatDropArea.addEventListener("drop", (e) => {
 async function runSend(targetSession, retry = null, waitPending = false) {
   if (sending) return;
   sending = true;
+  // 发送目标已固定为当前屏幕上已提交的会话：作废在途会话切换，
+  // 避免本轮进行中迟到的切换把界面换成另一个会话。
+  invalidatePendingSelect();
   activeSendSession = targetSession || (retry && retry.sessionId) || "";
   try {
     if (waitPending) {
@@ -2017,37 +3523,64 @@ async function sendMessageNow(targetSession, retry = null) {
   const retrying = !!retry;
   const retryOf = retrying ? (retry.retryOf || "") : "";
   const text = retrying ? retry.text : inputEl.value.trim();
-  const images = retrying ? retry.images : pendingImages.slice();
-  const files = retrying ? retry.files : pendingFiles.slice();
+  const images = retrying ? (retry.images || []) : pendingImages.slice();
+  const files = retrying ? (retry.files || []) : pendingFiles.slice();
   if ((!text && images.length === 0 && files.length === 0) || busy) return;
   if (!retrying && text.startsWith("/") && images.length === 0 && files.length === 0) {
     await handleCommand(text);
     return;
   }
   let target = targetSession || (retrying && retry.sessionId) || "";
-  if (!target) target = await newSession();
+  if (!target) {
+    target = await newSession();
+    // 新会话创建失败或已被更新的操作作废：保留输入与草稿，安全中止发送，
+    // 不能拿未提交的会话 id 继续请求。
+    if (!target) return;
+  }
   activeSendSession = target;
   // 等待附件读取期间会话已被删除：不再请求，也不把草稿写回。
   if (deletedSessions.has(target)) return;
-  // 这个会话重新发送了：上一次失败留下的草稿作废，恢复入口一并撤掉。
+  // 这个会话重新发送了：上一次失败留下的临时提示与失败草稿作废，入口一并撤掉。
+  clearSessionNotice(target);
   releaseFailedDraft(target);
 
   chatAbort = new AbortController();
+  promptTurnId++;
   setSending(true);
+  // 本轮用户气泡在消息区里的 DOM 节点。retry_of 为空表示原消息尚未落盘，强制重绘后
+  // 历史里没有它；重试时若原气泡已不在消息区要补挂回来（含附件），仍在则复用，
+  // 避免重复插气泡。提示词块锚定由重绘前的 DOM 签名负责，不依赖发送时猜序号。
+  let userBubble = null;
+  const showUserBubble = () => {
+    const bubble = addBubble("user", text, images.map((img) => img.dataUrl),
+      files.map((f) => ({ name: f.name, size: f.size, url: f.url })));
+    userBubble = bubble && bubble.parentElement ? bubble.parentElement : null;
+    return userBubble;
+  };
   if (!retrying) {
     // 已经翻篇的报错不再允许重试：旧错误块留着文字，撤掉按钮，避免把旧输入
     // 又插进已经继续进行的对话里。
     for (const old of messagesEl.querySelectorAll(".msg-retry")) old.remove();
     inputEl.value = "";
     autoGrow();
-    addBubble("user", text, images.map((img) => img.dataUrl),
-      files.map((f) => ({ name: f.name, size: f.size, url: f.url })));
+    showUserBubble();
     scrollBottom();
     pendingImages = [];
     pendingFiles = [];
     renderPendingImages();
     renderPendingFiles();
+  } else if (!retryOf) {
+    // 未落盘重发：服务端历史里没有原用户消息。原气泡（可能已被收尾强制重绘
+    // 清掉）不在消息区时按原文本与图片/附件重新挂出；还在就复用并保留 Blob URL。
+    const kept = retry.userBubble;
+    if (kept && kept.parentNode === messagesEl) {
+      userBubble = kept;
+    } else {
+      showUserBubble();
+      scrollBottom();
+    }
   }
+  // 已落盘重试（retry_of 非空）：历史里已有原用户气泡，本轮不新建。
 
   // 记下本轮开始前消息区里已有的节点：失败后重试时只撤掉这一轮留下的残缺
   // 输出（半截回复、思考块、工具块等），不影响之后新发的消息。
@@ -2060,10 +3593,22 @@ async function sendMessageNow(targetSession, retry = null) {
   let aborted = false; // 用户点了停止，结束后按落盘内容重载历史
   // 结果不确定或不可重试的失败：收尾时强制按服务端历史重画，再保留这条错误提示。
   let settleError = null;
+  // 可重试失败的界面提示与「无正文」提示也等收尾同步完成后再挂出，
+  // 否则强制重绘历史会把刚建好的错误块、重试按钮与提示一起清掉。
+  let retryError = null;
+  let noTextNote = "";
+  // 流内自动压缩失败同样等收尾同步完成后再挂出，避免被强制重绘清掉。
+  // 它不置 sawError，因此可能与无正文提示同时存在，靠会话级多条提示一起保留。
+  let compactError = "";
   let sawTerminal = false; // 本轮是否收到过 done 或 error 终止帧
 
   let assistantBubble = null; // 惰性创建，收到第一个 delta 才建
   let assistantRaw = "";      // 当前气泡的原始 Markdown 文本
+  // 媒体事件属于下一条 assistant 消息（核心把它挂在下一条落盘的 assistant 上，
+  // 与后续正文同属一个气泡）：收到时立即挂出临时助手气泡（确认等待期间也能看到
+  // 图片），后续正文增量复用同一条气泡，done 时定稿。临时气泡带 data-stream-temp
+  // 标记，定稿前不参与历史一致性比对。
+  let pendingMediaBubble = null;
   let sawText = false;        // 本轮是否出现过任何正文增量
   let sawMedia = false;       // 本轮是否发过图片（只发图时不该提示「没有回复」）
   let sawError = false;       // 本轮是否报过错（报过就不再提示空回复）
@@ -2077,15 +3622,42 @@ async function sendMessageNow(targetSession, retry = null) {
     assistantBubble = null;
     assistantRaw = "";
   };
+  // finalizeMediaBubble 把临时媒体气泡转成正式助手气泡：移除纯 UI 标记，使其
+  // 参与可见历史签名；返回该气泡以便后续正文增量复用。
+  const finalizeMediaBubble = () => {
+    const bubble = pendingMediaBubble;
+    if (!bubble) return null;
+    pendingMediaBubble = null;
+    const wrap = bubble.parentElement;
+    if (wrap && wrap.dataset) delete wrap.dataset.streamTemp;
+    return bubble;
+  };
+  // dropPendingMediaBubble 撤销尚未定稿的临时媒体气泡（error/abort 清理），
+  // 不留幽灵图片；已经并入正文气泡的图片维持原有失败轮次处理。
+  const dropPendingMediaBubble = () => {
+    if (!pendingMediaBubble) return;
+    const wrap = pendingMediaBubble.parentElement;
+    if (wrap && typeof wrap.remove === "function") wrap.remove();
+    pendingMediaBubble = null;
+  };
+  // pendingMediaBefore 返回流式临时媒体气泡的外层节点：语义上应先于该气泡的块
+  // （思考、工具、提示词、确认卡片、压缩进度）直接插在它之前，而不是移动媒体
+  // 气泡本身，图片节点因此不会脱离/重挂，焦点与键盘可达性保持不变。
+  const pendingMediaBefore = () => {
+    if (!pendingMediaBubble) return null;
+    const wrap = pendingMediaBubble.parentElement;
+    return wrap && wrap.parentNode === messagesEl ? wrap : null;
+  };
   const finishThinking = () => {
     if (thinkingBlock) thinkingBlock.open = false;
     thinkingBlock = null;
   };
   // 重试：先撤掉这一轮失败的残缺输出，再按服务端指回的原用户消息重试
-  // （retry_of 为空表示原消息还没落盘，按原内容重发）。失败那一轮的输入早已
-  // 在屏幕上，不再重复插用户气泡，也不再重新上传附件。
+  // （retry_of 为空表示原消息还没落盘，按原内容重发；调用方按需补回原用户气泡
+  // 并复用附件，不重新上传）。把当前用户气泡节点带过去，保证连续重试不重复插气泡。
   const retryFailedTurn = (retryOfValue) => {
     if (sending || busy) return;
+    clearSessionNotice(target);
     for (const n of failedTurnNodes) n.remove();
     failedTurnNodes = [];
     runSend(target, {
@@ -2094,6 +3666,7 @@ async function sendMessageNow(targetSession, retry = null) {
       text,
       images,
       files,
+      userBubble,
     });
   };
   // 原消息已落盘的重试（retry_of 非空）失败时用户气泡仍在历史里，没必要再放回
@@ -2134,56 +3707,78 @@ async function sendMessageNow(targetSession, retry = null) {
       if (ev.type === "prompt") {
         finishBubble();   // 属于下一次调用，先给上一段文本定稿
         finishThinking();
-        addPromptBlock(ev.prompt);
+        addPromptBlock(ev.prompt, pendingMediaBefore());
       } else if (ev.type === "thinking") {
-        if (!thinkingBlock) thinkingBlock = addThinkingBlock("", true);
+        if (!thinkingBlock) thinkingBlock = addThinkingBlock("", true, pendingMediaBefore());
         thinkingBlock.querySelector(".thinking-content").textContent += ev.content || "";
         followBottom();
       } else if (ev.type === "delta") {
         sawText = true;
         if (thinkingBlock) thinkingBlock.open = false; // 正文开始，折叠思考
         if (!assistantBubble) {
-          assistantBubble = addBubble("assistant", "");
+          // 已有临时媒体气泡时直接复用为正文气泡（先图后话，图片节点不动）；
+          // 没有就新建普通助手气泡。
+          assistantBubble = finalizeMediaBubble() || addBubble("assistant", "", []);
           assistantBubble.classList.add("streaming");
         }
         assistantRaw += ev.content || "";
         assistantBubble._rawText = assistantRaw;
         const acts = assistantBubble.parentElement && assistantBubble.parentElement.querySelector(".msg-actions");
         if (acts) acts.classList.remove("hidden");
-        renderMarkdown(assistantBubble, assistantRaw);
+        // 只刷新正文容器：图片容器里的节点保持不变，不随每次增量重建。
+        renderMarkdown(ensureBubbleBody(assistantBubble), assistantRaw);
         followBottom();
       } else if (ev.type === "tool_start") {
         finishBubble();   // 工具前的文本气泡定稿
         finishThinking(); // 本轮思考结束，下一轮会新建
-        toolBlocks[ev.tool_call_id] = { el: addToolBlock(ev.tool_name, ev.tool_args), args: ev.tool_args };
+        // 工具块属于下一条 assistant 之前的步骤：已有临时媒体气泡时直接插在它
+        // 前面，保持「助手A → 工具块 → 助手B/媒体」的最终顺序，不搬动图片节点。
+        toolBlocks[ev.tool_call_id] = {
+          el: addToolBlock(ev.tool_name, ev.tool_args, null, pendingMediaBefore()),
+          args: ev.tool_args,
+        };
       } else if (ev.type === "tool_result") {
         const tb = toolBlocks[ev.tool_call_id];
         if (tb) setToolDetail(tb.el.querySelector(".tool-detail"), tb.args, ev.tool_result);
       } else if (ev.type === "media") {
-        // 她在这一轮里发出了一张图片：先把正在流的正文定稿，再单出一张图。
+        // 她在这一轮里发出了一张图片：先把正在流的正文/思考定稿，再立即挂出临时
+        // 图片气泡（确认等待期间用户能看到图）。后续正文增量复用同一条气泡，
+        // done 收尾时定稿为正式图片气泡。
         finishBubble();
         finishThinking();
         const images = (ev.media || []).filter((img) => img.name).map((img) => imageSrc(img.name));
         if (images.length) {
           sawMedia = true;
-          addBubble("assistant", "", images);
+          if (!pendingMediaBubble) {
+            pendingMediaBubble = addBubble("assistant", "", images);
+            const wrap = pendingMediaBubble.parentElement;
+            if (wrap && wrap.dataset) wrap.dataset.streamTemp = "1";
+          } else {
+            addImages(ensureBubbleMedia(pendingMediaBubble), images);
+          }
+          followBottom();
         }
       } else if (ev.type === "confirm_request") {
         finishBubble();   // 等待期间正文气泡先定稿
         finishThinking();
-        confirmBlocks[ev.id] = addConfirmBlock(ev);
+        const cb = addConfirmBlock(ev, pendingMediaBefore());
+        confirmBlocks[ev.id] = cb;
+        // 等待回答期间优先保证确认卡片完整可见，并暂缓跟随底部
+        lockConfirmScroll(cb.el);
       } else if (ev.type === "confirm_done") {
         const cb = confirmBlocks[ev.id];
         if (cb) {
           cb.settle(ev.approved, t(
             ev.approved ? "block.confirmAllowed"
               : ev.expired ? "block.confirmExpired" : "block.confirmDenied"));
+          releaseConfirmScrollLock(cb.el);
         }
       } else if (ev.type === "compact_start") {
         finishBubble();
         finishThinking();
         compactBlock = document.createElement("details");
         compactBlock.className = "thinking-block";
+        compactBlock.dataset.kind = "compacting"; // 纯 UI 进度块，不参与历史一致性比对
         compactBlock.open = true;
         const cs = document.createElement("summary");
         cs.textContent = t("chat.compacting");
@@ -2191,7 +3786,9 @@ async function sendMessageNow(targetSession, retry = null) {
         const cc = document.createElement("div");
         cc.className = "thinking-content";
         compactBlock.appendChild(cc);
-        messagesEl.appendChild(compactBlock);
+        const before = pendingMediaBefore();
+        if (before) messagesEl.insertBefore(compactBlock, before);
+        else messagesEl.appendChild(compactBlock);
         followBottom();
       } else if (ev.type === "compact_delta") {
         if (compactBlock) {
@@ -2200,7 +3797,7 @@ async function sendMessageNow(targetSession, retry = null) {
         }
       } else if (ev.type === "compact_done") {
         if (ev.error) {
-          addError(t("chat.compactFailed", { msg: ev.error }));
+          compactError = t("chat.compactFailed", { msg: ev.error });
         } else {
           autoCompacted = true; // 流结束后重载历史并提示
           if (compactBlock) compactBlock.open = false;
@@ -2209,12 +3806,14 @@ async function sendMessageNow(targetSession, retry = null) {
       } else if (ev.type === "error") {
         sawTerminal = true;
         sawError = true;
+        // 未定稿的临时图片气泡不能留成幽灵图片；错误提示/重试按原逻辑处理。
+        dropPendingMediaBubble();
         if (ev.retryable) {
           markFailedTurn();
-          addError(
-            t("chat.error", { msg: ev.error || t("common.unknownError") }),
-            () => retryFailedTurn(ev.retry_of || ""),
-          );
+          retryError = {
+            text: t("chat.error", { msg: ev.error || t("common.unknownError") }),
+            retryOf: ev.retry_of || "",
+          };
         } else {
           // 不可重试的失败（如过期重试被拒）也要按服务端历史对齐：其他客户端
           // 可能已经完成这一轮，不能只刷新指纹把新消息藏起来。
@@ -2222,10 +3821,13 @@ async function sendMessageNow(targetSession, retry = null) {
         }
       } else if (ev.type === "done") {
         sawTerminal = true;
+        // 媒体之后没有正文时把临时图片气泡定稿为正式助手气泡，与历史重绘对齐。
+        finalizeMediaBubble();
         finishBubble();
         finishThinking();
-        // 一次没有任何正文的成功轮次：不提示的话界面完全静默，像什么都没发生
-        if (!sawText && !sawMedia && !sawError) addSysBlock(t("chat.noText"));
+        // 一次没有任何正文的成功轮次：不提示的话界面完全静默，像什么都没发生。
+        // 等收尾同步完成后再挂出，避免被强制重绘清掉。
+        if (!sawText && !sawMedia && !sawError) noTextNote = t("chat.noText");
       }
     }
     if (!settleError && !sawTerminal) {
@@ -2238,38 +3840,86 @@ async function sendMessageNow(targetSession, retry = null) {
     } else if (!settleError && !sawTerminal) {
       // 网络或流中途断开时不知道服务端是否仍在执行或已经完成：不提供一键重试，
       // 结束时按服务端历史强制对齐，回收已经落盘的结果并避免重复副作用。
-      settleError = t("chat.requestFailed", { msg: e.message || t("common.unknownError") });
+      settleError = t("chat.requestFailed", { msg: errText(e) });
     }
   } finally {
     finishBubble();
     finishThinking();
+    dropPendingMediaBubble(); // 任何未定稿的临时媒体气泡都在收尾清理，不留幽灵图片
+    releaseAllConfirmScrollLocks(); // 完成/失败/中止等任何收尾都清理确认滚动锁并恢复跟随
     setSending(false);
     chatAbort = null;
     if (deletedSessions.has(target)) {
       // 目标会话已被删除：本轮附件不会再进入失败草稿，直接释放它们的 Blob URL；
       // 不重载历史、不追加提示（包括已取消请求的「已停止」），更不把失败草稿
       // 或错误块写回已删会话。
+      if (!currentSession || currentSession === target) syncDirty = false;
       for (const f of files) releaseFileURL(f.url);
     } else if (aborted) {
       await selectSession(currentSession, true); // 半截生成不落盘，按磁盘内容重载对齐
+      await resyncIfDirty(); // 整页重载未提交时按脏标记补一次强制同步
+      // 同轮若先出现过自动压缩失败，重载历史不能把它带走。
+      if (compactError && currentSession === target) {
+        setSessionNotice(target, { kind: "error", text: compactError });
+      }
       addSysBlock(t("chat.stopped"));
     } else if (autoCompacted) {
       await selectSession(currentSession, true); // 重载压缩后的历史
+      await resyncIfDirty(); // 整页重载未提交时按脏标记补一次强制同步
+      // 同轮若先出现过自动压缩失败，重载历史不能把它带走。
+      if (compactError && currentSession === target) {
+        setSessionNotice(target, { kind: "error", text: compactError });
+      }
       addSysBlock(t("chat.autoCompacted"));
     } else if (settleError) {
+      syncDirty = false; // 本分支已强制重画完整历史
       await syncCurrentSession(true); // 强制重画，清掉半截输出并回收其他端落盘的内容
       if (deletedSessions.has(target)) {
         // 等待同步期间会话被删除：草稿不再保存，直接释放本轮附件的 Blob URL。
         for (const f of files) releaseFileURL(f.url);
-      } else if (canRestoreDraft) {
-        // 草稿按目标会话保存，并只在仍停留在这个会话时挂出恢复入口；之后
-        // 历史重绘会自动重新挂载，不会被轮询重画清掉。
-        saveFailedDraft(target, { text, images, files, error: settleError });
-      } else if (currentSession === target) {
-        addError(settleError, null);
+      } else {
+        if (canRestoreDraft) {
+          // 草稿按目标会话保存，并只在仍停留在这个会话时挂出恢复入口；之后
+          // 历史重绘会自动重新挂载，不会被轮询重画清掉。
+          saveFailedDraft(target, { text, images, files, error: settleError });
+        } else if (currentSession === target) {
+          setSessionNotice(target, { kind: "error", text: settleError });
+        }
+        // 强制重绘同样会清掉流内提示：同轮的自动压缩失败独立于本轮失败，移到失败
+        // 草稿 / settleError 提示之后挂回，保证当场 DOM 顺序与 renderHistory 末尾
+        // 「草稿 → 会话提示」一致，下次重绘不会翻转。
+        if (compactError && currentSession === target) {
+          setSessionNotice(target, { kind: "error", text: compactError });
+        }
       }
     } else {
-      refreshFp(); // 本轮内容已在流式过程中上屏，只校准指纹防止轮询重画
+      // 落盘确认：本轮用户气泡现在在服务端历史里有对应条目，补上历史来源标记。
+      // 否则连续两轮发送相同文本时，第一轮乐观气泡（只走 refreshFp 未重绘）不会
+      // 计入下一轮强制重绘的 beforeSame，提示词块会因条数不匹配退化到末尾。
+      // 可重试失败且 retry_of 为空说明用户消息未落盘，绝不能打标；retry_of 非空
+      // 说明服务端已收下用户消息，可以标记。
+      const userPersisted = !retryError || !!retryError.retryOf;
+      if (userPersisted && userBubble && userBubble.parentNode === messagesEl
+          && userBubble.dataset) {
+        userBubble.dataset.fromHistory = "1";
+      }
+      // 本轮内容已在流式过程中上屏：没有丢弃过轮询才只校准指纹；
+      // 发送期间被跳过/丢弃的轮询必须按完整历史重画，否则后台消息会永久漏显。
+      await syncAfterTurn();
+      if (!deletedSessions.has(target) && currentSession === target) {
+        // 收尾同步完成后统一挂出，按发生顺序：自动压缩失败、可重试错误、无正文提示。
+        // 它们可以同时存在（例如压缩失败不置 sawError，同轮无正文 done 也会提示），
+        // sessionNotices 按会话存多条，避免互相覆盖。
+        if (compactError) setSessionNotice(target, { kind: "error", text: compactError });
+        if (retryError) {
+          setSessionNotice(target, {
+            kind: "error",
+            text: retryError.text,
+            retry: () => retryFailedTurn(retryError.retryOf),
+          });
+        }
+        if (noTextNote) setSessionNotice(target, { kind: "sys", text: noTextNote });
+      }
     }
     loadSessions(); // 刷新标题
     inputEl.focus();
@@ -2412,7 +4062,7 @@ async function runStatus() {
     if (Array.isArray(st.plugin_lines)) lines.push(...st.plugin_lines);
     addSysBlock(lines.join("\n"));
   } catch (e) {
-    addError(t("status.failed", { msg: e.message }));
+    addError(t("status.failed", { msg: errText(e) }));
   }
 }
 
@@ -2477,11 +4127,14 @@ async function runCompact() {
     addSysBlock(t("compact.noSession"));
     return;
   }
+  const compactSid = currentSession;
+  flowEpoch++; // 作废在途轮询，压缩过程不能被旧历史覆盖
   busy = true;
   sendBtn.disabled = true;
-  // 压缩过程的动态展示块：摘要内容实时流入
+  // 压缩过程的动态展示块：摘要内容实时流入；纯 UI 进度块，不参与历史一致性比对
   const block = document.createElement("details");
   block.className = "thinking-block";
+  block.dataset.kind = "compacting";
   block.open = true;
   const summary = document.createElement("summary");
   summary.textContent = t("compact.running");
@@ -2492,6 +4145,8 @@ async function runCompact() {
   messagesEl.appendChild(block);
   followBottom();
 
+  let completed = false;
+  let failMsg = "";
   try {
     const res = await fetch(`/api/sessions/${currentSession}/compact`, { method: "POST" });
     if (!res.ok) {
@@ -2505,19 +4160,31 @@ async function runCompact() {
         followBottom();
       } else if (ev.type === "error") {
         failed = true;
-        addError(t("compact.failed", { msg: ev.error || t("common.unknownError") }));
+        failMsg = t("compact.failed", { msg: ev.error || t("common.unknownError") });
       }
     }
-    if (!failed) {
-      busy = false; // selectSession 在 busy 时不工作，先复位
-      await selectSession(currentSession, true); // 重新加载压缩后的历史
-      addSysBlock(t("compact.done"));
-    }
+    completed = !failed;
   } catch (e) {
-    addError(t("compact.failed", { msg: e.message }));
+    failMsg = t("compact.failed", { msg: errText(e) });
   } finally {
-    busy = false;
-    sendBtn.disabled = false;
+    busy = false; // selectSession/收尾同步都要求独占流程已结束
+    try {
+      if (completed) {
+        // 用户主动压缩成功会重写历史：旧轮次的可重试入口（retry_of）与空回复/压缩
+        // 失败提示指向的内容已被压缩掉，视为翻篇，重载前整体清掉，避免重挂失效按钮。
+        // 失败分支则相反：历史未变，旧提示仍然有效，因此不清空，由 sessionNotices
+        // 追加压缩错误，与旧提示并存互不覆盖。
+        clearSessionNotice(compactSid);
+        await selectSession(currentSession, true); // 重新加载压缩后的历史
+        await resyncIfDirty(); // 整页重载未提交时按脏标记补一次强制同步
+        addSysBlock(t("compact.done"));
+      } else {
+        await resyncIfDirty(); // 压缩失败也补上期间被跳过的后台同步，别让错误块盖掉
+        if (failMsg) setSessionNotice(compactSid, { kind: "error", text: failMsg });
+      }
+    } finally {
+      sendBtn.disabled = false;
+    }
   }
 }
 
@@ -2525,10 +4192,41 @@ async function runCompact() {
 
 const settingsView = $("#settings-view");
 const settingsPluginsEl = $("#settings-plugins");
+const appRoot = $(".app");
+// settingsReturnFocus 记下实际打开设置页的元素（齿轮、她的一天、此刻…），关闭时还给它。
+let settingsReturnFocus = null;
+
+// setAppInert 在设置页盖住聊天界面时把底层 .app 移出 Tab 顺序与辅助技术；
+// 关闭时恢复。不支持 inert 的浏览器由上面的 focusin/Tab 边界兜底。
+function setAppInert(on) {
+  if (!appRoot) return;
+  if (on) {
+    appRoot.setAttribute("inert", "");
+    appRoot.setAttribute("aria-hidden", "true");
+    appRoot.inert = true;
+  } else {
+    appRoot.removeAttribute("inert");
+    appRoot.removeAttribute("aria-hidden");
+    appRoot.inert = false;
+  }
+}
 
 async function openSettings() {
+  const wasHidden = settingsView.classList.contains("hidden");
+  if (wasHidden) {
+    const active = document.activeElement;
+    settingsReturnFocus = active && active !== document.body && !settingsView.contains(active) ? active : null;
+  }
   settingsView.classList.remove("hidden");
-  settingsPluginsEl.textContent = t("common.loading");
+  if (wasHidden) {
+    const backBtn = $("#btn-settings-back");
+    if (canFocusTarget(backBtn)) backBtn.focus({ preventScroll: true });
+    else {
+      settingsView.setAttribute("tabindex", "-1");
+      settingsView.focus({ preventScroll: true });
+    }
+  }
+  setAppInert(true);
   loadModels();
   loadEmbedding();
   // 关闭设置不会重置当前栏目：再次打开时若还停在角色状态，要重新取快照，
@@ -2542,10 +4240,26 @@ async function openSettings() {
 }
 
 async function loadSettingsPlugins() {
+  const seq = ++pluginsLoadSeq;
+  // 刷新期间展示加载态：旧缓存里的卡片不能继续被搜索/筛选重新画出来并打开配置。
+  pluginsLoading = true;
+  renderSettingsPluginsView();
   try {
-    renderSettingsPlugins(await fetch(withLang("/api/plugins")).then((r) => r.json()));
+    const res = await fetch(withLang("/api/plugins"));
+    if (!res.ok) {
+      const err = await res.json().catch(() => ({}));
+      throw new Error((err && err.error) || "HTTP " + res.status);
+    }
+    const list = await res.json();
+    if (!Array.isArray(list)) throw new Error(t("common.unknownError"));
+    if (seq !== pluginsLoadSeq) return;
+    renderSettingsPlugins(list, seq);
   } catch (e) {
-    settingsPluginsEl.textContent = t("settings.plugins.loadFailed", { msg: e.message });
+    if (seq !== pluginsLoadSeq) return;
+    // 保留上一次成功拿到的清单：失败只在视图上显示错误，成功重试后再恢复。
+    pluginsLoading = false;
+    pluginsLoadError = errText(e);
+    renderSettingsPluginsView();
   }
 }
 
@@ -2608,7 +4322,7 @@ async function loadState() {
     renderState(await res.json());
   } catch (e) {
     stateLoadFailed = true;
-    stateEl.textContent = t("settings.state.loadFailed", { msg: e.message });
+    stateEl.textContent = t("settings.state.loadFailed", { msg: errText(e) });
   } finally {
     stateLoading = false;
     if (stateReloadQueued) {
@@ -2944,7 +4658,7 @@ function startStateEdit(payload) {
   showStateEditError("");
   stateEditModal.classList.remove("hidden");
   const first = stateEditForm.querySelector("input,textarea,select");
-  if (first) first.focus();
+  pushModalFocus(stateEditModal, first || undefined);
 }
 
 async function runDirectStateEdit(payload) {
@@ -2953,7 +4667,7 @@ async function runDirectStateEdit(payload) {
   try {
     await submitStateEdit(payload, {}, {});
   } catch (e) {
-    showStatePageError(e.message);
+    showStatePageError(errText(e));
   } finally {
     stateEditSaving = false;
   }
@@ -2962,6 +4676,7 @@ async function runDirectStateEdit(payload) {
 function closeStateEdit() {
   if (stateEditModal) stateEditModal.classList.add("hidden");
   stateEditPending = null;
+  if (stateEditModal) popModalFocus(stateEditModal);
 }
 
 function showStateEditError(msg) {
@@ -3063,7 +4778,7 @@ if (stateEditForm) {
     try {
       await submitStateEdit(stateEditPending, values, originals);
     } catch (err) {
-      showStateEditError(t("settings.state.editFailed", { msg: err.message }));
+      showStateEditError(t("settings.state.editFailed", { msg: errText(err) }));
     } finally {
       stateEditSaving = false;
       if (stateEditSaveBtn) stateEditSaveBtn.disabled = false;
@@ -3120,6 +4835,8 @@ const btnDayPrev = $("#btn-day-prev");
 const btnDayNext = $("#btn-day-next");
 const btnDayToday = $("#btn-day-today");
 const btnDayRefresh = $("#btn-day-refresh");
+const dayWeekEl = $("#day-week");
+const dayFiltersEl = $("#day-filters");
 const DAY_SOURCE_KEYS = {
   memory: "settings.day.source.memory",
   life_event: "settings.day.source.life_event",
@@ -3139,6 +4856,22 @@ let dayWantToday = false;
 let dayToday = "";
 // dayReqSeq 丢弃迟到的响应：连点前一天时后到的旧请求不能盖掉新选的那一天。
 let dayReqSeq = 0;
+// 来源筛选：只过滤时间线展示，不改数据；翻页时若新日期没有该来源则回退到全部。
+let daySourceFilter = "all";
+let lastDaySnap = null;
+// 日期条打点缓存：键为「语言|日期」，60 秒内复用；切换语言后键不同自然失效。
+// 只对这七天并行请求，不逐日扫整月。
+const DAY_DOT_TTL = 60000;
+const dayDotCache = new Map(); // key -> { has, at }
+// dayDotsPending 记 key -> 本次请求的令牌：收尾时按令牌比较，旧请求不会删掉新一轮的 pending。
+const dayDotsPending = new Map();
+// dayDotVersions 按缓存键递增：主列表成功写入或其它结果落地都会抬高版本，
+// 在途的旧响应发现版本变了就丢弃，不能用迟到结果盖掉更新的打点。
+const dayDotVersions = new Map();
+// dayDotEpoch 在整份缓存作废（手动刷新、切换语言）时递增，使全部在途请求失效。
+let dayDotEpoch = 0;
+let dayWeekKey = "";
+let dayWeekSeq = 0;
 
 function pad2(n) {
   return String(n).padStart(2, "0");
@@ -3176,6 +4909,187 @@ function timeStrOf(iso) {
 function daySourceLabel(source) {
   const key = DAY_SOURCE_KEYS[source];
   return key ? t(key) : source || "";
+}
+
+// 来源筛选按 kind/source 归类：日记用日记标题做筛选项，其余用来源翻译。
+function dayFilterKey(ev) {
+  if (ev && ev.kind === "diary") return "diary";
+  return (ev && ev.source) || "other";
+}
+
+function dayFilterLabel(key) {
+  return key === "diary" ? t("settings.day.diaryTitle") : daySourceLabel(key);
+}
+
+function dayCacheKey(date) {
+  return I18N.lang + "|" + date;
+}
+
+function dayCacheGet(date) {
+  const key = dayCacheKey(date);
+  const entry = dayDotCache.get(key);
+  if (!entry) return null;
+  if (Date.now() - entry.at > DAY_DOT_TTL) {
+    dayDotCache.delete(key);
+    return null;
+  }
+  return entry.has;
+}
+
+function dayCacheSet(date, has) {
+  const key = dayCacheKey(date);
+  dayDotVersions.set(key, (dayDotVersions.get(key) || 0) + 1);
+  dayDotCache.set(key, { has: !!has, at: Date.now() });
+}
+
+// clearDayDotCache 作废整份打点缓存：递增代际并清空 pending 表，
+// 让手动刷新/切换语言之前发出的请求全部失效，同时不影响随后发起的新请求。
+function clearDayDotCache() {
+  dayDotEpoch++;
+  dayDotCache.clear();
+  dayDotVersions.clear();
+  dayDotsPending.clear();
+}
+
+function setDayWeekDot(date, has) {
+  if (!dayWeekEl) return;
+  const btn = dayWeekEl.querySelector('.day-week-cell[data-date="' + date + '"]');
+  const dot = btn && btn.querySelector(".day-week-dot");
+  if (dot) dot.classList.toggle("hidden", !has);
+}
+
+function applyDayDotCache() {
+  if (!dayWeekEl) return;
+  for (const btn of dayWeekEl.querySelectorAll(".day-week-cell")) {
+    const ds = btn.dataset.date;
+    const dot = btn.querySelector(".day-week-dot");
+    if (!dot) continue;
+    // 未来日期不可查看，也不该有打点
+    if (dayToday && ds > dayToday) {
+      dot.classList.add("hidden");
+      continue;
+    }
+    const cached = dayCacheGet(ds);
+    if (cached !== null) dot.classList.toggle("hidden", !cached);
+  }
+}
+
+// fetchDayWeekDots 只对当前七天里未缓存的日期并行请求；选中的那天由主列表的
+// loadDay 在成功时写缓存并打点，这里跳过以免重复请求。失败静默不显示点。
+function fetchDayWeekDots(dates, seq) {
+  const jobs = [];
+  for (const ds of dates) {
+    if (ds === daySelected) continue;
+    if (dayToday && ds > dayToday) continue; // 未来日期不可查看，不必请求也不显示点
+    const ck = dayCacheKey(ds);
+    if (dayCacheGet(ds) !== null) continue;
+    if (dayDotsPending.has(ck)) continue;
+    const token = {};
+    const epoch = dayDotEpoch;
+    const version = dayDotVersions.get(ck) || 0;
+    dayDotsPending.set(ck, token);
+    jobs.push((async () => {
+      try {
+        const res = await fetch(withLang("/api/day?date=" + encodeURIComponent(ds)));
+        if (!res.ok) return;
+        const snap = await res.json();
+        // 落地前核验：缓存被清（手动刷新/切语言）、语言变了、或这一天已被更新的
+        // 结果写过，都丢弃这份迟到响应，只清理自己的 pending 标记。
+        if (epoch !== dayDotEpoch) return;
+        if (ck !== dayCacheKey(ds)) return;
+        if ((dayDotVersions.get(ck) || 0) !== version) return;
+        const has = !!(snap && Array.isArray(snap.events) && snap.events.length > 0);
+        dayCacheSet(ds, has);
+        // 序号拦住旧一周去动新周历；点按日期定位，这一天若仍在新一周里就补上
+        // 它自己的点（不会覆盖别的日期），已翻走的日期查不到 DOM 自然跳过。
+        if (seq === dayWeekSeq || (dayWeekEl && dayWeekEl.querySelector('.day-week-cell[data-date="' + ds + '"]'))) {
+          setDayWeekDot(ds, has);
+        }
+      } catch {
+        // 打点只是辅助信息：失败不显示点，也不打扰主列表
+      } finally {
+        if (dayDotsPending.get(ck) === token) dayDotsPending.delete(ck);
+      }
+    })());
+  }
+}
+
+// focusDayWeekCell 在整周重建后把键盘焦点放回同一天的格子；原日期翻出这一周
+// 或变成不可点的未来日时落到当前选中日。
+function focusDayWeekCell(date) {
+  if (!dayWeekEl) return;
+  const cells = [...dayWeekEl.querySelectorAll(".day-week-cell")];
+  let target = date ? cells.find((btn) => btn.dataset.date === date) : null;
+  if (!target || target.disabled) {
+    target = cells.find((btn) => btn.classList.contains("selected")) || null;
+  }
+  if (target && !target.disabled && typeof target.focus === "function") {
+    target.focus({ preventScroll: true });
+  }
+}
+
+// renderDayWeek 以选中日期为中心画七天：选中日高亮、今天有标记、未来日期不可点。
+// 打点基于 /api/day?date=YYYY-MM-DD，只请求这七天里的日期，不扫整月。
+function renderDayWeek() {
+  if (!dayWeekEl) return;
+  const base = parseDateStr(daySelected || dayToday || "");
+  if (!base) {
+    dayWeekEl.textContent = "";
+    dayWeekKey = "";
+    return;
+  }
+  const key = [daySelected, dayToday, I18N.lang].join("|");
+  if (key === dayWeekKey) {
+    applyDayDotCache();
+    const dates = [...dayWeekEl.querySelectorAll(".day-week-cell")].map((el) => el.dataset.date);
+    fetchDayWeekDots(dates, dayWeekSeq);
+    return;
+  }
+  dayWeekKey = key;
+  const seq = ++dayWeekSeq;
+  // 整周重建会换掉按钮节点：先记下焦点所在的日期，建完再放回去。
+  const activeNode = document.activeElement;
+  const focusedDate = activeNode && dayWeekEl.contains(activeNode) && activeNode.classList.contains("day-week-cell")
+    ? activeNode.dataset.date
+    : "";
+  dayWeekEl.textContent = "";
+  const weekdayFmt = new Intl.DateTimeFormat(I18N.locale, { weekday: "short" });
+  const dates = [];
+  for (let i = -3; i <= 3; i++) {
+    const d = new Date(base.getFullYear(), base.getMonth(), base.getDate() + i);
+    const ds = dateStrOf(d);
+    dates.push(ds);
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "day-week-cell";
+    btn.dataset.date = ds;
+    const future = !!(dayToday && ds > dayToday);
+    if (future) btn.disabled = true;
+    if (ds === daySelected) {
+      btn.classList.add("selected");
+      btn.setAttribute("aria-current", "date");
+    }
+    if (dayToday && ds === dayToday) btn.classList.add("today");
+    const wd = document.createElement("span");
+    wd.className = "day-week-wd";
+    wd.textContent = weekdayFmt.format(d);
+    const num = document.createElement("span");
+    num.className = "day-week-num";
+    num.textContent = String(d.getDate());
+    const dot = document.createElement("span");
+    dot.className = "day-week-dot hidden";
+    dot.setAttribute("aria-hidden", "true");
+    btn.append(wd, num, dot);
+    let label = t("settings.day.pickDate", { date: ds });
+    if (dayToday && ds === dayToday) label += " · " + t("settings.day.today");
+    btn.title = label;
+    btn.setAttribute("aria-label", label);
+    if (!future) btn.addEventListener("click", () => loadDay(ds));
+    dayWeekEl.appendChild(btn);
+  }
+  if (focusedDate) focusDayWeekCell(focusedDate);
+  applyDayDotCache();
+  fetchDayWeekDots(dates, seq);
 }
 
 function syncDayControls() {
@@ -3216,6 +5130,12 @@ async function loadDay(date) {
     syncDayControls();
   }
 
+  if (daySelected || dayToday) renderDayWeek();
+  if (dayFiltersEl) {
+    dayFiltersEl.textContent = "";
+    dayFiltersEl.classList.add("hidden");
+  }
+
   const seq = ++dayReqSeq;
   dayEl.textContent = t("common.loading");
   dayMetaEl.classList.remove("error");
@@ -3236,10 +5156,13 @@ async function loadDay(date) {
     daySelected = dayLoaded;
     dayWantToday = false;
     syncDayControls();
+    // 主列表这一份顺手写进打点缓存，周历里选中的那天不必再单独请求。
+    dayCacheSet(dayLoaded, Array.isArray(snap.events) && snap.events.length > 0);
+    renderDayWeek();
     renderDay(snap);
   } catch (e) {
     if (seq !== dayReqSeq) return;
-    dayEl.textContent = t("settings.day.loadFailed", { msg: e.message });
+    dayEl.textContent = t("settings.day.loadFailed", { msg: errText(e) });
   }
 }
 
@@ -3286,12 +5209,59 @@ function renderDayEvent(ev, showTime = false) {
   return card;
 }
 
+function renderDayFilters(keys) {
+  if (!dayFiltersEl) return;
+  const activeNode = document.activeElement;
+  const hadFocus = !!(activeNode && dayFiltersEl.contains(activeNode) && activeNode.classList.contains("day-filter-chip"));
+  const focusedValue = hadFocus ? activeNode.dataset.dayFilter || "" : "";
+  dayFiltersEl.textContent = "";
+  if (!keys.length) {
+    dayFiltersEl.classList.add("hidden");
+    if (hadFocus) focusDayWeekCell(daySelected);
+    return;
+  }
+  dayFiltersEl.classList.remove("hidden");
+  const add = (value, label) => {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "day-filter-chip" + (daySourceFilter === value ? " active" : "");
+    btn.setAttribute("aria-pressed", daySourceFilter === value ? "true" : "false");
+    btn.dataset.dayFilter = value;
+    btn.textContent = label;
+    btn.addEventListener("click", () => {
+      if (daySourceFilter === value) return;
+      daySourceFilter = value;
+      if (lastDaySnap) renderDay(lastDaySnap); // 只重排展示，不重新请求、不改数据
+    });
+    dayFiltersEl.appendChild(btn);
+  };
+  add("all", t("settings.day.filter.all"));
+  for (const key of keys) add(key, dayFilterLabel(key));
+  if (!hadFocus) return;
+  // 整组重建后把焦点放回同一筛选项；它已不在新日期里则落到当前选中的那项。
+  const chips = [...dayFiltersEl.querySelectorAll(".day-filter-chip")];
+  const target = chips.find((b) => b.dataset.dayFilter === focusedValue)
+    || chips.find((b) => b.classList.contains("active"));
+  if (target) target.focus({ preventScroll: true });
+  else focusDayWeekCell(daySelected);
+}
+
 function renderDay(snap) {
   if (!dayEl) return;
+  lastDaySnap = snap || null;
   const events = (snap && snap.events) || [];
   dayEl.textContent = "";
   dayMetaEl.classList.remove("error");
   dayMetaEl.textContent = t("settings.day.count", { n: events.length });
+
+  // 按当天实际出现的来源/种类生成筛选项；之前选的来源在新日期不存在时回退到全部。
+  const filterKeys = [];
+  for (const ev of events) {
+    const k = dayFilterKey(ev);
+    if (!filterKeys.includes(k)) filterKeys.push(k);
+  }
+  if (daySourceFilter !== "all" && !filterKeys.includes(daySourceFilter)) daySourceFilter = "all";
+  renderDayFilters(filterKeys);
 
   if (!events.length) {
     const empty = document.createElement("div");
@@ -3302,11 +5272,28 @@ function renderDay(snap) {
     return;
   }
 
+  // 筛选统一作用于事件列表（含日记摘要与其他故事线），不改原始数据。
+  const active = daySourceFilter === "all"
+    ? events
+    : events.filter((ev) => dayFilterKey(ev) === daySourceFilter);
+  if (daySourceFilter === "all") {
+    dayMetaEl.textContent = t("settings.day.count", { n: events.length });
+  } else {
+    dayMetaEl.textContent = t("settings.day.countFiltered", { total: events.length, n: active.length });
+  }
+  if (!active.length) {
+    const empty = document.createElement("div");
+    empty.className = "state-empty";
+    empty.textContent = t("settings.day.filterEmpty");
+    dayEl.append(empty);
+    return;
+  }
+
   // 当前人格只展开自己的域（没有当前人格时只认共享域），其余故事线默认折叠。
   const domain = currentDomain;
   const primary = [];
   const others = [];
-  for (const ev of events) {
+  for (const ev of active) {
     const mine = domain === "" ? !ev.domain : ev.domain === domain;
     if (mine) primary.push(ev);
     else others.push(ev);
@@ -3338,7 +5325,11 @@ function renderDay(snap) {
   }
 
   // 今天还没收束：已经有定时事件却还没有当日摘要时提示一句。
-  if (dayToday && dayLoaded === dayToday && timed.length && !summaries.length) {
+  // 这一判断用未筛选的完整事件，避免筛选藏掉摘要后误报。
+  const own = (ev) => (domain === "" ? !ev.domain : ev.domain === domain);
+  const hasOwnTimed = events.some((ev) => own(ev) && !!ev.at);
+  const hasOwnSummary = events.some((ev) => own(ev) && !ev.at);
+  if (dayToday && dayLoaded === dayToday && hasOwnTimed && !hasOwnSummary) {
     const note = document.createElement("div");
     note.className = "state-more";
     note.textContent = t("settings.day.todayPending");
@@ -3450,7 +5441,7 @@ async function jumpToStateEdit(ev) {
     } catch (e) {
       if (seq !== stateJumpSeq || !stateSectionActive()) return;
       stateMetaEl.classList.add("error");
-      stateMetaEl.textContent = t("settings.day.editLoadFailed", { msg: e.message || t("common.unknownError") });
+      stateMetaEl.textContent = t("settings.day.editLoadFailed", { msg: errText(e) });
       return;
     }
     if (seq !== stateJumpSeq || !stateSectionActive() || stateEditOpen()) return;
@@ -3472,7 +5463,7 @@ async function jumpToStateEdit(ev) {
     const parent = det.parentElement;
     det = parent ? parent.closest("details") : null;
   }
-  target.scrollIntoView({ block: "center", behavior: "smooth" });
+  target.scrollIntoView({ block: "center", behavior: motionBehavior() });
   target.classList.add("state-jump-highlight");
   setTimeout(() => target.classList.remove("state-jump-highlight"), 2000);
   const btns = [...target.querySelectorAll(".state-row-actions .state-edit-btn[data-has-fields='1']")];
@@ -3511,7 +5502,22 @@ if (btnDayToday) {
   btnDayToday.addEventListener("click", () => loadDay(""));
 }
 if (btnDayRefresh) {
-  btnDayRefresh.addEventListener("click", () => loadSelectedDay());
+  btnDayRefresh.addEventListener("click", () => {
+    // 手动刷新连打点缓存一起作废，立即重新取这一周有没有记录。
+    clearDayDotCache();
+    dayWeekKey = "";
+    loadSelectedDay();
+  });
+}
+
+// 聊天页顶部「她的一天」入口：打开设置页对应栏目并要求服务端今天（跨时区以服务端为准）。
+const chatDayBtn = $("#btn-open-day");
+if (chatDayBtn) {
+  chatDayBtn.addEventListener("click", () => {
+    dayWantToday = true; // openSettings 里的 loadSelectedDay 会请求服务端今天
+    showSettingsSection("day");
+    openSettings();
+  });
 }
 
 // ---------- 访问控制 ----------
@@ -3542,7 +5548,7 @@ async function loadAccessState() {
     for (const id of ["#access-current", "#access-new", "#access-confirm"]) $(id).disabled = locked;
   } catch (e) {
     accessStateEl.className = "access-state warn";
-    accessStateEl.textContent = t("access.stateFailed", { msg: e.message });
+    accessStateEl.textContent = t("access.stateFailed", { msg: errText(e) });
   }
 }
 
@@ -3572,7 +5578,7 @@ $("#access-form").addEventListener("submit", async (e) => {
     await loadAccessState();
     // 改口令会踢掉所有会话。本机来源靠回环免认证仍在，远程来源会在下一个请求上被弹回登录页。
   } catch (err) {
-    accessErrorEl.textContent = t("access.saveFailedMsg", { msg: err.message });
+    accessErrorEl.textContent = t("access.saveFailedMsg", { msg: errText(err) });
     accessErrorEl.classList.remove("hidden");
   }
 });
@@ -3587,6 +5593,20 @@ function closeSettings() {
   // 关闭后马上重新打开也一样，旧跳转的序号已经不在了。
   stateJumpSeq++;
   settingsView.classList.add("hidden");
+  setAppInert(false);
+  // 回到实际打开入口（齿轮、她的一天、此刻…）；入口已消失时退到齿轮再退输入框。
+  const opener = settingsReturnFocus;
+  settingsReturnFocus = null;
+  let target = canFocusTarget(opener) ? opener : null;
+  if (!target) {
+    const gear = $("#btn-settings");
+    if (canFocusTarget(gear)) target = gear;
+  }
+  if (!target) {
+    const input = $("#input");
+    if (canFocusTarget(input)) target = input;
+  }
+  if (target) target.focus({ preventScroll: true });
   // 设置页里也能改当前模型，回到聊天界面时把工具条上的显示对齐
   loadModelSwitcher();
   // 被盖住期间到达的内容还没画出来，也就不该算已读：回聊天时先同步再刷列表。
@@ -3600,13 +5620,113 @@ function closeSettings() {
 // 与 internal/plugin 的 SourceBuiltin / SourceExternal 对应
 const SOURCE_LABEL_KEYS = { builtin: "settings.plugins.source.builtin", external: "settings.plugins.source.external" };
 
+const pluginSearchEl = $("#plugin-search");
+const pluginFilterEl = $("#plugin-filter");
+const pluginBadgeEl = $("#plugins-badge");
+let pluginsCache = [];
+let pluginsLoaded = false;
+let pluginsLoading = false; // 加载/刷新中：此时只显示加载态，不展示旧的可操作卡片
+let pluginsLoadError = ""; // 最近一次加载失败的原因：视图优先显示它，不清空缓存
+let pluginsLoadSeq = 0;
+let pluginQuery = "";
+let pluginFilter = "all";
+
+function pluginStatusMatches(p) {
+  const wanted = p.wanted ?? p.enabled; // 与卡片开关一致：表示「想开」而不是「此刻跑着」
+  if (pluginFilter === "enabled") return !!wanted;
+  if (pluginFilter === "disabled") return !wanted;
+  if (pluginFilter === "problem") {
+    return !!p.init_error
+      || (p.unmet || []).length > 0
+      || (!!p.enabled && (p.conflicting || []).length > 0);
+  }
+  return true;
+}
+
+function pluginSearchText(p) {
+  const parts = [p.name, p.description, p.category, p.category_key, p.source];
+  if (SOURCE_LABEL_KEYS[p.source]) parts.push(t(SOURCE_LABEL_KEYS[p.source]));
+  if (p.has_prompt) parts.push(t("settings.plugins.hasPrompt"));
+  if ((p.requires || []).length) parts.push(t("settings.plugins.requires", { names: I18N.list(p.requires) }));
+  if ((p.conflicting || []).length) parts.push(t("settings.plugins.conflicts", { names: I18N.list(p.conflicting) }));
+  if ((p.unmet || []).length) parts.push(t("settings.plugins.blocked", { names: I18N.list(p.unmet) }));
+  // 与卡片标签一致：初始化失败与「配置未生效」分开，工具名也纳入搜索。
+  if (p.init_error) {
+    parts.push(t(p.enabled ? "settings.plugins.configNotApplied" : "settings.plugins.initFailed"), p.init_error);
+  }
+  if ((p.tool_names || []).length) parts.push(t("settings.plugins.tools", { names: I18N.list(p.tool_names) }));
+  return parts.filter(Boolean).join(" ").toLowerCase();
+}
+
+function updatePluginsBadge(list) {
+  if (!pluginBadgeEl) return;
+  const count = (list || []).filter((p) => p && p.init_error).length;
+  pluginBadgeEl.classList.toggle("hidden", count === 0);
+  pluginBadgeEl.textContent = count ? String(count) : "";
+  if (count) {
+    const label = t("settings.plugins.errorBadge", { n: count });
+    pluginBadgeEl.title = label;
+    pluginBadgeEl.setAttribute("aria-label", label);
+  } else {
+    pluginBadgeEl.removeAttribute("title");
+    pluginBadgeEl.removeAttribute("aria-label");
+  }
+}
+
+function syncPluginFilterButtons() {
+  if (!pluginFilterEl) return;
+  for (const btn of pluginFilterEl.querySelectorAll("[data-plugin-filter]")) {
+    btn.classList.toggle("active", btn.dataset.pluginFilter === pluginFilter);
+  }
+}
+
 // 按功能分组分节展示：组间与组内都保持注册顺序（分组名随每个插件由后端给出），
 // 未声明分组的插件（如外源插件）由后端归入「其他」，自然落在最后。
-function renderSettingsPlugins(list) {
+// 搜索/筛选状态放在模块变量里，切换插件开关或保存配置后重渲染不会丢失。
+function renderSettingsPlugins(list, seq) {
+  // 每个会产出清单的请求都在发起时分配序号；只有自己仍是最新才提交。
+  // 渲染本身不作废其它请求，避免旧 PUT 把后发的新语言 GET 顶掉。
+  if (seq !== pluginsLoadSeq) return false;
+  pluginsLoading = false;
+  pluginsLoadError = "";
+  pluginsCache = Array.isArray(list) ? list : [];
+  pluginsLoaded = true;
+  updatePluginsBadge(pluginsCache);
+  renderSettingsPluginsView();
+  return true;
+}
+
+function renderSettingsPluginsView() {
+  // 加载中只显示加载态：重新打开设置或刷新期间，搜索/筛选不能把旧缓存卡片画回来。
+  if (pluginsLoading) {
+    settingsPluginsEl.textContent = t("common.loading");
+    return;
+  }
+  // 加载失败时搜索/筛选不能拿旧缓存把错误文案盖回去。
+  if (pluginsLoadError) {
+    settingsPluginsEl.textContent = t("settings.plugins.loadFailed", { msg: pluginsLoadError });
+    return;
+  }
+  if (!pluginsLoaded) return;
   settingsPluginsEl.textContent = "";
+  const q = pluginQuery.trim().toLowerCase();
+  const filtered = pluginsCache.filter((p) => {
+    if (!pluginStatusMatches(p)) return false;
+    if (!q) return true;
+    return pluginSearchText(p).includes(q);
+  });
+  if (!filtered.length) {
+    const empty = document.createElement("div");
+    empty.className = "state-empty plugin-empty";
+    empty.textContent = pluginsCache.length === 0
+      ? t("settings.plugins.empty")
+      : t("settings.plugins.noMatch");
+    settingsPluginsEl.appendChild(empty);
+    return;
+  }
   const order = [];
   const byCat = new Map();
-  for (const p of list) {
+  for (const p of filtered) {
     // 按稳定标识分组、按译名展示：分组的展示名会随界面语言变，拿它当身份的话，
     // 同一组会因为译名不同而裂成两组。后端未声明分组的插件已被归进 other。
     const key = p.category_key || "other";
@@ -3627,9 +5747,38 @@ function renderSettingsPlugins(list) {
   }
 }
 
+if (pluginSearchEl) {
+  pluginSearchEl.addEventListener("input", () => {
+    pluginQuery = pluginSearchEl.value;
+    renderSettingsPluginsView();
+  });
+}
+if (pluginFilterEl) {
+  pluginFilterEl.addEventListener("click", (e) => {
+    const btn = e.target.closest("[data-plugin-filter]");
+    if (!btn) return;
+    pluginFilter = btn.dataset.pluginFilter || "all";
+    syncPluginFilterButtons();
+    renderSettingsPluginsView();
+  });
+}
+syncPluginFilterButtons();
+
+// pluginCardFocusTarget 在插件列表重渲染后按插件名找回新的触发按钮；
+// 找不到（如该插件已被筛掉）时返回 null，由通用兜底接管。
+function pluginCardFocusTarget(name) {
+  if (!name || !settingsPluginsEl) return null;
+  for (const card of settingsPluginsEl.querySelectorAll(".plugin-card")) {
+    if (card.dataset.pluginName !== name) continue;
+    return card.querySelector(".btn-gear") || card.querySelector('input[type="checkbox"]') || null;
+  }
+  return null;
+}
+
 function buildPluginCard(p) {
   const card = document.createElement("div");
   card.className = "plugin-card";
+  card.dataset.pluginName = p.name;
 
   const head = document.createElement("div");
   head.className = "plugin-card-head";
@@ -3657,6 +5806,7 @@ function buildPluginCard(p) {
     gear.type = "button";
     gear.className = "btn-icon btn-square btn-gear";
     gear.title = t("settings.plugins.configure");
+    gear.setAttribute("aria-label", t("settings.plugins.configure"));
     gear.innerHTML = gearIconSVG;
     gear.addEventListener("click", () => openPluginConfig(p));
     actions.appendChild(gear);
@@ -3724,6 +5874,7 @@ function buildPluginCard(p) {
   input.addEventListener("change", async () => {
     const want = input.checked;
     input.disabled = true;
+    const seq = ++pluginsLoadSeq;
     try {
       const res = await fetch(withLang("/api/plugins/" + encodeURIComponent(p.name)), {
         method: "PUT",
@@ -3734,18 +5885,23 @@ function buildPluginCard(p) {
         const err = await res.json().catch(() => ({}));
         throw new Error(err.error || "HTTP " + res.status);
       }
-      renderSettingsPlugins(await res.json());
+      const list = await res.json();
+      if (!Array.isArray(list)) throw new Error(t("common.unknownError"));
+      if (!renderSettingsPlugins(list, seq)) {
+        // 这次 PUT 已成功但界面已被更新的请求接管：不拿旧响应覆盖，
+        // 重新拉一次权威清单（语言/配置以当前界面为准）。
+        loadSettingsPlugins();
+      }
     } catch (e) {
-      input.checked = !want; // 先回滚；服务端可能仍然保存了「想开」的意图
-      input.disabled = false;
-      addError(t("settings.plugins.toggleFailed", { msg: e.message }));
+      // 只有本次仍是最新时才回滚旧卡片上的开关；过期卡片可能已不在 DOM。
+      if (seq === pluginsLoadSeq) {
+        input.checked = !want; // 先回滚；服务端可能仍然保存了「想开」的意图
+        input.disabled = false;
+      }
+      showToast(t("settings.plugins.toggleFailed", { msg: errText(e) }), "error");
       // 初始化失败时 wanted 仍为 true，重新拉一次才能显示成「开 + 初始化失败」，
       // 用户才有机会再关掉、取消下次启动的自动重试。
-      try {
-        renderSettingsPlugins(await fetch(withLang("/api/plugins")).then((r) => r.json()));
-      } catch {
-        // 拉不到就保留上面的手动回滚。
-      }
+      loadSettingsPlugins();
     }
   });
 
@@ -3763,7 +5919,8 @@ document.addEventListener("keydown", (e) => {
   else if (!providerModal.classList.contains("hidden")) closeProviderModal();
   else if (!modelModal.classList.contains("hidden")) closeModelModal();
   else if (!actionModal.classList.contains("hidden")) closePluginAction();
-  else if (!configModal.classList.contains("hidden")) closePluginConfig();
+  else if (!configModal.classList.contains("hidden")) requestClosePluginConfig();
+  else if (stateEditModal && !stateEditModal.classList.contains("hidden")) closeStateEdit();
   else if (!settingsView.classList.contains("hidden")) closeSettings();
 });
 
@@ -3799,10 +5956,14 @@ function renderActionState(st) {
 // 触发插件操作并弹出进展窗；长流程由插件在后台推进，这里只轮询展示。
 // draft 是配置弹窗里当前填写、尚未保存的值，随请求带给插件，使「测试」类操作
 // 能验证还没保存的配置。
-async function startPluginAction(pluginName, actionDef, draft) {
+async function startPluginAction(pluginName, actionDef, draft, trigger) {
   actionTitleEl.textContent = pluginName + " · " + actionDef.label;
   renderActionState({ message: t("settings.plugins.actionStarting") });
   actionModal.classList.remove("hidden");
+  if (trigger && trigger.isConnected && document.activeElement !== trigger && typeof trigger.focus === "function") {
+    trigger.focus({ preventScroll: true });
+  }
+  pushModalFocus(actionModal);
   const url =
     "/api/plugins/" + encodeURIComponent(pluginName) +
     "/actions/" + encodeURIComponent(actionDef.key);
@@ -3819,7 +5980,7 @@ async function startPluginAction(pluginName, actionDef, draft) {
       throw new Error(err.error || "HTTP " + res.status);
     }
   } catch (e) {
-    renderActionState({ status: "error", message: t("settings.plugins.actionStartFailed", { msg: e.message }) });
+    renderActionState({ status: "error", message: t("settings.plugins.actionStartFailed", { msg: errText(e) }) });
     return;
   }
   // 连不上时不立刻判死：有的操作会把服务重启掉（程序更新就是），那期间这里必然
@@ -3859,7 +6020,7 @@ async function startPluginAction(pluginName, actionDef, draft) {
     } catch (e) {
       misses += 1;
       if (misses > maxMisses) {
-        renderActionState({ status: "error", message: t("settings.plugins.actionPollFailed", { msg: e.message }) });
+        renderActionState({ status: "error", message: t("settings.plugins.actionPollFailed", { msg: errText(e) }) });
         actionPollTimer = null;
         return;
       }
@@ -3883,6 +6044,7 @@ function closePluginAction() {
     clearTimeout(actionPollTimer);
     actionPollTimer = null;
   }
+  popModalFocus(actionModal);
 }
 
 $("#btn-action-close").addEventListener("click", closePluginAction);
@@ -3904,6 +6066,11 @@ const configErrorEl = $("#plugin-config-error");
 const configSaveBtn = $("#btn-config-save");
 
 let configPlugin = null; // 当前编辑的插件状态
+let configOpenSeq = 0; // 配置弹窗打开序号
+let configOpenId = 0; // 当前弹窗实例；0 表示未打开。旧保存响应只有匹配它才允许动弹窗
+const configSavingPlugins = new Set(); // 正在保存配置的插件名：同插件完成后才允许重新打开编辑
+let configInitial = null; // 打开弹窗时的表单值快照（readConfigValues 的 JSON）
+let configClosePending = false; // 未保存确认进行中：避免连点重复弹确认
 let configInputs = new Map(); // 配置项 key -> 输入元素
 // 操作 key -> {btn, desc, action}：操作结束后就地更新文案用。action 是这个按钮此刻对应的
 // 那份操作声明，点击时现取——它带着展示凭据（token），文案刷新了而凭据还是旧的，
@@ -3911,7 +6078,13 @@ let configInputs = new Map(); // 配置项 key -> 输入元素
 let configActionEls = new Map();
 
 function openPluginConfig(p) {
+  if (configSavingPlugins.has(p.name)) {
+    // 保存还在路上时缓存里的 p 是旧配置：重新打开并再保存会发出并发 PUT 互相覆盖。
+    showToast(t("settings.plugins.saveInProgress", { name: p.name }));
+    return;
+  }
   configPlugin = p;
+  configOpenId = ++configOpenSeq;
   configInputs = new Map();
   configTitleEl.textContent = t("settings.plugins.configTitle", { name: p.name });
   configFormEl.textContent = "";
@@ -3935,7 +6108,7 @@ function openPluginConfig(p) {
     // 点击时现取这个按钮当前对应的操作声明，不用闭包里捕获的那份：弹窗开着时文案与
     // 凭据会随 refreshOpenPluginActions 一起换新
     const entry = { btn: null, desc: null, action: a };
-    btn.addEventListener("click", () => startPluginAction(p.name, entry.action, readConfigValues()));
+    btn.addEventListener("click", () => startPluginAction(p.name, entry.action, readConfigValues(), btn));
     row.appendChild(btn);
     const desc = document.createElement("div");
     desc.className = "field-desc";
@@ -3950,10 +6123,13 @@ function openPluginConfig(p) {
   // 没有配置项（纯操作入口）时保存与恢复默认没有意义
   const hasFields = fields.length > 0;
   configSaveBtn.classList.toggle("hidden", !hasFields);
+  configSaveBtn.disabled = false; // 新弹窗不继承旧请求留下的禁用状态
   $("#btn-config-reset").classList.toggle("hidden", !hasFields);
+  configClosePending = false;
+  configInitial = JSON.stringify(readConfigValues()); // 初始快照：关闭前判断有无未保存改动
   configModal.classList.remove("hidden");
   const first = configFormEl.querySelector("input, select, textarea");
-  if (first) first.focus();
+  pushModalFocus(configModal, first || undefined, () => pluginCardFocusTarget(p.name));
 }
 
 // 操作结束后就地更新配置弹窗里那几个按钮的文案。
@@ -3989,6 +6165,39 @@ async function refreshOpenPluginActions(name) {
 function closePluginConfig() {
   configModal.classList.add("hidden");
   configPlugin = null;
+  configOpenId = 0;
+  configInitial = null;
+  configClosePending = false;
+  popModalFocus(configModal);
+}
+
+// configIsDirty 按 readConfigValues() 的取值比较表单与打开时的快照：
+// 布尔/数字/文本沿用保存时的同一份归一规则，不另造一套比较语义。
+function configIsDirty() {
+  if (!configPlugin || configInitial === null) return false;
+  return JSON.stringify(readConfigValues()) !== configInitial;
+}
+
+// 用户主动关闭（取消 / 右上角 / 点遮罩 / Esc）时若有未保存改动先确认；
+// 取消确认就保持弹窗打开，保存成功走 closePluginConfig 不弹确认。
+async function requestClosePluginConfig() {
+  if (!configPlugin || configClosePending) return;
+  if (!configIsDirty()) {
+    closePluginConfig();
+    return;
+  }
+  const token = configOpenId;
+  configClosePending = true;
+  try {
+    const ok = await askConfirm({
+      title: t("settings.plugins.discardTitle"),
+      message: t("settings.plugins.discardConfirm"),
+      confirmLabel: t("settings.plugins.discardAction"),
+    });
+    if (ok && configOpenId === token) closePluginConfig();
+  } finally {
+    if (configOpenId === token) configClosePending = false;
+  }
 }
 
 // buildConfigField 按字段声明生成一行表单项，并登记其输入元素
@@ -4088,7 +6297,13 @@ function showConfigError(msg) {
 async function savePluginConfig() {
   if (!configPlugin) return;
   const name = configPlugin.name;
+  // 同插件已有保存请求在途：连点/回车/旧弹窗都不能再发第二份并发 PUT。
+  if (configSavingPlugins.has(name)) return;
+  const token = configOpenId;
+  const stillOpen = () => configOpenId === token && !!configPlugin && configPlugin.name === name;
+  configSavingPlugins.add(name);
   configSaveBtn.disabled = true;
+  const seq = ++pluginsLoadSeq;
   try {
     const res = await fetch(withLang("/api/plugins/" + encodeURIComponent(name) + "/config"), {
       method: "PUT",
@@ -4099,18 +6314,32 @@ async function savePluginConfig() {
       const err = await res.json().catch(() => ({}));
       throw new Error(err.error || "HTTP " + res.status);
     }
-    renderSettingsPlugins(await res.json());
-    closePluginConfig();
+    const list = await res.json();
+    if (!Array.isArray(list)) throw new Error(t("common.unknownError"));
+    if (!renderSettingsPlugins(list, seq)) {
+      // 配置已保存但响应过期：拉当前语言/状态的权威清单；只有原弹窗还开着才关闭。
+      loadSettingsPlugins();
+      if (stillOpen()) closePluginConfig();
+      return;
+    }
+    if (stillOpen()) closePluginConfig();
   } catch (e) {
-    showConfigError(t("settings.plugins.saveFailed", { msg: e.message }));
+    const msg = t("settings.plugins.saveFailed", { msg: errText(e) });
+    // 旧弹窗的保存失败不能把错误写进后来打开的弹窗，也不能动它的保存按钮。
+    if (stillOpen()) showConfigError(msg);
+    showToast(msg, "error");
+    // 保存占用过清单序号：被顶掉的加载请求不会回来清加载态，失败时重拉权威清单。
+    if (seq === pluginsLoadSeq) loadSettingsPlugins();
   } finally {
-    configSaveBtn.disabled = false;
+    configSavingPlugins.delete(name);
+    // 只有仍是同一个弹窗才恢复按钮；新弹窗的按钮状态归新弹窗自己的请求。
+    if (configOpenId === token) configSaveBtn.disabled = false;
   }
 }
 
 $("#btn-config-save").addEventListener("click", savePluginConfig);
-$("#btn-config-cancel").addEventListener("click", closePluginConfig);
-$("#btn-config-close").addEventListener("click", closePluginConfig);
+$("#btn-config-cancel").addEventListener("click", requestClosePluginConfig);
+$("#btn-config-close").addEventListener("click", requestClosePluginConfig);
 $("#btn-config-reset").addEventListener("click", () => {
   if (!configPlugin) return;
   for (const f of configPlugin.config_fields || []) {
@@ -4123,7 +6352,7 @@ configFormEl.addEventListener("submit", (e) => {
   savePluginConfig();
 });
 configModal.addEventListener("mousedown", (e) => {
-  if (e.target === configModal) closePluginConfig(); // 点击遮罩关闭
+  if (e.target === configModal) requestClosePluginConfig(); // 点击遮罩关闭（未保存先确认）
 });
 
 // ---------- 模型配置 ----------
@@ -4149,7 +6378,7 @@ async function loadModels() {
     // 服务端按请求语言取的，不带的话页内切了语言这几处仍留在原来那门语言上。
     renderModels(await fetch(withLang("/api/models")).then((r) => r.json()));
   } catch (e) {
-    modelsEl.textContent = t("models.loadFailed", { msg: e.message });
+    modelsEl.textContent = t("models.loadFailed", { msg: errText(e) });
   }
 }
 
@@ -4263,6 +6492,7 @@ function fallbackButton(label, title, onClick, disabled) {
   btn.className = "btn-icon btn-square";
   btn.textContent = label;
   btn.title = title;
+  btn.setAttribute("aria-label", title);
   btn.disabled = !!disabled;
   btn.addEventListener("click", onClick);
   return btn;
@@ -4375,16 +6605,30 @@ async function saveFallbacks(fallbacks) {
   try {
     await putModels(payload);
   } catch (e) {
-    const msg = t("models.fallbacksSaveFailed", { msg: e.message });
+    const msg = t("models.fallbacksSaveFailed", { msg: errText(e) });
     // renderModels 开头会清空错误提示；先恢复界面，再把失败原因显示出来。
     renderModels(modelsDoc);
     showModelsError(msg);
+    showToast(msg, "error");
   }
+}
+
+// providerCardFocusTarget 在模型列表重渲染后按提供商名找回新的编辑按钮；
+// 找不到就落到「添加提供商」这个不随列表重建的入口。
+function providerCardFocusTarget(name) {
+  const cards = [...document.querySelectorAll("#settings-models .provider-card")];
+  if (name) {
+    const card = cards.find((c) => c.dataset.providerName === name);
+    const edit = card && card.querySelector(".provider-actions .btn-gear");
+    if (edit) return edit;
+  }
+  return $("#btn-add-provider");
 }
 
 function buildProviderCard(p) {
   const card = document.createElement("div");
   card.className = "provider-card";
+  card.dataset.providerName = p.name;
   if (modelsDoc.current.provider === p.name) card.classList.add("active");
 
   const head = document.createElement("div");
@@ -4437,9 +6681,29 @@ function trimPrice(v) {
   return String(Number(n.toFixed(4)));
 }
 
+// modelRowFocusTarget 在重渲染后按提供商与模型 ID 找回那一行的编辑按钮，
+// 再退到该提供商的「添加模型」链接、提供商编辑按钮。
+function modelRowFocusTarget(provider, id) {
+  const cards = [...document.querySelectorAll("#settings-models .provider-card")];
+  const card = cards.find((c) => c.dataset.providerName === provider) || null;
+  if (card && id) {
+    const row = [...card.querySelectorAll(".model-row")].find((r) => r.dataset.modelId === id);
+    const edit = row && row.querySelector(".model-row-actions .btn-gear");
+    if (edit) return edit;
+  }
+  if (card) {
+    const addModel = card.querySelector(".model-list .btn-link");
+    if (addModel) return addModel;
+    const editProvider = card.querySelector(".provider-actions .btn-gear");
+    if (editProvider) return editProvider;
+  }
+  return $("#btn-add-provider");
+}
+
 function buildModelRow(p, m) {
   const row = document.createElement("div");
   row.className = "model-row";
+  row.dataset.modelId = m.id;
   const active = modelsDoc.current.provider === p.name && modelsDoc.current.model === m.id;
   if (active) row.classList.add("active");
   row.title = active ? t("models.inUse") : t("models.switchTo");
@@ -4493,6 +6757,7 @@ function iconButton(svg, title, onClick, extraClass) {
   btn.type = "button";
   btn.className = "btn-icon btn-square btn-gear" + (extraClass ? " " + extraClass : "");
   btn.title = title;
+  btn.setAttribute("aria-label", title);
   btn.innerHTML = svg;
   btn.addEventListener("click", onClick);
   return btn;
@@ -4513,7 +6778,9 @@ async function switchModel(provider, model) {
     }
     renderModels(await res.json());
   } catch (e) {
-    showModelsError(t("models.switchFailed", { msg: e.message }));
+    const msg = t("models.switchFailed", { msg: errText(e) });
+    showModelsError(msg);
+    showToast(msg, "error");
   }
 }
 
@@ -4526,7 +6793,9 @@ async function deleteProvider(name) {
   try {
     await putModels(payload);
   } catch (e) {
-    showModelsError(t("models.deleteFailed", { msg: e.message }));
+    const msg = t("models.deleteFailed", { msg: errText(e) });
+    showModelsError(msg);
+    showToast(msg, "error");
   }
 }
 
@@ -4542,7 +6811,9 @@ async function deleteModel(provider, id) {
   try {
     await putModels(payload);
   } catch (e) {
-    showModelsError(t("models.deleteFailed", { msg: e.message }));
+    const msg = t("models.deleteFailed", { msg: errText(e) });
+    showModelsError(msg);
+    showToast(msg, "error");
   }
 }
 
@@ -4571,7 +6842,7 @@ async function loadEmbedding() {
     if (!res.ok) throw new Error("HTTP " + res.status);
     renderEmbedding(await res.json());
   } catch (e) {
-    showEmbeddingMsg(t("embedding.loadFailed", { msg: e.message }));
+    showEmbeddingMsg(t("embedding.loadFailed", { msg: errText(e) }));
   }
 }
 
@@ -4678,7 +6949,9 @@ async function saveEmbedding() {
     renderEmbedding(await embeddingRequest("PUT", "/api/embedding", embeddingPayload()));
     showEmbeddingMsg(t("embedding.saved"), "ok");
   } catch (e) {
-    showEmbeddingMsg(t("embedding.saveFailed", { msg: e.message }));
+    const msg = t("embedding.saveFailed", { msg: errText(e) });
+    showEmbeddingMsg(msg);
+    showToast(msg, "error");
   } finally {
     saveBtn.disabled = false;
   }
@@ -4693,7 +6966,7 @@ async function testEmbedding() {
     const out = await embeddingRequest("POST", "/api/embedding/test", embeddingPayload());
     showEmbeddingMsg(t("embedding.testOk", { dimensions: out.dimensions }), "ok");
   } catch (e) {
-    showEmbeddingMsg(e.message);
+    showEmbeddingMsg(errText(e));
   } finally {
     testBtn.disabled = false;
   }
@@ -4717,11 +6990,12 @@ function openPresetModal() {
   presetListEl.appendChild(customPresetRow());
   presetModal.classList.remove("hidden");
   const first = presetListEl.querySelector("button");
-  if (first) first.focus();
+  pushModalFocus(presetModal, first || undefined);
 }
 
 function closePresetModal() {
   presetModal.classList.add("hidden");
+  popModalFocus(presetModal);
 }
 
 function presetRow(preset) {
@@ -4851,7 +7125,10 @@ function openProviderModal(name, preset) {
     base_url: urlInput, api_key: keyInput, prompt_cache: cacheSwitch.input };
 
   providerModal.classList.remove("hidden");
-  nameInput.focus();
+  pushModalFocus(providerModal, nameInput, () => {
+    const typed = providerInputs.name ? providerInputs.name.value.trim() : "";
+    return providerCardFocusTarget(typed);
+  });
 }
 
 function closeProviderModal() {
@@ -4859,6 +7136,7 @@ function closeProviderModal() {
   providerEditing = null;
   providerEditingRef = "";
   pendingPresetModels = null;
+  popModalFocus(providerModal);
 }
 
 // kind：error（默认，红）/ info（进行中，蓝）/ ok（成功，绿）
@@ -4897,7 +7175,9 @@ async function saveProvider() {
     await putModels(payload);
     closeProviderModal();
   } catch (e) {
-    showProviderError(t("provider.saveFailed", { msg: e.message }));
+    const msg = t("provider.saveFailed", { msg: errText(e) });
+    showProviderError(msg);
+    showToast(msg, "error");
   }
 }
 
@@ -4935,7 +7215,7 @@ async function testProvider() {
     }
     showProviderError(t("provider.testOk", { model: model.id }), "ok");
   } catch (e) {
-    showProviderError(e.message);
+    showProviderError(errText(e));
   } finally {
     testBtn.disabled = false;
   }
@@ -5019,12 +7299,13 @@ function openModelModal(provider, id) {
   };
 
   modelModal.classList.remove("hidden");
-  idInput.focus();
+  pushModalFocus(modelModal, idInput, () => modelRowFocusTarget(provider, idInput.value.trim()));
 }
 
 function closeModelModal() {
   modelModal.classList.add("hidden");
   modelEditing = null;
+  popModalFocus(modelModal);
 }
 
 function showModelError(msg) {
@@ -5118,7 +7399,9 @@ async function saveModel() {
     await putModels(payload);
     closeModelModal();
   } catch (e) {
-    showModelError(t("model.saveFailed", { msg: e.message }));
+    const msg = t("model.saveFailed", { msg: errText(e) });
+    showModelError(msg);
+    showToast(msg, "error");
   }
 }
 
@@ -5172,7 +7455,7 @@ async function loadUsage() {
     // 换月份失败时不能让上一个月的数字留在屏幕上：那几个数会被当成新月份的。
     lastUsage = null;
     clearUsageBody();
-    usageEls.note.textContent = t("settings.usage.loadFailed", { msg: e.message });
+    usageEls.note.textContent = t("settings.usage.loadFailed", { msg: errText(e) });
     usageEls.note.classList.add("error");
   }
 }
@@ -5468,8 +7751,10 @@ async function saveUsageBudget(inputs, baseline, errEl, saveBtn, forceApply) {
     await loadUsage();
   } catch (e) {
     // 服务端校验失败的原话（负限额、未知 over）直接给用户看，不自造一句。
-    errEl.textContent = t("settings.usage.budgetSaveFailed", { msg: e.message });
+    const msg = t("settings.usage.budgetSaveFailed", { msg: errText(e) });
+    errEl.textContent = msg;
     errEl.classList.remove("hidden");
+    showToast(msg, "error");
   } finally {
     saveBtn.disabled = false;
   }
@@ -5641,7 +7926,9 @@ function stepButton(svg, input, dir) {
   btn.type = "button";
   btn.className = "number-step";
   btn.tabIndex = -1; // 键盘上下键本来就能调值，按钮不进 Tab 顺序
-  btn.title = t(dir > 0 ? "common.increase" : "common.decrease");
+  const label = t(dir > 0 ? "common.increase" : "common.decrease");
+  btn.title = label;
+  btn.setAttribute("aria-label", label);
   btn.innerHTML = svg;
   btn.addEventListener("click", () => {
     // 空值时从下限（没有下限则从 0）起步，避免浏览器各自的默认行为
@@ -5861,6 +8148,7 @@ $("#btn-new").addEventListener("click", () => {
 // 不整页刷新，是因为那会丢掉输入框里没发出去的内容与消息区的滚动位置——而语言是
 // 装完调一次的设置，为它清空正在写的一段话不值当。
 function retranslate() {
+  clearDayDotCache(); // 打点缓存按语言分开，切换语言后旧语言的缓存与在途请求一并作废
   markLangSeg();
   markNotifySeg();
   setSending(busy);
@@ -5870,6 +8158,7 @@ function retranslate() {
   loadPinnedState();
   if (currentSession && !busy) {
     renderedFp = ""; // 指纹作废，让同步把消息区按新语言整体重画
+    redrawPending = true;
     syncCurrentSession();
   }
   if (!settingsView.classList.contains("hidden")) {
@@ -5922,10 +8211,16 @@ inputEl.focus();
 // handleTurn 处理「一轮结束」：当前会话在前台就把内容取回来、顺手标已读，
 // 人不在这个页面上时再弹一条桌面通知。
 function handleTurn(n) {
-  const viewing = n.session_id === currentSession && !document.hidden;
+  const inCurrent = n.session_id === currentSession;
+  const viewing = inCurrent && !document.hidden;
   // 后台回复不在流式里，必须真正拉回来重画。只对齐指纹会让五秒轮询以为
   // 内容已经上屏，于是这条消息一直不显示。
-  if (viewing && !busy) syncCurrentSession();
+  if (inCurrent && busy) {
+    // 发送/压缩进行中不能重画：先登记待补同步，由独占流程收尾补回这条后台消息。
+    syncDirty = true;
+  } else if (viewing) {
+    syncCurrentSession();
+  }
   loadSessions();
   // 只有聊天区不在眼前时才提醒：切到别的标签、最小化、窗口被挡住，或设置页
   // 正盖着它。人就看着聊天时，消息本身已经在屏幕上，再弹通知只会吵。
@@ -5955,8 +8250,65 @@ function notifyTurn(n) {
   };
 }
 
+// ---------- 连接状态提示 ----------
+// SSE /api/events 断开（error 事件或 readyState 非 OPEN）与浏览器 offline 都算断开；
+// 延迟一小段再显示，避免短暂重连时横幅闪烁；恢复（open / online）立即隐藏与复位。
+// 重连仍由 EventSource 自带逻辑与 CLOSED 后的 5 秒兜底负责，这里只做状态展示。
+let sseDisconnected = false;
+let sseOpen = false; // EventSource 是否真正连通：连上就说明服务可达
+let browserOnline = navigator.onLine !== false;
+let connBannerTimer = null;
+let connBannerShown = false;
+
+function connIsDown() {
+  // SSE 开着就说明本机服务可用，不因浏览器的离线标志误报；只有 SSE 断开，
+  // 或 SSE 还没连上且浏览器也报告离线时才算连接断开。
+  return sseDisconnected || (!sseOpen && !browserOnline);
+}
+
+function updateConnBanner() {
+  const banner = $("#conn-banner");
+  if (!banner) return;
+  if (connIsDown()) {
+    if (connBannerShown || connBannerTimer) return;
+    const delay = browserOnline ? 800 : 0;
+    connBannerTimer = setTimeout(() => {
+      connBannerTimer = null;
+      if (!connIsDown() || connBannerShown) return;
+      connBannerShown = true;
+      banner.classList.remove("hidden");
+      showToast(t("conn.offline"), "error");
+    }, delay);
+  } else {
+    if (connBannerTimer) {
+      clearTimeout(connBannerTimer);
+      connBannerTimer = null;
+    }
+    if (connBannerShown) {
+      connBannerShown = false;
+      banner.classList.add("hidden");
+    }
+  }
+}
+
+window.addEventListener("offline", () => {
+  browserOnline = false;
+  updateConnBanner();
+});
+window.addEventListener("online", () => {
+  browserOnline = true;
+  updateConnBanner();
+  loadSessions();
+});
+updateConnBanner(); // 页面就是离线打开的：等 SSE 报错或立刻把离线状态显示出来
+
 function subscribeNotices() {
   const es = new EventSource("/api/events");
+  es.addEventListener("open", () => {
+    sseOpen = true;
+    sseDisconnected = false;
+    updateConnBanner();
+  });
   es.addEventListener("notice", (e) => {
     let n;
     try {
@@ -5964,13 +8316,7 @@ function subscribeNotices() {
     } catch {
       return;
     }
-    if (!n.content) return;
-    // 注记同样更新了那个会话的 last_message_at：列表刷一下，未读点才跟得上，
-    // 不管这条注记是不是当前会话的。
-    loadSessions();
-    if (n.session_id !== currentSession) return;
-    addSysBlock(n.content, "notice");
-    if (chatVisible()) markRead(n.session_id, parseTS(n.ts));
+    handleNoticeEvent(n);
   });
   es.addEventListener("turn", (e) => {
     let n;
@@ -5982,8 +8328,13 @@ function subscribeNotices() {
     if (n.session_id) handleTurn(n);
   });
 
-  // EventSource 自带重连；这里只在彻底关闭时兜一次底
+  // EventSource 自带重连；这里记录断线状态，只在彻底关闭时兜一次底。
   es.addEventListener("error", () => {
+    if (es.readyState !== EventSource.OPEN) {
+      sseOpen = false;
+      sseDisconnected = true;
+      updateConnBanner();
+    }
     if (es.readyState === EventSource.CLOSED) setTimeout(subscribeNotices, 5000);
   });
 }
