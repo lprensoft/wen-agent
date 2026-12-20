@@ -27,6 +27,11 @@ const CHUNKS = {
   pluginClose: slice("function closePluginConfig() {", "// configIsDirty 按 readConfigValues()"),
   pluginRequestClose: slice("async function requestClosePluginConfig() {", "// buildConfigField 按字段声明生成一行表单项，并登记其输入元素"),
   pluginSave: slice("function readConfigValues() {", '$("#btn-config-save").addEventListener'),
+  sendNow: slice("async function sendMessageNow(targetSession, retry = null) {", "// ---------- 命令菜单"),
+  renderHistory: slice("function renderHistory(messages) {", "// ---------- 发送消息 + SSE 流"),
+  addError: slice("function addError(text, onRetry) {", "// ---------- 失败草稿（按会话保存） ----------"),
+  promptBlock: slice("function addPromptBlock(payload) {", "function formatArgs(args) {"),
+  handleTurn: slice("function handleTurn(n) {", "// notifyTurn 弹一条桌面通知"),
 };
 
 function makeClassList(initial) {
@@ -80,6 +85,162 @@ function makeElement(classes) {
   };
 }
 
+// makeRichElement 是组合回归用的最小 DOM 节点：支持 class/textContent 的清理语义、
+// 子节点顺序、nextSibling、insertBefore/remove 与事件触发（点击重试按钮用）。
+function makeRichElement(tag) {
+  const el = {
+    tagName: String(tag || "div").toUpperCase(),
+    nodeType: 1,
+    children: [],
+    parentNode: null,
+    parentElement: null,
+    dataset: {},
+    style: {},
+    listeners: new Map(),
+    _textContent: "",
+    disabled: false,
+    open: false,
+    title: "",
+    type: "",
+    id: "",
+    value: "",
+    src: "",
+    scrollTop: 0,
+    scrollHeight: 0,
+    clientHeight: 0,
+    _rawText: "",
+  };
+  let classes = new Set();
+  Object.defineProperty(el, "className", {
+    get() {
+      return [...classes].join(" ");
+    },
+    set(v) {
+      classes = new Set(String(v || "").split(/\s+/).filter(Boolean));
+    },
+    enumerable: true,
+  });
+  Object.defineProperty(el, "textContent", {
+    get() {
+      return el._textContent;
+    },
+    set(v) {
+      el._textContent = v === undefined || v === null ? "" : String(v);
+      for (const c of el.children) {
+        c.parentNode = null;
+        c.parentElement = null;
+      }
+      el.children = [];
+    },
+    enumerable: true,
+  });
+  Object.defineProperty(el, "nextSibling", {
+    get() {
+      if (!el.parentNode) return null;
+      const i = el.parentNode.children.indexOf(el);
+      return i >= 0 && i + 1 < el.parentNode.children.length ? el.parentNode.children[i + 1] : null;
+    },
+  });
+  Object.defineProperty(el, "firstChild", {
+    get() {
+      return el.children[0] || null;
+    },
+  });
+  el.classList = {
+    add(...cs) {
+      for (const c of cs) if (c) classes.add(c);
+    },
+    remove(...cs) {
+      for (const c of cs) classes.delete(c);
+    },
+    toggle(c, on) {
+      const want = on === undefined ? !classes.has(c) : !!on;
+      if (want) classes.add(c);
+      else classes.delete(c);
+      return want;
+    },
+    contains(c) {
+      return classes.has(c);
+    },
+  };
+  el.appendChild = (child) => {
+    if (!child) return child;
+    if (el.children.includes(child)) return child;
+    if (child.parentNode) child.parentNode.removeChild(child);
+    el.children.push(child);
+    child.parentNode = el;
+    child.parentElement = el;
+    return child;
+  };
+  el.append = (...cs) => {
+    for (const c of cs) el.appendChild(c);
+  };
+  el.insertBefore = (child, ref) => {
+    if (!child) return child;
+    if (child.parentNode) child.parentNode.removeChild(child);
+    const idx = ref ? el.children.indexOf(ref) : -1;
+    if (idx >= 0) el.children.splice(idx, 0, child);
+    else el.children.push(child);
+    child.parentNode = el;
+    child.parentElement = el;
+    return child;
+  };
+  el.removeChild = (child) => {
+    const idx = el.children.indexOf(child);
+    if (idx >= 0) el.children.splice(idx, 1);
+    if (child) {
+      child.parentNode = null;
+      child.parentElement = null;
+    }
+    return child;
+  };
+  el.remove = () => {
+    if (el.parentNode) el.parentNode.removeChild(el);
+  };
+  el.matches = (sel) => {
+    const parts = String(sel || "").split(",").map((s) => s.trim()).filter(Boolean);
+    return parts.some((part) => {
+      const need = part.split(".").filter(Boolean);
+      return need.length > 0 && need.every((c) => classes.has(c));
+    });
+  };
+  el.querySelectorAll = (sel) => {
+    const found = [];
+    const walk = (node) => {
+      for (const c of node.children) {
+        if (c.matches && c.matches(sel)) found.push(c);
+        walk(c);
+      }
+    };
+    walk(el);
+    return found;
+  };
+  el.querySelector = (sel) => el.querySelectorAll(sel)[0] || null;
+  el.addEventListener = (type, fn) => {
+    if (!el.listeners.has(type)) el.listeners.set(type, []);
+    el.listeners.get(type).push(fn);
+  };
+  el.dispatch = (type, ev) => {
+    for (const fn of el.listeners.get(type) || []) {
+      fn(ev || { type, target: el, preventDefault() {}, stopPropagation() {} });
+    }
+  };
+  el.click = () => el.dispatch("click", { type: "click", target: el, preventDefault() {}, stopPropagation() {} });
+  el.setAttribute = () => {};
+  el.focus = () => {};
+  return el;
+}
+
+function domText(node) {
+  if (!node) return "";
+  let out = node._textContent || "";
+  for (const c of node.children || []) {
+    const t = domText(c);
+    if (t) out += (out ? " " : "") + t;
+  }
+  return out;
+}
+
 function defer() {
   let resolve;
   let reject;
@@ -93,6 +254,13 @@ function defer() {
 const tick = () => new Promise((resolve) => setImmediate(resolve));
 async function flush() {
   for (let i = 0; i < 6; i++) await tick();
+}
+async function until(cond, tries = 50) {
+  for (let i = 0; i < tries; i++) {
+    if (cond()) return;
+    await tick();
+  }
+  throw new Error("condition not met before timeout");
 }
 
 function okJson(data) {
@@ -114,6 +282,7 @@ function makeCtx(names) {
     deletedSessions: new Set(),
     renderedFp: "",
     syncDirty: false,
+    promptTurnId: 0,
     followStick: true,
     inputEl: {
       value: "",
@@ -234,6 +403,209 @@ function pluginObj(name) {
     config_fields: [{ key: "text", type: "text", label: "文本", default: "" }],
     config: { text: "" },
     actions: [],
+  };
+}
+
+// makeComboCtx 用真实 sendMessageNow / renderHistory / addPromptBlock / addError /
+// handleTurn 与同步函数跑组合路径，只把外围渲染与网络换成可控桩。
+async function makeComboCtx() {
+  const calls = [];
+  const doc = {
+    hidden: false,
+    hasFocus: () => true,
+    addEventListener() {},
+    removeEventListener() {},
+    querySelector() {
+      return null;
+    },
+    querySelectorAll() {
+      return [];
+    },
+    createElement(tag) {
+      return makeRichElement(tag);
+    },
+    createTextNode(text) {
+      const el = makeRichElement("#text");
+      el._textContent = String(text);
+      return el;
+    },
+  };
+  const state = {
+    currentSession: null,
+    currentDomain: "",
+    sessionEpoch: 0,
+    busy: false,
+    sending: false,
+    flowEpoch: 0,
+    promptTurnId: 0,
+    syncDirty: false,
+    pendingSelectId: null,
+    sessionSelectSeq: 0,
+    deletedSessions: new Set(),
+    renderedFp: "",
+    followStick: true,
+    activeSendSession: "",
+    chatAbort: null,
+    filters: { prompt: false },
+    pendingImages: [],
+    pendingFiles: [],
+    document: doc,
+    messagesEl: makeRichElement("div"),
+    inputEl: makeRichElement("input"),
+    scrollLatestBtn: makeRichElement("button"),
+    sendBtn: makeRichElement("button"),
+    clearCount: 0,
+    loadSessionsCount: 0,
+    markReadCalls: [],
+    toastCalls: [],
+    runSendCalls: [],
+    notifyCalls: [],
+    savedDrafts: [],
+    releasedDrafts: [],
+    releasedFileURLs: [],
+    sseQueue: [],
+  };
+  state.inputEl.focus = () => {};
+  state.t = (k, p) => (p ? k + ":" + JSON.stringify(p) : k);
+  state.errText = (e) => (e && e.message) || String(e);
+  state.withLang = (u) => u;
+  state.showToast = (msg, kind) => {
+    state.toastCalls.push({ msg, kind });
+  };
+  state.chatVisible = () => true;
+  state.hideScrollLatest = () => {};
+  state.followBottom = () => {};
+  state.scrollBottom = () => {
+    state.followStick = true;
+  };
+  state.markRead = (id, mark) => {
+    state.markReadCalls.push({ id, mark });
+  };
+  state.readMarkOf = (data) => (data && data.updated_at) || "mark";
+  state.loadPinnedState = () => {};
+  state.loadSessions = () => {
+    state.loadSessionsCount++;
+  };
+  state.notifyTurn = (n) => {
+    state.notifyCalls.push(n);
+  };
+  state.clearMessages = () => {
+    state.clearCount++;
+    state.messagesEl.textContent = "";
+    state.followStick = true;
+    const hint = doc.createElement("div");
+    hint.className = "empty-hint";
+    hint.id = "empty-hint";
+    hint.textContent = "empty";
+    state.messagesEl.appendChild(hint);
+  };
+  state.hideHint = () => {
+    const hint = state.messagesEl.querySelector(".empty-hint");
+    if (hint) hint.remove();
+  };
+  state.renderFailedDraft = () => {};
+  state.imageSrc = (name) => "/img/" + encodeURIComponent(name);
+  state.addSummaryBlock = (text) => {
+    const el = doc.createElement("details");
+    el.className = "thinking-block";
+    el.textContent = text;
+    state.messagesEl.appendChild(el);
+    return el;
+  };
+  state.addSysBlock = (text, kind) => {
+    const el = doc.createElement("div");
+    el.className = "sys-block";
+    if (kind) el.dataset.kind = kind;
+    el.textContent = text;
+    state.messagesEl.appendChild(el);
+    return el;
+  };
+  state.addThinkingBlock = (text) => {
+    const el = doc.createElement("details");
+    el.className = "thinking-block";
+    el.textContent = text;
+    state.messagesEl.appendChild(el);
+    return el;
+  };
+  state.addToolBlock = () => {
+    const el = doc.createElement("details");
+    el.className = "tool-block";
+    state.messagesEl.appendChild(el);
+    return el;
+  };
+  state.setToolDetail = () => {};
+  state.addConfirmBlock = () => ({ el: doc.createElement("div"), settle() {} });
+  state.addBubble = (role, text, images) => {
+    const wrap = doc.createElement("div");
+    wrap.className = "msg " + role;
+    const bubble = doc.createElement("div");
+    bubble.className = role === "assistant" ? "bubble md" : "bubble";
+    if (role === "assistant") bubble._rawText = text || "";
+    if (text) bubble.textContent = text;
+    for (const src of images || []) {
+      const img = doc.createElement("img");
+      img.className = "chat-image";
+      img.src = src;
+      bubble.appendChild(img);
+    }
+    wrap.appendChild(bubble);
+    if (role === "assistant") {
+      const actions = doc.createElement("div");
+      actions.className = "msg-actions";
+      wrap.appendChild(actions);
+    }
+    state.messagesEl.appendChild(wrap);
+    return bubble;
+  };
+  state.renderMarkdown = (bubble, raw) => {
+    bubble._rawText = raw;
+    bubble.textContent = raw;
+  };
+  state.releaseFailedDraft = (id) => {
+    state.releasedDrafts.push(id);
+  };
+  state.releaseFileURL = (url) => {
+    state.releasedFileURLs.push(url);
+  };
+  state.saveFailedDraft = (id, draft) => {
+    state.savedDrafts.push({ id, draft });
+  };
+  state.autoGrow = () => {};
+  state.renderPendingImages = () => {};
+  state.renderPendingFiles = () => {};
+  state.handleCommand = async () => {};
+  state.newSession = async () => "";
+  state.selectSession = async () => {};
+  state.runSend = (target, retry, waitPending) => {
+    state.runSendCalls.push({ target, retry, waitPending });
+  };
+  state.AbortController = class {
+    constructor() {
+      this.signal = { aborted: false };
+    }
+    abort() {
+      this.signal.aborted = true;
+    }
+  };
+  state.sseEvents = async function* () {
+    const events = state.sseQueue.shift() || [];
+    for (const ev of events) yield ev;
+  };
+  state.fetchCalls = calls;
+  state.fetch = (url, opts) => {
+    const d = defer();
+    calls.push({ url, opts: opts || {}, deferred: d });
+    return d.promise;
+  };
+  const ctx = vm.createContext(state);
+  const names = ["sync", "sending", "sendNow", "renderHistory", "addError", "promptBlock", "handleTurn"];
+  for (const name of names) {
+    vm.runInContext(CHUNKS[name], ctx, { filename: "app.js:" + name });
+  }
+  return {
+    state,
+    calls,
+    run: (code) => vm.runInContext(code, ctx),
   };
 }
 
@@ -684,6 +1056,224 @@ test("P2 插件保存中提示的 i18n 中英对齐且两处都带 {name}", asyn
     .filter((l) => l.includes('"settings.plugins.saveInProgress":'));
   assert.equal(lines.length, 2, "中英各需一条 settings.plugins.saveInProgress");
   assert.equal(lines.every((l) => l.includes("{name}")), true);
+});
+
+test("P2 refreshFp 被丢弃留下的 dirty 由下一次普通轮询强制重画", async () => {
+  const { state, calls, run } = await makeSessionCtx();
+  const msgs = [
+    { ts: "t1" },
+    { ts: "t2" },
+    { ts: "t3" },
+    { ts: "t4" },
+  ];
+  state.currentSession = "s1";
+  state.sessionEpoch = 2;
+  state.renderedFp = "4|t4";
+
+  const stale = run("refreshFp()");
+  assert.equal(calls.length, 1);
+  run("setSending(true)");
+  calls[0].deferred.resolve(okJson({ messages: msgs, updated_at: "r4" }));
+  await stale;
+  assert.equal(state.syncDirty, true, "被丢弃的 refreshFp 必须留下 dirty");
+  assert.equal(state.renderCount, 0);
+
+  run("setSending(false)");
+  const poll = run("syncCurrentSession()");
+  assert.equal(calls.length, 2, "普通轮询必须消费 dirty 重新拉取");
+  calls[1].deferred.resolve(okJson({ messages: msgs, updated_at: "r4" }));
+  await poll;
+  assert.equal(state.syncDirty, false);
+  assert.equal(state.renderCount, 1, "指纹相同也必须按 dirty 强制重画");
+  assert.equal(state.rendered.length, 4);
+});
+
+test("P2 旧轮询在发送收尾后才返回，迟到的 dirty 由下一次普通轮询重画 4 条", async () => {
+  const { state, calls, run } = await makeComboCtx();
+  const allMsgs = [
+    { role: "user", content: "hi", ts: "t1" },
+    { role: "assistant", content: "回复", ts: "t2" },
+    { role: "user", content: "后台消息", ts: "t3" },
+    { role: "assistant", content: "后台回复", ts: "t4" },
+  ];
+  state.currentSession = "s1";
+  state.sessionEpoch = 2;
+  state.renderedFp = "3|t3";
+  state.inputEl.value = "hi";
+  state.sseQueue.push([{ type: "delta", content: "回复" }, { type: "done" }]);
+
+  const oldPoll = run("syncCurrentSession()");
+  assert.equal(calls.length, 1);
+  const sendP = run('sendMessageNow("s1")');
+  assert.equal(calls.length, 2);
+  assert.equal(calls[1].url, "/api/chat");
+  assert.equal(calls[1].opts.method, "POST");
+  calls[1].deferred.resolve(okJson({ messages: [] }));
+  await sendP;
+  await flush();
+  assert.equal(calls.length, 3, "发送收尾应调用 refreshFp");
+  assert.equal(calls[2].url, "/api/sessions/s1");
+  calls[2].deferred.resolve(okJson({ messages: allMsgs, updated_at: "read-4" }));
+  await flush();
+  assert.equal(state.renderedFp, "4|t4", "refreshFp 先把指纹对齐到完整历史");
+  assert.equal(state.markReadCalls.length, 1);
+  assert.equal(state.markReadCalls[0].mark, "read-4");
+  assert.equal(state.clearCount, 0, "流式内容尚未被历史替换");
+
+  // 旧轮询这时才回来：flowEpoch 已变，响应丢弃并留下 dirty。
+  calls[0].deferred.resolve(okJson({ messages: allMsgs, updated_at: "read-4" }));
+  await oldPoll;
+  assert.equal(state.syncDirty, true, "迟到旧轮询必须留下 dirty");
+  assert.equal(state.clearCount, 0, "旧轮询本身不得重画");
+
+  // 下一次普通轮询即使指纹相同，也必须消费 dirty 强制重画 4 条。
+  const poll = run("syncCurrentSession()");
+  assert.equal(calls.length, 4);
+  assert.equal(calls[3].url, "/api/sessions/s1");
+  calls[3].deferred.resolve(okJson({ messages: allMsgs, updated_at: "read-4" }));
+  await poll;
+  assert.equal(state.syncDirty, false);
+  assert.equal(state.clearCount, 1);
+  assert.equal(state.messagesEl.querySelectorAll(".msg").length, 4);
+  const text = domText(state.messagesEl);
+  assert.equal(text.includes("后台消息"), true);
+  assert.equal(text.includes("后台回复"), true);
+});
+
+test("P2 handleTurn 在 busy 时登记 dirty，发送收尾补回后台消息", async () => {
+  const { state, calls, run } = await makeComboCtx();
+  const allMsgs = [
+    { role: "user", content: "hi", ts: "t1" },
+    { role: "assistant", content: "回复", ts: "t2" },
+    { role: "assistant", content: "后台消息一", ts: "t3" },
+    { role: "assistant", content: "后台消息二", ts: "t4" },
+  ];
+  state.currentSession = "s1";
+  state.sessionEpoch = 2;
+  state.renderedFp = "2|t2";
+  state.inputEl.value = "hi";
+  state.sseQueue.push([{ type: "delta", content: "回复" }, { type: "done" }]);
+
+  const sendP = run('sendMessageNow("s1")');
+  assert.equal(calls.length, 1);
+  assert.equal(state.busy, true);
+  run('handleTurn({ session_id: "s1", preview: "后台" })');
+  assert.equal(state.syncDirty, true, "busy 时 handleTurn 必须登记待补同步");
+  assert.equal(calls.length, 1, "busy 时 handleTurn 不得立刻发 GET");
+  calls[0].deferred.resolve(okJson({ messages: [] }));
+  await until(() => calls.length >= 2);
+  assert.equal(calls[1].url, "/api/sessions/s1");
+  calls[1].deferred.resolve(okJson({ messages: allMsgs, updated_at: "read-4" }));
+  await sendP;
+  assert.equal(state.syncDirty, false);
+  assert.equal(state.messagesEl.querySelectorAll(".msg").length, 4);
+  assert.equal(domText(state.messagesEl).includes("后台消息二"), true);
+  assert.equal(state.markReadCalls[state.markReadCalls.length - 1].mark, "read-4");
+
+  // 非 busy 的 handleTurn 仍直接拉取当前会话。
+  run('handleTurn({ session_id: "s1", preview: "再来" })');
+  assert.equal(calls.length, 3);
+  assert.equal(calls[2].url, "/api/sessions/s1");
+  calls[2].deferred.resolve(okJson({ messages: allMsgs, updated_at: "read-4" }));
+  await flush();
+});
+
+test("P2 可重试 SSE 错误在强制重画后仍保留错误与重试按钮，重试携带原 retry_of", async () => {
+  const { state, calls, run } = await makeComboCtx();
+  const historyMsgs = [
+    { role: "user", content: "hello", ts: "t1" },
+    { role: "assistant", content: "旧回复", ts: "t2" },
+  ];
+  state.currentSession = "s1";
+  state.sessionEpoch = 2;
+  state.renderedFp = "2|t2";
+  state.inputEl.value = "hello";
+  state.sseQueue.push([{ type: "error", retryable: true, error: "boom-retry", retry_of: "user-7" }]);
+
+  const sendP = run('sendMessageNow("s1")');
+  assert.equal(calls.length, 1);
+  await run("syncCurrentSession()");
+  assert.equal(state.syncDirty, true);
+  assert.equal(calls.length, 1);
+
+  calls[0].deferred.resolve(okJson({ messages: [] }));
+  await until(() => calls.length >= 2);
+  assert.equal(calls[1].url, "/api/sessions/s1");
+  calls[1].deferred.resolve(okJson({ messages: historyMsgs, updated_at: "read-2" }));
+  await sendP;
+
+  assert.equal(state.messagesEl.querySelectorAll(".msg").length, 2);
+  const errNodes = state.messagesEl.querySelectorAll(".msg-error");
+  assert.equal(errNodes.length, 1, "强制重画后错误提示必须保留");
+  assert.equal(domText(errNodes[0]).includes("boom-retry"), true);
+  const retryBtns = state.messagesEl.querySelectorAll(".msg-retry");
+  assert.equal(retryBtns.length, 1, "重试按钮必须仍在");
+  assert.equal(errNodes[0], state.messagesEl.children[state.messagesEl.children.length - 1], "错误提示挂在历史之后");
+
+  retryBtns[0].click();
+  assert.equal(state.runSendCalls.length, 1, "点击重试应重新发起发送");
+  const req = state.runSendCalls[0];
+  assert.equal(req.target, "s1");
+  assert.equal(req.retry.sessionId, "s1");
+  assert.equal(req.retry.retryOf, "user-7", "必须携带原 retry_of");
+  assert.equal(req.retry.text, "hello");
+  assert.equal(state.messagesEl.querySelectorAll(".msg-retry").length, 0, "重试按钮随错误提示一起移除");
+});
+
+test("P2 调试提示词块在强制重绘后保留不重复，同时显示后台消息", async () => {
+  const { state, calls, run } = await makeComboCtx();
+  const allMsgs = [
+    { role: "user", content: "hi", ts: "t1" },
+    { role: "assistant", content: "回复", ts: "t2" },
+    { role: "user", content: "后台触发", origin: "heartbeat", ts: "t3" },
+    { role: "assistant", content: "后台新消息", ts: "t4" },
+  ];
+  state.currentSession = "s1";
+  state.sessionEpoch = 2;
+  state.renderedFp = "1|t0";
+  state.inputEl.value = "hi";
+  state.filters.prompt = true;
+  state.sseQueue.push([
+    { type: "prompt", prompt: { messages: [{ role: "user", content: "hi" }] } },
+    { type: "delta", content: "回复" },
+    { type: "done" },
+  ]);
+
+  const sendP = run('sendMessageNow("s1")');
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].opts.body.includes('"debug_prompt":true'), true, "调试提示词开关进入请求体");
+  await run("syncCurrentSession()");
+  assert.equal(state.syncDirty, true);
+  calls[0].deferred.resolve(okJson({ messages: [] }));
+  await until(() => calls.length >= 2);
+  assert.equal(calls[1].url, "/api/sessions/s1");
+
+  const beforeSync = state.messagesEl.querySelectorAll(".prompt-block");
+  assert.equal(beforeSync.length, 1, "SSE prompt 事件应创建提示词块");
+  const promptNode = beforeSync[0];
+
+  calls[1].deferred.resolve(okJson({ messages: allMsgs, updated_at: "read-4" }));
+  await sendP;
+
+  const after = state.messagesEl.querySelectorAll(".prompt-block");
+  assert.equal(after.length, 1, "强制重绘后提示词块仍保留且不重复");
+  assert.equal(after[0], promptNode, "保留的是同一块，不重新创建");
+  assert.equal(domText(state.messagesEl).includes("后台新消息"), true, "后台新消息必须同时显示");
+  assert.equal(state.messagesEl.querySelectorAll(".msg.user").length, 1);
+  const children = state.messagesEl.children;
+  const userIdx = children.findIndex((n) => n.classList && n.classList.contains("msg") && n.classList.contains("user"));
+  const promptIdx = children.indexOf(promptNode);
+  const assistantIdx = children.findIndex((n) => n.classList.contains("msg") && n.classList.contains("assistant"));
+  assert.equal(promptIdx, userIdx + 1, "提示词块应紧跟用户消息");
+  assert.equal(assistantIdx > promptIdx, true, "提示词块应排在回复之前");
+
+  // 再次强制重绘也不能重复挂出同一个提示词块。
+  const again = run("syncCurrentSession(true)");
+  await until(() => calls.length >= 3);
+  calls[2].deferred.resolve(okJson({ messages: allMsgs, updated_at: "read-4" }));
+  await again;
+  assert.equal(state.messagesEl.querySelectorAll(".prompt-block").length, 1);
+  assert.equal(state.messagesEl.querySelectorAll(".prompt-block")[0], promptNode);
 });
 
 let failed = 0;

@@ -265,6 +265,7 @@ let sessionSelectSeq = 0;
 let sessionEpoch = 0;
 let busy = false;          // 正在等待回复
 let flowEpoch = 0;         // 发送/压缩等独占流程的代际：开始新流程即作废在途的后台轮询
+let promptTurnId = 0;      // 当前发送轮次：补同步重绘时只保留这一轮的调试提示词块
 let chatAbort = null;      // 进行中对话的中断控制器，非 null 表示可停止
 
 // 发送按钮在等待回复期间变为「停止」，点击可中断本轮生成。
@@ -1459,12 +1460,59 @@ function noteSyncDiscarded(sid, epoch, flow) {
   }
 }
 
+// capturePromptBlocks 保存当前轮次仅由 SSE 产生的调试提示词块：强制补同步会清空
+// 消息区，但提示词不落盘，不能让它随历史重绘一起消失。只收当前会话且属于当前
+// 发送轮次的块，上一轮留下的旧块仍按原有行为在重绘时清掉。
+function capturePromptBlocks(sid) {
+  if (!messagesEl || typeof messagesEl.querySelectorAll !== "function") return [];
+  const out = [];
+  for (const el of messagesEl.querySelectorAll(".prompt-block")) {
+    if (!el || !el.dataset) continue;
+    if (el.dataset.session && el.dataset.session !== sid) continue;
+    if (el.dataset.turn !== undefined && String(el.dataset.turn) !== String(promptTurnId)) continue;
+    out.push(el);
+  }
+  return out;
+}
+
+// restorePromptBlocks 把保留的提示词块挂回重绘后的历史：紧跟最后一条用户消息
+// （没有用户消息时放到末尾），保持「用户消息 → 提示词 → 回复」的原有顺序且不重复。
+function restorePromptBlocks(blocks) {
+  if (!blocks || blocks.length === 0) return;
+  const existing = new Set(
+    typeof messagesEl.querySelectorAll === "function"
+      ? messagesEl.querySelectorAll(".prompt-block")
+      : [],
+  );
+  let after = null;
+  if (typeof messagesEl.querySelectorAll === "function") {
+    const users = messagesEl.querySelectorAll(".msg.user");
+    const anchor = users.length ? users[users.length - 1] : null;
+    if (anchor && anchor.parentNode === messagesEl) after = anchor.nextSibling;
+  }
+  for (const el of blocks) {
+    if (!el || existing.has(el)) continue;
+    if (el.parentNode) el.parentNode.removeChild(el);
+    if (after && after.parentNode === messagesEl) {
+      messagesEl.insertBefore(el, after);
+    } else {
+      messagesEl.appendChild(el);
+    }
+  }
+}
+
 async function syncCurrentSession(force = false) {
   if (!currentSession) return;
   if (busy) {
     // 发送/压缩期间轮询被跳过：收尾时不能只对齐指纹，必须补一次完整重同步。
     syncDirty = true;
     return;
+  }
+  if (syncDirty) {
+    // 迟到的脏标记由下一次普通轮询消费：按强制重画处理，否则指纹相同会被
+    // 当成「已经显示过」，后台新消息永久漏显。
+    syncDirty = false;
+    force = true;
   }
   const sid = currentSession;
   const epoch = sessionEpoch;
@@ -1500,7 +1548,10 @@ async function syncCurrentSession(force = false) {
     // 重画前记住用户是不是在底部：在底部就继续跟随新内容，上翻阅读时保留位置并提示。
     const wasNearBottom = followStick;
     const prevTop = messagesEl.scrollTop;
+    // 补同步的强制重绘会清空消息区：先收好当前轮的调试提示词块，画完历史再挂回。
+    const keptPrompts = force ? capturePromptBlocks(sid) : [];
     renderHistory(data.messages);
+    if (keptPrompts.length) restorePromptBlocks(keptPrompts);
     renderedFp = fp;
     if (wasNearBottom) {
       scrollBottom();
@@ -1881,6 +1932,8 @@ function addPromptBlock(payload) {
   const details = document.createElement("details");
   details.className = "prompt-block";
   details.dataset.kind = "prompt";
+  details.dataset.session = currentSession || "";
+  details.dataset.turn = String(promptTurnId);
 
   const text = JSON.stringify(payload, null, 2);
   const summary = document.createElement("summary");
@@ -2473,6 +2526,7 @@ async function sendMessageNow(targetSession, retry = null) {
   releaseFailedDraft(target);
 
   chatAbort = new AbortController();
+  promptTurnId++;
   setSending(true);
   if (!retrying) {
     // 已经翻篇的报错不再允许重试：旧错误块留着文字，撤掉按钮，避免把旧输入
@@ -2500,6 +2554,10 @@ async function sendMessageNow(targetSession, retry = null) {
   let aborted = false; // 用户点了停止，结束后按落盘内容重载历史
   // 结果不确定或不可重试的失败：收尾时强制按服务端历史重画，再保留这条错误提示。
   let settleError = null;
+  // 可重试失败的界面提示与「无正文」提示也等收尾同步完成后再挂出，
+  // 否则强制重绘历史会把刚建好的错误块、重试按钮与提示一起清掉。
+  let retryError = null;
+  let noTextNote = "";
   let sawTerminal = false; // 本轮是否收到过 done 或 error 终止帧
 
   let assistantBubble = null; // 惰性创建，收到第一个 delta 才建
@@ -2651,10 +2709,10 @@ async function sendMessageNow(targetSession, retry = null) {
         sawError = true;
         if (ev.retryable) {
           markFailedTurn();
-          addError(
-            t("chat.error", { msg: ev.error || t("common.unknownError") }),
-            () => retryFailedTurn(ev.retry_of || ""),
-          );
+          retryError = {
+            text: t("chat.error", { msg: ev.error || t("common.unknownError") }),
+            retryOf: ev.retry_of || "",
+          };
         } else {
           // 不可重试的失败（如过期重试被拒）也要按服务端历史对齐：其他客户端
           // 可能已经完成这一轮，不能只刷新指纹把新消息藏起来。
@@ -2664,8 +2722,9 @@ async function sendMessageNow(targetSession, retry = null) {
         sawTerminal = true;
         finishBubble();
         finishThinking();
-        // 一次没有任何正文的成功轮次：不提示的话界面完全静默，像什么都没发生
-        if (!sawText && !sawMedia && !sawError) addSysBlock(t("chat.noText"));
+        // 一次没有任何正文的成功轮次：不提示的话界面完全静默，像什么都没发生。
+        // 等收尾同步完成后再挂出，避免被强制重绘清掉。
+        if (!sawText && !sawMedia && !sawError) noTextNote = t("chat.noText");
       }
     }
     if (!settleError && !sawTerminal) {
@@ -2716,6 +2775,12 @@ async function sendMessageNow(targetSession, retry = null) {
       // 本轮内容已在流式过程中上屏：没有丢弃过轮询才只校准指纹；
       // 发送期间被跳过/丢弃的轮询必须按完整历史重画，否则后台消息会永久漏显。
       await syncAfterTurn();
+      if (!deletedSessions.has(target) && currentSession === target) {
+        if (retryError) {
+          addError(retryError.text, () => retryFailedTurn(retryError.retryOf));
+        }
+        if (noTextNote) addSysBlock(noTextNote);
+      }
     }
     loadSessions(); // 刷新标题
     inputEl.focus();
@@ -6999,10 +7064,16 @@ inputEl.focus();
 // handleTurn 处理「一轮结束」：当前会话在前台就把内容取回来、顺手标已读，
 // 人不在这个页面上时再弹一条桌面通知。
 function handleTurn(n) {
-  const viewing = n.session_id === currentSession && !document.hidden;
+  const inCurrent = n.session_id === currentSession;
+  const viewing = inCurrent && !document.hidden;
   // 后台回复不在流式里，必须真正拉回来重画。只对齐指纹会让五秒轮询以为
   // 内容已经上屏，于是这条消息一直不显示。
-  if (viewing && !busy) syncCurrentSession();
+  if (inCurrent && busy) {
+    // 发送/压缩进行中不能重画：先登记待补同步，由独占流程收尾补回这条后台消息。
+    syncDirty = true;
+  } else if (viewing) {
+    syncCurrentSession();
+  }
   loadSessions();
   // 只有聊天区不在眼前时才提醒：切到别的标签、最小化、窗口被挡住，或设置页
   // 正盖着它。人就看着聊天时，消息本身已经在屏幕上，再弹通知只会吵。
