@@ -2215,6 +2215,8 @@ document.addEventListener("visibilitychange", () => {
 
 function clearMessages() {
   messagesEl.textContent = "";
+  // 重绘/切换会话会丢弃等待中的确认卡片，滚动锁也必须随之清空。
+  releaseAllConfirmScrollLocks();
   followStick = true;
   hideScrollLatest();
   const hint = document.createElement("div");
@@ -2245,15 +2247,116 @@ function hideScrollLatest() {
   if (scrollLatestBtn) scrollLatestBtn.classList.add("hidden");
 }
 
+// 操作确认卡片在等待回答期间必须留在视口内：如果内容更新仍照常跟随底部，
+// 高于视口的临时媒体气泡会把卡片与按钮顶到视口上方，而这一轮正阻塞在等回答。
+// 逐块记录被锁定的确认卡片；只有原本跟随底部（followStick 为真）的等待才加锁，
+// 全部确认结束后再恢复跟随底部；原本上翻阅读的会话不抢占滚动位置。
+const confirmScrollCards = new Set();
+let confirmScrollResumeStick = false;
+
+function confirmScrollLocked() {
+  return confirmScrollCards.size > 0;
+}
+
+// revealConfirmCard 用真实布局把确认卡片完整摆进滚动视口：优先保证整张卡片
+// 可见，卡片本身高于视口时优先露出底部操作区；卡片已完全可见时不做任何滚动。
+function revealConfirmCard(box) {
+  if (!box) return;
+  const viewHeight = messagesEl.clientHeight || 0;
+  if (viewHeight <= 0) return; // 界面不可见或无法测量时不改变滚动位置
+  const scrollTop = messagesEl.scrollTop || 0;
+  let cardTop;
+  let cardHeight;
+  if (typeof messagesEl.getBoundingClientRect === "function"
+      && typeof box.getBoundingClientRect === "function") {
+    const viewRect = messagesEl.getBoundingClientRect();
+    const cardRect = box.getBoundingClientRect();
+    cardTop = cardRect.top - (viewRect.top || 0) + scrollTop;
+    cardHeight = cardRect.height || 0;
+  } else {
+    cardTop = typeof box.offsetTop === "number" ? box.offsetTop : 0;
+    cardHeight = typeof box.offsetHeight === "number" ? box.offsetHeight : 0;
+  }
+  const viewTop = scrollTop;
+  const viewBottom = scrollTop + viewHeight;
+  const cardBottom = cardTop + cardHeight;
+  let next = scrollTop;
+  if (cardHeight >= viewHeight) {
+    // 卡片比视口还高：优先保证底部操作区在视口内；底部已可见就不动
+    if (cardBottom > viewBottom || cardBottom < viewTop) next = cardBottom - viewHeight;
+  } else if (cardTop < viewTop) {
+    next = cardTop; // 卡片顶部滚出视口上方：上移到卡片顶部贴齐
+  } else if (cardBottom > viewBottom) {
+    next = cardBottom - viewHeight; // 卡片底部在视口下方：下移到卡片底部贴齐
+  } else {
+    return; // 卡片已经完整可见：保持当前位置，不无谓跳动
+  }
+  const maxScroll = Math.max(0, (messagesEl.scrollHeight || 0) - viewHeight);
+  if (next < 0) next = 0;
+  if (next > maxScroll) next = maxScroll;
+  if (next !== scrollTop) messagesEl.scrollTop = next;
+}
+
+function revealLockedConfirmCards() {
+  for (const box of confirmScrollCards) revealConfirmCard(box);
+}
+
+// lockConfirmScroll 在确认请求到达时调用：原本跟随底部才锁住卡片并摆进视口；
+// 原本上翻阅读时只亮出新内容提示，不抢占滚动位置。
+function lockConfirmScroll(box) {
+  if (!box) return;
+  if (!followStick) {
+    followBottom();
+    return;
+  }
+  confirmScrollCards.add(box);
+  confirmScrollResumeStick = true;
+  revealConfirmCard(box);
+}
+
+// releaseConfirmScrollLock 在确认收尾时逐块解锁：还有确认在等待就继续锁住并
+// 把剩余卡片摆回可见位置；全部结束后原本跟随底部才恢复跟随并滚到底部。
+function releaseConfirmScrollLock(box) {
+  if (!box || !confirmScrollCards.delete(box)) return;
+  if (confirmScrollCards.size > 0) {
+    revealLockedConfirmCards();
+    return;
+  }
+  if (!confirmScrollResumeStick) return;
+  confirmScrollResumeStick = false;
+  followStick = true;
+  messagesEl.scrollTop = messagesEl.scrollHeight;
+  hideScrollLatest();
+}
+
+function releaseAllConfirmScrollLocks() {
+  confirmScrollCards.clear();
+  if (!confirmScrollResumeStick) return;
+  confirmScrollResumeStick = false;
+  followStick = true;
+  messagesEl.scrollTop = messagesEl.scrollHeight;
+  hideScrollLatest();
+}
+
 // scrollBottom 用于「明确要求看最新」的场合：选中会话、发出自己的消息、点回到底部。
 function scrollBottom() {
   followStick = true;
+  if (confirmScrollLocked()) {
+    // 等待确认期间明确要求看最新也不能把确认卡片滚出视口
+    revealLockedConfirmCards();
+    return;
+  }
   messagesEl.scrollTop = messagesEl.scrollHeight;
   hideScrollLatest();
 }
 
 // followBottom 用于流式输出与后台新消息：原本贴着底就继续跟随，已经上翻时保留位置并亮出提示。
 function followBottom() {
+  if (confirmScrollLocked()) {
+    // 等待确认期间：后续新内容/流式跟随不得把确认卡片再次滚出视口
+    revealLockedConfirmCards();
+    return;
+  }
   if (followStick) {
     messagesEl.scrollTop = messagesEl.scrollHeight;
     hideScrollLatest();
@@ -2266,6 +2369,8 @@ if (scrollLatestBtn) {
   scrollLatestBtn.addEventListener("click", () => scrollBottom());
 }
 messagesEl.addEventListener("scroll", () => {
+  // 等待确认期间程序化滚动（把卡片摆进视口）与内容更新不能把跟随状态改成上翻
+  if (confirmScrollLocked()) return;
   followStick = nearBottom();
   if (followStick) hideScrollLatest();
 });
@@ -2914,9 +3019,10 @@ function addConfirmBlock(ev, before = null) {
   actions.append(status, deny, allow);
   box.appendChild(actions);
   // 确认卡片在等待回答期间先于下一条 assistant 媒体气泡（答复正文排在卡片之后）。
+  // 滚动位置由调用方的 lockConfirmScroll 负责摆进视口；这里不跟随底部，否则媒体
+  // 气泡高于视口时会把卡片与操作按钮顶到视口上方。
   if (before && before.parentNode === messagesEl) messagesEl.insertBefore(box, before);
   else messagesEl.appendChild(box);
-  followBottom();
   return { el: box, settle };
 }
 
@@ -3510,13 +3616,17 @@ async function sendMessageNow(targetSession, retry = null) {
       } else if (ev.type === "confirm_request") {
         finishBubble();   // 等待期间正文气泡先定稿
         finishThinking();
-        confirmBlocks[ev.id] = addConfirmBlock(ev, pendingMediaBefore());
+        const cb = addConfirmBlock(ev, pendingMediaBefore());
+        confirmBlocks[ev.id] = cb;
+        // 等待回答期间优先保证确认卡片完整可见，并暂缓跟随底部
+        lockConfirmScroll(cb.el);
       } else if (ev.type === "confirm_done") {
         const cb = confirmBlocks[ev.id];
         if (cb) {
           cb.settle(ev.approved, t(
             ev.approved ? "block.confirmAllowed"
               : ev.expired ? "block.confirmExpired" : "block.confirmDenied"));
+          releaseConfirmScrollLock(cb.el);
         }
       } else if (ev.type === "compact_start") {
         finishBubble();
@@ -3591,6 +3701,7 @@ async function sendMessageNow(targetSession, retry = null) {
     finishBubble();
     finishThinking();
     dropPendingMediaBubble(); // 任何未定稿的临时媒体气泡都在收尾清理，不留幽灵图片
+    releaseAllConfirmScrollLocks(); // 完成/失败/中止等任何收尾都清理确认滚动锁并恢复跟随
     setSending(false);
     chatAbort = null;
     if (deletedSessions.has(target)) {
