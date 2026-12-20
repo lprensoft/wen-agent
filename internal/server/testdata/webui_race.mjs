@@ -42,6 +42,8 @@ const CHUNKS = {
   noticeDedupe: slice("// ---------- 会话注记去重 ----------", "function renderHistory(messages) {"),
   scroll: slice("// 距底部多少像素内算「贴着底」：用户上翻阅读时不再把人拽回底部。", "function addBubble(role, text, images = [], files = []) {"),
   confirmBlock: slice("// addConfirmBlock 渲染一次操作确认请求。", "// ---------- 会话注记去重 ----------"),
+  emptyHint: slice("function fillEmptyHint(hint) {", "function clearMessages() {"),
+  tabTitle: slice("// updateTabTitle 把未读会话数写进标签页标题", "function renderSessions() {"),
 };
 
 // makeVmTimers 为每个测试上下文提供确定性定时器：不依赖真实时钟，超时由测试
@@ -6302,6 +6304,58 @@ test("P2 锁定期间小幅上翻按方向解除锁定不被 nearBottom 容差�
     assert.equal(run("confirmPinnedCards.size"), 0);
     assert.equal(run("followStick"), true, "确认结束后恢复跟随底部");
   }
+});
+
+test("空态引导：三个建议开场白可直接发送，角色设定入口调用直达流程", async () => {
+  const { state, run } = await makeComboCtx();
+  run(CHUNKS.emptyHint);
+  state.autoGrow = () => {};
+  state.sendCalls = 0;
+  state.sendMessage = () => { state.sendCalls += 1; };
+  state.personaOpens = 0;
+  state.openCharacterSettings = () => { state.personaOpens += 1; };
+  const hint = state.document.createElement("div");
+  hint.className = "empty-hint";
+  hint.id = "empty-hint";
+  state.testHint = hint;
+  run("fillEmptyHint(testHint)");
+
+  assert.equal(hint.querySelectorAll(".empty-title").length, 1);
+  assert.equal(domText(hint.querySelector(".empty-title")), "chat.emptyTitle");
+  assert.equal(domText(hint.querySelector(".empty-desc")), "chat.emptyDesc");
+  const suggestions = hint.querySelectorAll(".empty-suggestion");
+  assert.equal(suggestions.length, 3, "提供三个建议开场白");
+  assert.equal(domText(suggestions[1]), "chat.suggestion2");
+  suggestions[1].click();
+  assert.equal(state.inputEl.value, "chat.suggestion2", "点击建议应填入对应开场白");
+  assert.equal(state.sendCalls, 1, "点击建议应直接发送");
+  const persona = hint.querySelector(".empty-persona-btn");
+  assert.ok(persona, "提供调整角色设定的入口");
+  persona.click();
+  assert.equal(state.personaOpens, 1, "角色设定入口应调用直达配置流程");
+});
+
+test("标签页标题显示未读会话数并排除当前查看与归档会话", async () => {
+  const { state, run } = await makeCtx(["session"]);
+  run(CHUNKS.tabTitle);
+  state.readBaselineReady = true;
+  state.currentSession = "s1";
+  state.chatVisible = () => true;
+  state.hasUnread = (m) => m.id === "s1" || m.id === "s2" || m.id === "s3";
+  state.sessionsCache = [
+    { id: "s1" },
+    { id: "s2" },
+    { id: "s3", archived_at: "2026-01-01T00:00:00Z" },
+  ];
+
+  run("updateTabTitle()");
+  assert.equal(state.document.title, 'app.titleUnread{"n":1}', "当前正在查看与归档的会话不计入未读标题");
+  state.chatVisible = () => false;
+  run("updateTabTitle()");
+  assert.equal(state.document.title, 'app.titleUnread{"n":2}', "离开聊天区后当前会话也计入未读");
+  state.sessionsCache = [];
+  run("updateTabTitle()");
+  assert.equal(state.document.title, "Wen Agent", "全部已读后恢复基础标题");
 });
 
 let failed = 0;

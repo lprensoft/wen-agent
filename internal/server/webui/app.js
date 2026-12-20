@@ -781,6 +781,7 @@ function markRead(id, ts) {
   const prev = readAtOf(id);
   if (prev !== null && prev > ts) return;
   setReadAt(id, ts);
+  updateTabTitle();
 }
 
 // forgetRead 在删除会话时清掉位置，别让一个 id 永远留在 localStorage 里。
@@ -1113,6 +1114,20 @@ async function loadSessions() {
   }
 }
 
+// updateTabTitle 把未读会话数写进标签页标题：口径与侧栏未读点一致，排除当前
+// 正在眼前查看的会话与归档会话；已读推进或新消息到达后立即回写，页面在后台
+// 也能从标签上看出有没有新动静。
+function updateTabTitle() {
+  if (!readBaselineReady) return;
+  let count = 0;
+  for (const m of sessionsCache) {
+    if (!m || m.archived_at) continue;
+    const viewing = m.id === currentSession && chatVisible();
+    if (!viewing && hasUnread(m)) count += 1;
+  }
+  document.title = count > 0 ? t("app.titleUnread", { n: count }) : "Wen Agent";
+}
+
 function renderSessions() {
   sessionListEl.innerHTML = "";
 
@@ -1125,6 +1140,7 @@ function renderSessions() {
     }
     readBaselineReady = true;
   }
+  updateTabTitle();
 
   for (const m of sessionsCache) {
     sessionTitles.set(m.id, m.title || t("session.untitled"));
@@ -2213,6 +2229,53 @@ document.addEventListener("visibilitychange", () => {
 
 // ---------- 消息渲染 ----------
 
+// fillEmptyHint 把空态容器填成首用引导：标题、说明、三个建议开场白与调整角色
+// 设定的入口。容器本身仍是单个 .empty-hint，历史渲染与提示恢复逻辑只认这个类名。
+function fillEmptyHint(hint) {
+  if (!hint) return null;
+  hint.textContent = "";
+  const title = document.createElement("div");
+  title.className = "empty-title";
+  title.textContent = t("chat.emptyTitle");
+  const desc = document.createElement("div");
+  desc.className = "empty-desc";
+  desc.textContent = t("chat.emptyDesc");
+  const list = document.createElement("div");
+  list.className = "empty-suggestions";
+  for (const key of ["chat.suggestion1", "chat.suggestion2", "chat.suggestion3"]) {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "empty-suggestion";
+    btn.textContent = t(key);
+    btn.addEventListener("click", () => {
+      if (busy || sending) return;
+      inputEl.value = t(key);
+      autoGrow();
+      sendMessage();
+    });
+    list.appendChild(btn);
+  }
+  const persona = document.createElement("button");
+  persona.type = "button";
+  persona.className = "btn-ghost empty-persona-btn";
+  persona.textContent = t("chat.editPersona");
+  persona.title = t("chat.editPersonaTitle");
+  persona.setAttribute("aria-label", t("chat.editPersonaTitle"));
+  persona.addEventListener("click", () => openCharacterSettings());
+  hint.append(title, desc, list, persona);
+  return hint;
+}
+
+// openCharacterSettings 从空态直达角色设定：先切到插件栏目并等清单加载完，
+// 再打开 roleplay 的配置弹窗；清单没加载出来就停在插件页，由页面显示错误。
+async function openCharacterSettings() {
+  showSettingsSection("plugins");
+  await openSettings();
+  if (!pluginsLoaded || pluginsLoading || pluginsLoadError) return;
+  const roleplay = pluginsCache.find((p) => p && p.name === "roleplay");
+  if (roleplay) openPluginConfig(roleplay);
+}
+
 function clearMessages() {
   messagesEl.textContent = "";
   // 重绘/切换会话会丢弃等待中的确认卡片，滚动锁也必须随之清空。
@@ -2222,7 +2285,7 @@ function clearMessages() {
   const hint = document.createElement("div");
   hint.className = "empty-hint";
   hint.id = "empty-hint";
-  hint.textContent = t("chat.empty");
+  fillEmptyHint(hint);
   messagesEl.appendChild(hint);
 }
 
@@ -8154,6 +8217,9 @@ function retranslate() {
   setSending(busy);
   applyChatWidth(chatWidthSetting);
   renderModelLabel();
+  updateTabTitle();
+  const emptyHint = $("#empty-hint");
+  if (emptyHint) fillEmptyHint(emptyHint);
   loadSessions();
   loadPinnedState();
   if (currentSession && !busy) {
@@ -8179,6 +8245,8 @@ function retranslate() {
 
 I18N.onChange(retranslate);
 
+const initialEmptyHint = $("#empty-hint");
+if (initialEmptyHint) fillEmptyHint(initialEmptyHint);
 loadSessions();
 loadPinnedState();
 

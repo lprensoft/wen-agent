@@ -34,6 +34,7 @@
       "common.delete": "删除",
       "common.networkError": "无法连接服务，请确认服务仍在运行",
       "conn.offline": "连接已断开，正在重连…",
+      "app.titleUnread": "({n}) 未读 · Wen Agent",
 
       // ---- 侧栏与会话 ----
       "session.new": "＋ 新会话",
@@ -78,6 +79,13 @@
 
       // ---- 聊天区 ----
       "chat.empty": "新建或选择一个会话开始对话",
+      "chat.emptyTitle": "开始聊聊吧",
+      "chat.emptyDesc": "她有自己的生活和心情，可以直接开聊，也可以从下面挑一句。",
+      "chat.suggestion1": "你好，今天过得怎么样？",
+      "chat.suggestion2": "刚忙完，有点累，想和你说说话",
+      "chat.suggestion3": "跟我讲讲你今天都做了什么吧",
+      "chat.editPersona": "调整角色设定",
+      "chat.editPersonaTitle": "打开设置，修改角色设定",
       "chat.state.prefix": "此刻：",
       "chat.state.openTitle": "打开角色状态",
       "chat.dayEntry": "她的一天",
@@ -524,6 +532,7 @@
       "common.delete": "Delete",
       "common.networkError": "Can't reach the service. Make sure it's still running.",
       "conn.offline": "Connection lost. Reconnecting…",
+      "app.titleUnread": "({n}) unread · Wen Agent",
 
       // ---- 侧栏与会话 ----
       "session.new": "＋ New chat",
@@ -568,6 +577,13 @@
 
       // ---- 聊天区 ----
       "chat.empty": "Start a new chat, or pick one from the list",
+      "chat.emptyTitle": "Say hello",
+      "chat.emptyDesc": "She has a life and moods of her own. Start talking, or pick a line below.",
+      "chat.suggestion1": "Hi, how's your day going?",
+      "chat.suggestion2": "Just got off work — a bit tired and want to talk",
+      "chat.suggestion3": "Tell me what you've been up to today",
+      "chat.editPersona": "Edit character settings",
+      "chat.editPersonaTitle": "Open settings to edit the character",
       "chat.state.prefix": "Now: ",
       "chat.state.openTitle": "Open character state",
       "chat.dayEntry": "Her day",

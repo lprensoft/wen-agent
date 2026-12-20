@@ -389,8 +389,62 @@ body {
 
 .empty-hint {
   margin: auto;
+  max-width: 540px;
+  padding: 16px;
   color: var(--text-dim);
   font-size: 14px;
+  text-align: center;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 10px;
+}
+
+.empty-title {
+  color: var(--text);
+  font-size: 16px;
+  font-weight: 600;
+}
+
+.empty-desc {
+  font-size: 13px;
+  line-height: 1.6;
+}
+
+.empty-suggestions {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 8px;
+  margin-top: 4px;
+}
+
+.empty-suggestion {
+  border: 1px solid var(--border);
+  background: var(--panel);
+  color: var(--text);
+  border-radius: 999px;
+  padding: 7px 12px;
+  font: inherit;
+  font-size: 13px;
+  line-height: 1.4;
+  cursor: pointer;
+}
+
+.empty-suggestion:hover {
+  border-color: var(--accent);
+  color: var(--accent);
+}
+
+.empty-suggestion:focus-visible,
+.empty-persona-btn:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+
+.empty-persona-btn {
+  margin-top: 2px;
+  font-size: 12.5px;
 }
 
 .msg { display: flex; flex-direction: column; max-width: 85%; }
