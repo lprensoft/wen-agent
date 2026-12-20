@@ -9,6 +9,92 @@ updates are not recorded here; they live in the commit history. Each release wri
 all Chinese sections first, then all English sections; earlier releases are Chinese
 only and are not being backfilled.
 
+## [v1.9.0] - 2026-12-21
+
+### 新增
+
+- 设置页的插件列表支持按名称搜索
+- 插件列表可按已启用、已停用与有问题筛选
+- 插件初始化失败时，插件栏目会显示失败数量
+- 关闭有未保存改动的插件配置前会先确认
+- 聊天页顶部新增「她的一天」入口
+- 「她的一天」显示以选中日期为中心的七天，并标出有记录的日子
+- 「她的一天」可按来源筛选当天记录，并显示当天总条数与当前条数
+- 连接断开时，页面会提示正在重连
+- 无法连接服务时会提示检查服务是否仍在运行
+- 会话列表或会话内容加载失败时会显示原因
+- 删除会话、修改插件或插件操作失败时会以轻提示说明原因
+- 弹窗打开后焦点留在弹窗内，Tab 键只在弹窗内循环
+- 关闭弹窗或图片查看器后，焦点回到打开它的控件
+- 图标按钮带有屏幕阅读器可读的名称
+- 开启系统的「减少动态效果」后，页面定位直接跳到目标位置
+- 空会话引导提供三个建议开场白与调整角色设定的入口
+- 点击建议开场白会填入输入框并直接发送
+- 浏览器标签页标题会显示未读会话数
+- 当前正在查看与已归档的会话不计入标签页未读数
+
+### 修复
+
+- 发送或压缩期间到达的后台消息会在结束后补显示出来
+- 补同步重绘后会保留重试入口与调试提示词块
+- 会话错误提示与压缩失败提示在切换会话或历史重绘后仍会保留
+- 同时出现的多条会话提示会全部显示，不会互相覆盖
+- 手动压缩失败的提示会与其他会话提示保持正确顺序
+- 未落盘就失败的重试会重新显示原消息气泡
+- 清空草稿后，空会话会重新显示空态提示
+- 流式回复中的图片在后续内容到达时保持显示，不会重复或丢失
+- 流式回复中的图片与思考块、工具块按正确顺序排列
+- 同一条会话提示重复到达时只显示一次
+- 调试提示词块在重复文本的消息间仍对应正确的用户消息
+- 插件配置正在保存时不能再次打开同一插件配置
+- 上翻查看历史时，新到的确认请求不会抢占当前滚动位置
+- 等待确认时小幅上翻会停止跟随到底部
+- 点击「回到最新」会重新显示等待确认的卡片并恢复跟随底部
+- 确认卡片会避开悬浮输入框，内容很高时操作按钮仍完整可见
+
+---
+
+### Added
+
+- Plugin list in Settings can be searched by name
+- Plugins can be filtered as all, enabled, disabled or with problems
+- The Plugins tab shows how many plugins failed to start
+- Closing a plugin configuration with unsaved changes asks first
+- A "Her day" button sits at the top of the chat
+- "Her day" shows seven days around the selected date and marks days with records
+- "Her day" filters the day's entries by source and shows the total and shown counts
+- The page says it is reconnecting when the connection drops
+- An unreachable service asks you to check that it is still running
+- Loading the chat list or a chat shows the reason on failure
+- Deleting a chat or changing a plugin reports failures in a toast
+- Focus stays inside an open dialog and Tab cycles within it
+- Closing a dialog or the image viewer returns focus to the control that opened it
+- Icon buttons carry names readable by screen readers
+- With reduced motion enabled, page scrolling jumps directly to the target
+- The empty chat offers three suggested openers and a shortcut to character settings
+- Clicking a suggested opener fills the input and sends it right away
+- The browser tab title shows the number of unread chats
+- The chat you are viewing and archived chats are not counted in the tab title
+
+### Fixed
+
+- Background messages that arrive during sending or compaction appear once the turn ends
+- The resync redraw keeps the retry entry and debug prompt blocks
+- Chat notices and compaction failure notices survive chat switches and history redraws
+- Multiple chat notices all show instead of replacing one another
+- A manual compaction failure appears in the right order among other chat notices
+- A retry that failed before the message was stored shows the original message bubble again
+- The empty chat hint comes back after the draft is cleared
+- Images in a streaming reply stay visible as later content arrives, without duplicates or gaps
+- Images in a streaming reply keep their correct order with thinking and tool blocks
+- A repeated chat notice is shown only once
+- Debug prompt blocks stay attached to the right user message across messages with identical text
+- A plugin configuration cannot be reopened while it is still saving
+- A new confirmation request keeps the current scroll position while you are reading older messages
+- A small scroll up while waiting for confirmation stops following the bottom
+- Going back to the latest message shows the pending confirmation card and resumes following
+- The confirmation card stays clear of the floating input box and keeps its action buttons visible even when very tall
+
 ## [v1.8.0] - 2026-12-19
 
 ### 新增
