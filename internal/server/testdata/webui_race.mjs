@@ -6572,7 +6572,7 @@ test("空态建议开场白：等待附件异步读取后再复查，不把刚�
   assert.equal(state.sendCalls, 0, "文件读完后不得与建议一起发送");
   assert.equal(state.focusCount, 2, "有文件时把焦点交回输入框");
 
-  // 等待附件读取期间用户输入了草稿：读取完成后不得覆盖草稿。
+  // 等待附件读取期间用户输入了草稿：读取没有产生有效附件，只有草稿复查能拦住发送。
   state.pendingFiles = [];
   state.inputEl.value = "";
   const draftReaderIndex = state.pendingReaders.length;
@@ -6580,13 +6580,14 @@ test("空态建议开场白：等待附件异步读取后再复查，不把刚�
   suggestions[2].click();
   await flush();
   state.inputEl.value = "等待期间写的草稿";
-  state.pendingReaders[draftReaderIndex].result = "data:image/png;base64,AAAA";
+  state.pendingReaders[draftReaderIndex].result = "invalid-without-comma";
   state.pendingReaders[draftReaderIndex].onload();
   await flush();
+  assert.equal(state.pendingImages.length, 0, "读取结果无效时不会进入待发送列表");
   assert.equal(state.inputEl.value, "等待期间写的草稿", "等待期间输入的草稿不得被建议覆盖");
   assert.equal(state.sendCalls, 0, "有草稿时不得发送建议");
 
-  // 等待附件读取期间会话发生变化：不得把建议发到别的会话。
+  // 等待附件读取期间会话发生变化：读取没有产生有效附件，只有会话复查能拦住发送。
   state.pendingImages = [];
   state.inputEl.value = "";
   state.currentSession = "s1";
@@ -6596,9 +6597,10 @@ test("空态建议开场白：等待附件异步读取后再复查，不把刚�
   await flush();
   state.currentSession = "s2";
   state.sessionEpoch += 1;
-  state.pendingReaders[sessionReaderIndex].result = "data:image/png;base64,AAAA";
+  state.pendingReaders[sessionReaderIndex].result = "invalid-without-comma";
   state.pendingReaders[sessionReaderIndex].onload();
   await flush();
+  assert.equal(state.pendingImages.length, 0, "读取结果无效时不会进入待发送列表");
   assert.equal(state.inputEl.value, "", "等待期间切换会话后不得填入建议");
   assert.equal(state.sendCalls, 0, "等待期间切换会话后不得发送");
 
