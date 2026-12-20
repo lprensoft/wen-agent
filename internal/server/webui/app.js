@@ -178,13 +178,15 @@ function topModalOverlay() {
 document.addEventListener("keydown", (e) => {
   if (e.key !== "Tab") return;
   const overlay = topModalOverlay();
-  if (!overlay) return;
-  const root = overlay.querySelector(".modal") || overlay;
+  const view = $("#settings-view");
+  const settingsOpen = !!view && !view.classList.contains("hidden");
+  const root = overlay ? (overlay.querySelector(".modal") || overlay) : (settingsOpen ? view : null);
+  if (!root) return;
   const items = focusableIn(root);
   if (!items.length) {
-    if (!overlay.hasAttribute("tabindex")) overlay.setAttribute("tabindex", "-1");
+    if (!root.hasAttribute("tabindex")) root.setAttribute("tabindex", "-1");
     e.preventDefault();
-    overlay.focus({ preventScroll: true });
+    root.focus({ preventScroll: true });
     return;
   }
   const active = document.activeElement;
@@ -197,6 +199,26 @@ document.addEventListener("keydown", (e) => {
   } else if (idx === -1 || idx === items.length - 1) {
     e.preventDefault();
     items[0].focus();
+  }
+});
+
+// 设置页可见时不让焦点跑进被遮住的 .app：inert 已挡住支持的浏览器，
+// 这里兜住不支持 inert 的情况；盖在设置页上的弹窗不在 .app 里，要放行。
+document.addEventListener("focusin", (e) => {
+  const view = $("#settings-view");
+  if (!view || view.classList.contains("hidden")) return;
+  const target = e.target;
+  if (!(target instanceof Element)) return;
+  if (view.contains(target)) return;
+  const modal = target.closest(".modal-overlay");
+  if (modal && !modal.classList.contains("hidden")) return;
+  const overlay = topModalOverlay();
+  if (overlay && overlay.contains(target)) return;
+  const back = $("#btn-settings-back");
+  if (canFocusTarget(back)) back.focus({ preventScroll: true });
+  else {
+    view.setAttribute("tabindex", "-1");
+    view.focus({ preventScroll: true });
   }
 });
 
@@ -232,8 +254,12 @@ let imageReadPromise = Promise.resolve();
 let fileReadPromise = Promise.resolve();
 let sending = false;
 
-let currentSession = null; // 当前 session id
+let currentSession = null; // 已成功加载并显示在屏幕上的 session id，也是发送目标
 let currentDomain = ""; // 当前会话最后一条消息所属的可见域，供角色状态页折叠其它人格
+// 正在请求的会话与请求序号：只有最新一次 selectSession 能提交，加载成功前
+// currentSession/currentDomain 保持不变，避免屏幕是 A 而发送目标变成 B。
+let pendingSelectId = null;
+let sessionSelectSeq = 0;
 let busy = false;          // 正在等待回复
 let chatAbort = null;      // 进行中对话的中断控制器，非 null 表示可停止
 
@@ -969,12 +995,8 @@ async function deleteSessionMeta(id) {
     showToast(t("session.deleteFailed", { msg: errText(err) }), "error");
     return;
   }
-  if (currentSession === id) {
-    currentSession = null;
-    currentDomain = "";
-    clearMessages();
-    loadPinnedState();
-  }
+  if (currentSession === id) clearCommittedSession();
+  invalidatePendingSelect(id);
   forgetRead(id);
   sessionTitles.delete(id);
   forgetDeletedSession(id);
@@ -1013,12 +1035,8 @@ async function cleanupBackgroundSessions() {
   const deleted = Array.isArray(result.deleted) ? result.deleted : [];
   const failed = Number(result.failed) || 0;
   for (const id of deleted) {
-    if (currentSession === id) {
-      currentSession = null;
-      currentDomain = "";
-      clearMessages();
-      loadPinnedState();
-    }
+    if (currentSession === id) clearCommittedSession();
+    invalidatePendingSelect(id);
     forgetRead(id);
     sessionTitles.delete(id);
     forgetDeletedSession(id);
@@ -1237,14 +1255,38 @@ function syncSessionActiveItem() {
   }
 }
 
+// invalidatePendingSelect 作废正在途中的 selectSession（可只针对某个 id）：
+// 新会话创建、删除会话等权威状态变更后，旧请求不能再把界面提交回去。
+function invalidatePendingSelect(matchId) {
+  if (matchId === undefined || pendingSelectId === matchId) {
+    sessionSelectSeq++;
+    pendingSelectId = null;
+  }
+}
+
+// clearCommittedSession 清空已提交会话的界面与发送目标；
+// 只影响当前真正显示的会话，不打断另一个正在请求的会话。
+function clearCommittedSession() {
+  currentSession = null;
+  currentDomain = "";
+  clearMessages();
+  loadPinnedState();
+  syncSessionActiveItem();
+}
+
 async function newSession() {
+  // 创建期间先作废在途的会话切换：新会话提交前不让旧请求先上屏。
+  invalidatePendingSelect();
   const res = await fetch("/api/sessions", { method: "POST" });
   const meta = await res.json();
+  // 新会话是明确的最新选择：再作废创建期间新起的切换请求。
+  invalidatePendingSelect();
   currentSession = meta.id;
   currentDomain = "";
   clearMessages();
   loadPinnedState();
   renderedFp = historyFp([]);
+  syncSessionActiveItem();
   await loadSessions();
   inputEl.focus();
   return meta.id;
@@ -1252,70 +1294,78 @@ async function newSession() {
 
 // internal=true 用于停止生成、压缩完成后的收尾重载：那是当前发送流程的一部分，
 // 不能被「发送中禁止切换」挡住。
+//
+// currentSession 只表示「已成功加载并显示在屏幕上、也是发送目标」的会话；
+// 点击另一个会话只登记 pendingSelectId 与请求序号，加载成功才一次性提交。
+// 这样快速 A→B→C 时，旧响应与失败响应都不会把发送目标改成屏幕上看不到的会话。
 async function selectSession(id, internal = false) {
   if (!internal && (busy || sending)) return;
-  const prevSession = currentSession;
-  const prevDomain = currentDomain;
-  currentSession = id;
-  currentDomain = "";
-  let res;
+  const seq = ++sessionSelectSeq;
+  pendingSelectId = id;
   try {
-    res = await fetch(withLang("/api/sessions/" + encodeURIComponent(id)));
-  } catch (e) {
-    // 网络错误不能把当前会话清空：恢复原选中项，界面保持可用并给出提示。
-    if (currentSession !== id) return;
-    currentSession = prevSession;
-    currentDomain = prevDomain;
-    syncSessionActiveItem();
-    showToast(t("session.openFailed", { msg: errText(e) }), "error");
-    return;
-  }
-  // 等待期间用户可能又点了别的会话：慢回来的旧响应直接丢掉，不能盖掉新选中
-  // 的会话，也不能让旧消息按新会话 id 去拼图片与文件地址。
-  if (currentSession !== id) return;
-  if (!res.ok) {
-    let detail = "HTTP " + res.status;
-    const err = await res.json().catch(() => ({}));
-    // 读错误体也是异步等待：期间用户可能已切到别的会话，旧请求不能再回滚状态。
-    if (currentSession !== id) return;
-    if (err && err.error) detail = err.error;
-    if (res.status === 404) {
-      // 会话确实不在了：按原有逻辑清空当前会话并刷新列表。
-      currentSession = null;
-      currentDomain = "";
+    let res;
+    try {
+      res = await fetch(withLang("/api/sessions/" + encodeURIComponent(id)));
+    } catch (e) {
+      if (seq !== sessionSelectSeq) return;
+      // 网络错误不能把当前会话清空：仍停留在屏幕上已显示的会话并给出提示。
       syncSessionActiveItem();
-      loadPinnedState();
-      await loadSessions();
-    } else {
-      // 其它请求失败（如 500）同样不把当前会话莫名清空。
-      currentSession = prevSession;
-      currentDomain = prevDomain;
+      showToast(t("session.openFailed", { msg: errText(e) }), "error");
+      return;
+    }
+    // 等待期间用户可能又点了别的会话：慢回来的旧响应直接丢掉，不能盖掉新选中
+    // 的会话，也不能让旧消息按新会话 id 去拼图片与文件地址。
+    if (seq !== sessionSelectSeq) return;
+    if (!res.ok) {
+      let detail = "HTTP " + res.status;
+      const err = await res.json().catch(() => ({}));
+      // 读错误体也是异步等待：期间用户可能已切到别的会话，旧请求不能再提交/提示。
+      if (seq !== sessionSelectSeq) return;
+      if (err && err.error) detail = err.error;
+      if (res.status === 404) {
+        if (currentSession === id) {
+          // 正在显示（或重载）的会话确实不在了：清空界面并刷新列表。
+          clearCommittedSession();
+        } else {
+          // 点开的另一条会话已不存在：保留当前显示的会话，只刷新列表并提示。
+          showToast(t("session.openFailed", { msg: detail }), "error");
+        }
+        syncSessionActiveItem();
+        await loadSessions();
+        return;
+      }
+      // 其它请求失败（如 500）同样不把当前显示的会话莫名清空。
       syncSessionActiveItem();
       showToast(t("session.openFailed", { msg: detail }), "error");
+      return;
     }
-    return;
-  }
-  let data;
-  try {
-    data = await res.json();
-  } catch (e) {
-    if (currentSession !== id) return;
-    currentSession = prevSession;
-    currentDomain = prevDomain;
+    let data;
+    try {
+      data = await res.json();
+    } catch (e) {
+      if (seq !== sessionSelectSeq) return;
+      syncSessionActiveItem();
+      showToast(t("session.openFailed", { msg: errText(e) }), "error");
+      return;
+    }
+    if (seq !== sessionSelectSeq) return;
+    // 加载成功才提交：会话 id、域、历史、已读与侧栏高亮一次对齐。
+    currentSession = id;
+    currentDomain = domainOf(data.messages);
+    pendingSelectId = null;
+    renderHistory(data.messages);
+    scrollBottom();
+    renderedFp = historyFp(data.messages);
+    if (chatVisible() && data.messages.length) {
+      markRead(id, readMarkOf(data));
+    }
     syncSessionActiveItem();
-    showToast(t("session.openFailed", { msg: errText(e) }), "error");
-    return;
+    loadSessions();
+    loadPinnedState();
+  } finally {
+    // 只清理属于本次最新请求的 pending；更新一次的选择已经接管的不要动。
+    if (seq === sessionSelectSeq && pendingSelectId === id) pendingSelectId = null;
   }
-  if (currentSession !== id) return;
-  currentDomain = domainOf(data.messages);
-  renderHistory(data.messages);
-  scrollBottom();
-  renderedFp = historyFp(data.messages);
-  if (chatVisible() && data.messages.length) {
-    markRead(id, readMarkOf(data));
-  }
-  loadSessions();
-  loadPinnedState();
 }
 
 // ---------- 当前会话的后台同步 ----------
@@ -2265,6 +2315,9 @@ chatDropArea.addEventListener("drop", (e) => {
 async function runSend(targetSession, retry = null, waitPending = false) {
   if (sending) return;
   sending = true;
+  // 发送目标已固定为当前屏幕上已提交的会话：作废在途会话切换，
+  // 避免本轮进行中迟到的切换把界面换成另一个会话。
+  invalidatePendingSelect();
   activeSendSession = targetSession || (retry && retry.sessionId) || "";
   try {
     if (waitPending) {
@@ -2797,15 +2850,41 @@ async function runCompact() {
 
 const settingsView = $("#settings-view");
 const settingsPluginsEl = $("#settings-plugins");
+const appRoot = $(".app");
+// settingsReturnFocus 记下实际打开设置页的元素（齿轮、她的一天、此刻…），关闭时还给它。
+let settingsReturnFocus = null;
+
+// setAppInert 在设置页盖住聊天界面时把底层 .app 移出 Tab 顺序与辅助技术；
+// 关闭时恢复。不支持 inert 的浏览器由上面的 focusin/Tab 边界兜底。
+function setAppInert(on) {
+  if (!appRoot) return;
+  if (on) {
+    appRoot.setAttribute("inert", "");
+    appRoot.setAttribute("aria-hidden", "true");
+    appRoot.inert = true;
+  } else {
+    appRoot.removeAttribute("inert");
+    appRoot.removeAttribute("aria-hidden");
+    appRoot.inert = false;
+  }
+}
 
 async function openSettings() {
   const wasHidden = settingsView.classList.contains("hidden");
+  if (wasHidden) {
+    const active = document.activeElement;
+    settingsReturnFocus = active && active !== document.body && !settingsView.contains(active) ? active : null;
+  }
   settingsView.classList.remove("hidden");
   if (wasHidden) {
     const backBtn = $("#btn-settings-back");
-    if (backBtn) backBtn.focus({ preventScroll: true });
+    if (canFocusTarget(backBtn)) backBtn.focus({ preventScroll: true });
+    else {
+      settingsView.setAttribute("tabindex", "-1");
+      settingsView.focus({ preventScroll: true });
+    }
   }
-  settingsPluginsEl.textContent = t("common.loading");
+  setAppInert(true);
   loadModels();
   loadEmbedding();
   // 关闭设置不会重置当前栏目：再次打开时若还停在角色状态，要重新取快照，
@@ -2820,6 +2899,9 @@ async function openSettings() {
 
 async function loadSettingsPlugins() {
   const seq = ++pluginsLoadSeq;
+  // 刷新期间展示加载态：旧缓存里的卡片不能继续被搜索/筛选重新画出来并打开配置。
+  pluginsLoading = true;
+  renderSettingsPluginsView();
   try {
     const res = await fetch(withLang("/api/plugins"));
     if (!res.ok) {
@@ -2829,11 +2911,11 @@ async function loadSettingsPlugins() {
     const list = await res.json();
     if (!Array.isArray(list)) throw new Error(t("common.unknownError"));
     if (seq !== pluginsLoadSeq) return;
-    pluginsLoadError = "";
     renderSettingsPlugins(list);
   } catch (e) {
     if (seq !== pluginsLoadSeq) return;
     // 保留上一次成功拿到的清单：失败只在视图上显示错误，成功重试后再恢复。
+    pluginsLoading = false;
     pluginsLoadError = errText(e);
     renderSettingsPluginsView();
   }
@@ -3439,7 +3521,13 @@ let lastDaySnap = null;
 // 只对这七天并行请求，不逐日扫整月。
 const DAY_DOT_TTL = 60000;
 const dayDotCache = new Map(); // key -> { has, at }
-const dayDotsPending = new Set(); // 正在请求中的缓存键，避免同一天重复发请求
+// dayDotsPending 记 key -> 本次请求的令牌：收尾时按令牌比较，旧请求不会删掉新一轮的 pending。
+const dayDotsPending = new Map();
+// dayDotVersions 按缓存键递增：主列表成功写入或其它结果落地都会抬高版本，
+// 在途的旧响应发现版本变了就丢弃，不能用迟到结果盖掉更新的打点。
+const dayDotVersions = new Map();
+// dayDotEpoch 在整份缓存作废（手动刷新、切换语言）时递增，使全部在途请求失效。
+let dayDotEpoch = 0;
 let dayWeekKey = "";
 let dayWeekSeq = 0;
 
@@ -3507,7 +3595,18 @@ function dayCacheGet(date) {
 }
 
 function dayCacheSet(date, has) {
-  dayDotCache.set(dayCacheKey(date), { has: !!has, at: Date.now() });
+  const key = dayCacheKey(date);
+  dayDotVersions.set(key, (dayDotVersions.get(key) || 0) + 1);
+  dayDotCache.set(key, { has: !!has, at: Date.now() });
+}
+
+// clearDayDotCache 作废整份打点缓存：递增代际并清空 pending 表，
+// 让手动刷新/切换语言之前发出的请求全部失效，同时不影响随后发起的新请求。
+function clearDayDotCache() {
+  dayDotEpoch++;
+  dayDotCache.clear();
+  dayDotVersions.clear();
+  dayDotsPending.clear();
 }
 
 function setDayWeekDot(date, has) {
@@ -3543,12 +3642,20 @@ function fetchDayWeekDots(dates, seq) {
     const ck = dayCacheKey(ds);
     if (dayCacheGet(ds) !== null) continue;
     if (dayDotsPending.has(ck)) continue;
-    dayDotsPending.add(ck);
+    const token = {};
+    const epoch = dayDotEpoch;
+    const version = dayDotVersions.get(ck) || 0;
+    dayDotsPending.set(ck, token);
     jobs.push((async () => {
       try {
         const res = await fetch(withLang("/api/day?date=" + encodeURIComponent(ds)));
         if (!res.ok) return;
         const snap = await res.json();
+        // 落地前核验：缓存被清（手动刷新/切语言）、语言变了、或这一天已被更新的
+        // 结果写过，都丢弃这份迟到响应，只清理自己的 pending 标记。
+        if (epoch !== dayDotEpoch) return;
+        if (ck !== dayCacheKey(ds)) return;
+        if ((dayDotVersions.get(ck) || 0) !== version) return;
         const has = !!(snap && Array.isArray(snap.events) && snap.events.length > 0);
         dayCacheSet(ds, has);
         // 序号拦住旧一周去动新周历；点按日期定位，这一天若仍在新一周里就补上
@@ -3559,7 +3666,7 @@ function fetchDayWeekDots(dates, seq) {
       } catch {
         // 打点只是辅助信息：失败不显示点，也不打扰主列表
       } finally {
-        dayDotsPending.delete(ck);
+        if (dayDotsPending.get(ck) === token) dayDotsPending.delete(ck);
       }
     })());
   }
@@ -4055,7 +4162,7 @@ if (btnDayToday) {
 if (btnDayRefresh) {
   btnDayRefresh.addEventListener("click", () => {
     // 手动刷新连打点缓存一起作废，立即重新取这一周有没有记录。
-    dayDotCache.clear();
+    clearDayDotCache();
     dayWeekKey = "";
     loadSelectedDay();
   });
@@ -4144,8 +4251,20 @@ function closeSettings() {
   // 关闭后马上重新打开也一样，旧跳转的序号已经不在了。
   stateJumpSeq++;
   settingsView.classList.add("hidden");
-  const gear = $("#btn-settings");
-  if (gear) gear.focus({ preventScroll: true });
+  setAppInert(false);
+  // 回到实际打开入口（齿轮、她的一天、此刻…）；入口已消失时退到齿轮再退输入框。
+  const opener = settingsReturnFocus;
+  settingsReturnFocus = null;
+  let target = canFocusTarget(opener) ? opener : null;
+  if (!target) {
+    const gear = $("#btn-settings");
+    if (canFocusTarget(gear)) target = gear;
+  }
+  if (!target) {
+    const input = $("#input");
+    if (canFocusTarget(input)) target = input;
+  }
+  if (target) target.focus({ preventScroll: true });
   // 设置页里也能改当前模型，回到聊天界面时把工具条上的显示对齐
   loadModelSwitcher();
   // 被盖住期间到达的内容还没画出来，也就不该算已读：回聊天时先同步再刷列表。
@@ -4164,6 +4283,7 @@ const pluginFilterEl = $("#plugin-filter");
 const pluginBadgeEl = $("#plugins-badge");
 let pluginsCache = [];
 let pluginsLoaded = false;
+let pluginsLoading = false; // 加载/刷新中：此时只显示加载态，不展示旧的可操作卡片
 let pluginsLoadError = ""; // 最近一次加载失败的原因：视图优先显示它，不清空缓存
 let pluginsLoadSeq = 0;
 let pluginQuery = "";
@@ -4222,6 +4342,10 @@ function syncPluginFilterButtons() {
 // 未声明分组的插件（如外源插件）由后端归入「其他」，自然落在最后。
 // 搜索/筛选状态放在模块变量里，切换插件开关或保存配置后重渲染不会丢失。
 function renderSettingsPlugins(list) {
+  // 这是权威的最新清单（加载成功、开关或保存后的响应）：作废在途的旧列表请求，
+  // 并结束加载态，避免开关/保存重渲染后卡在「加载中」。
+  pluginsLoadSeq++;
+  pluginsLoading = false;
   pluginsLoadError = "";
   pluginsCache = Array.isArray(list) ? list : [];
   pluginsLoaded = true;
@@ -4230,6 +4354,11 @@ function renderSettingsPlugins(list) {
 }
 
 function renderSettingsPluginsView() {
+  // 加载中只显示加载态：重新打开设置或刷新期间，搜索/筛选不能把旧缓存卡片画回来。
+  if (pluginsLoading) {
+    settingsPluginsEl.textContent = t("common.loading");
+    return;
+  }
   // 加载失败时搜索/筛选不能拿旧缓存把错误文案盖回去。
   if (pluginsLoadError) {
     settingsPluginsEl.textContent = t("settings.plugins.loadFailed", { msg: pluginsLoadError });
@@ -6644,7 +6773,7 @@ $("#btn-new").addEventListener("click", () => {
 // 不整页刷新，是因为那会丢掉输入框里没发出去的内容与消息区的滚动位置——而语言是
 // 装完调一次的设置，为它清空正在写的一段话不值当。
 function retranslate() {
-  dayDotCache.clear(); // 打点缓存按语言分开，切换语言后旧语言的缓存一并丢掉
+  clearDayDotCache(); // 打点缓存按语言分开，切换语言后旧语言的缓存与在途请求一并作废
   markLangSeg();
   markNotifySeg();
   setSending(busy);
