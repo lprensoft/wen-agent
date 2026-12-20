@@ -4507,6 +4507,438 @@ test("P3 普通轮询重绘（refreshFp 被代际作废）仍保留本轮提示�
   assertPromptAfterUser(state.messagesEl, "hi", [promptNode], "reply");
 });
 
+test("P2 真实 i18n 文案下工具标签带尾随空格仍一致，参数或结果差异仍判不一致", async () => {
+  const labelSets = [
+    {
+      "block.tool": "🔧 调用工具",
+      "block.toolArgs": "参数: ",
+      "block.toolResult": "结果: ",
+      "block.toolRunning": "执行中…",
+    },
+    {
+      "block.tool": "🔧 Tool call",
+      "block.toolArgs": "Arguments: ",
+      "block.toolResult": "Result: ",
+      "block.toolRunning": "Running…",
+    },
+  ];
+  for (const labels of labelSets) {
+    const { state, calls, run } = await makeComboCtx();
+    state.currentSession = "s1";
+    state.sessionEpoch = 2;
+    state.currentDomain = "old-domain";
+    state.renderedFp = "2|t2";
+    state.t = (k, p) => {
+      const base = labels[k] !== undefined ? labels[k] : k;
+      return p ? base + ":" + JSON.stringify(p) : base;
+    };
+    const msgs = [
+      { role: "user", content: "查一下", ts: "t1" },
+      {
+        role: "assistant",
+        content: "我来查",
+        tool_calls: [{ id: "c1", name: "read_file", arguments: "{\"path\":\"a.txt\"}" }],
+        ts: "t2",
+      },
+      { role: "tool", tool_call_id: "c1", content: "内容\n第二行", ts: "t3" },
+      { role: "assistant", content: "好了", ts: "t4" },
+    ];
+    run(`renderHistory(${JSON.stringify(msgs)})`);
+    assert.equal(run(`historyMatchesDom(${JSON.stringify(msgs)})`), true, "带尾随空格的标签必须与归一化后的 DOM 标签匹配");
+    const refresh = run("refreshFp()");
+    assert.equal(calls.length, 1);
+    calls[0].deferred.resolve(okJson({ messages: msgs, updated_at: "read-4" }));
+    await refresh;
+    assert.equal(calls.length, 1, "含工具块的会话一致时不得触发整区强制重画");
+    assert.equal(state.markReadCalls.length, 1);
+    assert.equal(state.markReadCalls[0].mark, "read-4");
+    assert.equal(state.renderedFp, "4|t4");
+    assert.equal(state.redrawPending, false);
+
+    const argsChanged = JSON.parse(JSON.stringify(msgs));
+    argsChanged[1].tool_calls[0].arguments = "{\"path\":\"b.txt\"}";
+    assert.equal(run(`historyMatchesDom(${JSON.stringify(argsChanged)})`), false, "工具参数不同必须判不一致");
+    const nameChanged = JSON.parse(JSON.stringify(msgs));
+    nameChanged[1].tool_calls[0].name = "write_file";
+    assert.equal(run(`historyMatchesDom(${JSON.stringify(nameChanged)})`), false, "工具名不同必须判不一致");
+    const resultChanged = JSON.parse(JSON.stringify(msgs));
+    resultChanged[2].content = "另一结果";
+    assert.equal(run(`historyMatchesDom(${JSON.stringify(resultChanged)})`), false, "工具结果不同必须判不一致");
+
+    const running = msgs.slice(0, 2);
+    run(`renderHistory(${JSON.stringify(running)})`);
+    assert.equal(run(`historyMatchesDom(${JSON.stringify(running)})`), true, "运行中的工具块必须与无结果的历史调用匹配");
+  }
+});
+
+test("P3 同一 assistant 多工具调用中 media 后还有 tool_start 不得提前落图片气泡，收尾轻量校准", async () => {
+  const { state, calls, run } = await makeComboCtx();
+  state.currentSession = "s1";
+  state.sessionEpoch = 2;
+  state.renderedFp = "0|";
+  run("renderHistory([])");
+  const clearsBefore = state.clearCount;
+  state.inputEl.value = "发图";
+  state.sseQueue.push([
+    { type: "delta", content: "先看图" },
+    { type: "tool_start", tool_call_id: "t1", tool_name: "media_send", tool_args: {} },
+    { type: "media", media: [{ name: "a.png" }] },
+    { type: "tool_result", tool_call_id: "t1", tool_result: "sent-t1" },
+    { type: "tool_start", tool_call_id: "t2", tool_name: "read_file", tool_args: { path: "x" } },
+    { type: "tool_result", tool_call_id: "t2", tool_result: "ok-t2" },
+    { type: "delta", content: "给你了" },
+    { type: "done" },
+  ]);
+  const sendP = run('sendMessageNow("s1")');
+  assert.equal(calls.length, 1);
+  calls[0].deferred.resolve(okJson({ messages: [] }));
+  await until(() => calls.length >= 2);
+  assert.equal(calls[1].url, "/api/sessions/s1", "发送收尾走 refreshFp");
+  await sendP;
+  await flush();
+  const history = [
+    { role: "user", content: "发图", ts: "t1" },
+    {
+      role: "assistant",
+      content: "先看图",
+      tool_calls: [
+        { id: "t1", name: "media_send", arguments: "{}" },
+        { id: "t2", name: "read_file", arguments: "{\"path\":\"x\"}" },
+      ],
+      ts: "t2",
+    },
+    { role: "tool", tool_call_id: "t1", content: "sent-t1", ts: "t2a" },
+    { role: "tool", tool_call_id: "t2", content: "ok-t2", ts: "t2b" },
+    { role: "assistant", content: "给你了", media: [{ name: "a.png" }], ts: "t3" },
+  ];
+  calls[1].deferred.resolve(okJson({ messages: history, updated_at: "read-3" }));
+  await until(() => state.renderedFp === "5|t3");
+  assert.equal(calls.length, 2, "media 后还有 tool_start 仍应轻量校准，不追加强制同步");
+  assert.equal(state.clearCount, clearsBefore, "不得因过早落图片气泡触发整区重画");
+  assert.equal(state.redrawPending, false);
+  assert.equal(state.markReadCalls.length, 1);
+  assert.equal(state.markReadCalls[0].mark, "read-3");
+  const assistants = state.messagesEl.querySelectorAll(".msg.assistant");
+  const tools = state.messagesEl.querySelectorAll(".tool-block");
+  assert.equal(assistants.length, 2, "图片不得单独占一个助手气泡插在工具调用之间");
+  assert.equal(tools.length, 2);
+  const kids = state.messagesEl.children;
+  const iA = kids.indexOf(assistants[0]);
+  const iT1 = kids.indexOf(tools[0]);
+  const iT2 = kids.indexOf(tools[1]);
+  const iB = kids.indexOf(assistants[1]);
+  assert.equal(iA < iT1 && iT1 < iT2 && iT2 < iB, true, "顺序必须为 助手A → 工具t1 → 工具t2 → 助手B");
+  assert.equal(assistants[0].querySelectorAll(".chat-image").length, 0);
+  assert.equal(assistants[1].querySelectorAll(".chat-image").length, 1, "图片应归并到下一条含正文的助手气泡");
+  assert.equal(assistants[1].querySelector(".bubble")._rawText, "给你了");
+});
+
+test("P3 media 实际属于仅工具调用的中间 assistant 时收尾只收敛重画一次并对齐历史", async () => {
+  const { state, calls, run } = await makeComboCtx();
+  state.currentSession = "s1";
+  state.sessionEpoch = 2;
+  state.renderedFp = "0|";
+  run("renderHistory([])");
+  const clearsBefore = state.clearCount;
+  state.inputEl.value = "查一下";
+  state.sseQueue.push([
+    { type: "delta", content: "先查" },
+    { type: "tool_start", tool_call_id: "t1", tool_name: "media_send", tool_args: {} },
+    { type: "media", media: [{ name: "a.png" }] },
+    { type: "tool_result", tool_call_id: "t1", tool_result: "sent-t1" },
+    { type: "tool_start", tool_call_id: "t2", tool_name: "read_file", tool_args: {} },
+    { type: "tool_result", tool_call_id: "t2", tool_result: "ok-t2" },
+    { type: "delta", content: "都好了" },
+    { type: "done" },
+  ]);
+  const sendP = run('sendMessageNow("s1")');
+  assert.equal(calls.length, 1);
+  calls[0].deferred.resolve(okJson({ messages: [] }));
+  await until(() => calls.length >= 2);
+  assert.equal(calls[1].url, "/api/sessions/s1", "发送收尾先走 refreshFp");
+  await sendP;
+  await flush();
+  const history = [
+    { role: "user", content: "查一下", ts: "t1" },
+    {
+      role: "assistant",
+      content: "先查",
+      tool_calls: [{ id: "t1", name: "media_send", arguments: "{}" }],
+      ts: "t2",
+    },
+    { role: "tool", tool_call_id: "t1", content: "sent-t1", ts: "t2a" },
+    {
+      role: "assistant",
+      content: "",
+      media: [{ name: "a.png" }],
+      tool_calls: [{ id: "t2", name: "read_file", arguments: "{}" }],
+      ts: "t3",
+    },
+    { role: "tool", tool_call_id: "t2", content: "ok-t2", ts: "t3a" },
+    { role: "assistant", content: "都好了", ts: "t4" },
+  ];
+  calls[1].deferred.resolve(okJson({ messages: history, updated_at: "read-3" }));
+  await flush();
+  assert.equal(calls.length, 3, "媒体归属与流式位置不同时必须触发一次收敛重画");
+  assert.equal(state.clearCount, clearsBefore, "响应返回前不得先重画");
+  assert.equal(state.markReadCalls.length, 0, "未收敛前不得推进已读");
+  assert.equal(state.renderedFp, "");
+  assert.equal(state.redrawPending, true);
+
+  calls[2].deferred.resolve(okJson({ messages: history, updated_at: "read-3" }));
+  await until(() => state.renderedFp === "6|t4");
+  assert.equal(calls.length, 3, "收敛重画只发一次请求");
+  assert.equal(state.clearCount, clearsBefore + 1, "仅一次收敛整区重画");
+  assert.equal(state.redrawPending, false);
+  assert.equal(state.markReadCalls.length, 1);
+  assert.equal(state.markReadCalls[0].mark, "read-3");
+  assert.equal(run(`historyMatchesDom(${JSON.stringify(history)})`), true, "收敛后 DOM 必须与历史一致");
+  const assistants = state.messagesEl.querySelectorAll(".msg.assistant");
+  const tools = state.messagesEl.querySelectorAll(".tool-block");
+  assert.equal(assistants.length, 3);
+  assert.equal(tools.length, 2);
+  const kids = state.messagesEl.children;
+  const iA = kids.indexOf(assistants[0]);
+  const iT1 = kids.indexOf(tools[0]);
+  const iR2 = kids.indexOf(assistants[1]);
+  const iT2 = kids.indexOf(tools[1]);
+  const iB = kids.indexOf(assistants[2]);
+  assert.equal(iA < iT1 && iT1 < iR2 && iR2 < iT2 && iT2 < iB, true,
+    "最终顺序必须为 助手A → 工具t1 → 图片助手 → 工具t2 → 助手B");
+  assert.equal(assistants[1].querySelectorAll(".chat-image").length, 1);
+  assert.equal(assistants[1].querySelector(".bubble")._rawText, "");
+  assert.equal(assistants[2].querySelectorAll(".chat-image").length, 0);
+  assert.equal(assistants[2].querySelector(".bubble")._rawText, "都好了");
+});
+
+test("P3 流式连续多条 media 归并到同一条助手气泡，成功收尾轻量校准", async () => {
+  const { state, calls, run } = await makeComboCtx();
+  state.currentSession = "s1";
+  state.sessionEpoch = 2;
+  state.renderedFp = "0|";
+  run("renderHistory([])");
+  const clearsBefore = state.clearCount;
+  state.inputEl.value = "连发";
+  state.sseQueue.push([
+    { type: "delta", content: "先发" },
+    { type: "tool_start", tool_call_id: "t1", tool_name: "media_send", tool_args: {} },
+    { type: "media", media: [{ name: "a.png" }] },
+    { type: "media", media: [{ name: "b.png" }] },
+    { type: "tool_result", tool_call_id: "t1", tool_result: "sent" },
+    { type: "delta", content: "发完了" },
+    { type: "done" },
+  ]);
+  const sendP = run('sendMessageNow("s1")');
+  assert.equal(calls.length, 1);
+  calls[0].deferred.resolve(okJson({ messages: [] }));
+  await until(() => calls.length >= 2);
+  assert.equal(calls[1].url, "/api/sessions/s1", "发送收尾走 refreshFp");
+  const history = [
+    { role: "user", content: "连发", ts: "t1" },
+    {
+      role: "assistant",
+      content: "先发",
+      tool_calls: [{ id: "t1", name: "media_send", arguments: "{}" }],
+      ts: "t2",
+    },
+    { role: "tool", tool_call_id: "t1", content: "sent", ts: "t2a" },
+    {
+      role: "assistant",
+      content: "发完了",
+      media: [{ name: "a.png" }, { name: "b.png" }],
+      ts: "t3",
+    },
+  ];
+  calls[1].deferred.resolve(okJson({ messages: history, updated_at: "read-3" }));
+  await sendP;
+  await flush();
+  assert.equal(calls.length, 2, "多条 media 成功轮次不得追加强制同步");
+  assert.equal(state.clearCount, clearsBefore, "多条 media 成功轮次不得触发整区重画");
+  assert.equal(state.renderedFp, "4|t3");
+  assert.equal(state.markReadCalls.length, 1);
+  assert.equal(state.markReadCalls[0].mark, "read-3");
+  const assistants = state.messagesEl.querySelectorAll(".msg.assistant");
+  assert.equal(assistants.length, 2);
+  assert.equal(assistants[0].querySelectorAll(".chat-image").length, 0);
+  assert.equal(assistants[1].querySelectorAll(".chat-image").length, 2, "多条图片都必须归并在同一条助手气泡");
+  assert.equal(assistants[1].querySelector(".bubble")._rawText, "发完了");
+});
+
+test("P3 media 后直接 done 在收尾落出图片气泡并与历史对齐", async () => {
+  const { state, calls, run } = await makeComboCtx();
+  state.currentSession = "s1";
+  state.sessionEpoch = 2;
+  state.renderedFp = "0|";
+  run("renderHistory([])");
+  const clearsBefore = state.clearCount;
+  state.inputEl.value = "只发图";
+  state.sseQueue.push([
+    { type: "delta", content: "先发" },
+    { type: "tool_start", tool_call_id: "t1", tool_name: "media_send", tool_args: {} },
+    { type: "media", media: [{ name: "only.png" }] },
+    { type: "tool_result", tool_call_id: "t1", tool_result: "sent" },
+    { type: "done" },
+  ]);
+  const sendP = run('sendMessageNow("s1")');
+  assert.equal(calls.length, 1);
+  calls[0].deferred.resolve(okJson({ messages: [] }));
+  await until(() => calls.length >= 2);
+  assert.equal(calls[1].url, "/api/sessions/s1", "发送收尾走 refreshFp");
+  const history = [
+    { role: "user", content: "只发图", ts: "t1" },
+    {
+      role: "assistant",
+      content: "先发",
+      tool_calls: [{ id: "t1", name: "media_send", arguments: "{}" }],
+      ts: "t2",
+    },
+    { role: "tool", tool_call_id: "t1", content: "sent", ts: "t2a" },
+    { role: "assistant", content: "", media: [{ name: "only.png" }], ts: "t3" },
+  ];
+  calls[1].deferred.resolve(okJson({ messages: history, updated_at: "read-3" }));
+  await sendP;
+  await flush();
+  assert.equal(calls.length, 2, "media 后直接 done 不得追加强制同步");
+  assert.equal(state.clearCount, clearsBefore, "media 后直接 done 不得触发整区重画");
+  assert.equal(state.renderedFp, "4|t3");
+  assert.equal(state.markReadCalls.length, 1);
+  assert.equal(state.markReadCalls[0].mark, "read-3");
+  const assistants = state.messagesEl.querySelectorAll(".msg.assistant");
+  const tools = state.messagesEl.querySelectorAll(".tool-block");
+  assert.equal(assistants.length, 2, "done 收尾必须把暂存图片落成助手气泡");
+  assert.equal(tools.length, 1);
+  const kids = state.messagesEl.children;
+  assert.equal(kids.indexOf(assistants[0]) < kids.indexOf(tools[0])
+    && kids.indexOf(tools[0]) < kids.indexOf(assistants[1]), true, "图片气泡必须排在工具块之后");
+  assert.equal(assistants[1].querySelectorAll(".chat-image").length, 1);
+  assert.equal(assistants[1].querySelector(".bubble")._rawText, "");
+});
+
+test("P3 流式 media 后接 confirm_request 不丢图片，接可重试 error 不留幽灵图片", async () => {
+  // confirm_request / confirm_done 边界：暂存媒体保留到后续正文气泡。
+  {
+    const { state, calls, run } = await makeComboCtx();
+    state.currentSession = "s1";
+    state.sessionEpoch = 2;
+    state.renderedFp = "0|";
+    run("renderHistory([])");
+    const clearsBefore = state.clearCount;
+    state.inputEl.value = "确认后发";
+    state.sseQueue.push([
+      { type: "delta", content: "稍等" },
+      { type: "tool_start", tool_call_id: "t1", tool_name: "media_send", tool_args: {} },
+      { type: "media", media: [{ name: "c.png" }] },
+      { type: "confirm_request", id: "c1", title: "确认" },
+      { type: "confirm_done", id: "c1", approved: true },
+      { type: "tool_result", tool_call_id: "t1", tool_result: "sent" },
+      { type: "delta", content: "确认了" },
+      { type: "done" },
+    ]);
+    const sendP = run('sendMessageNow("s1")');
+    assert.equal(calls.length, 1);
+    calls[0].deferred.resolve(okJson({ messages: [] }));
+    await until(() => calls.length >= 2);
+    assert.equal(calls[1].url, "/api/sessions/s1", "发送收尾走 refreshFp");
+    const history = [
+      { role: "user", content: "确认后发", ts: "t1" },
+      {
+        role: "assistant",
+        content: "稍等",
+        tool_calls: [{ id: "t1", name: "media_send", arguments: "{}" }],
+        ts: "t2",
+      },
+      { role: "tool", tool_call_id: "t1", content: "sent", ts: "t2a" },
+      { role: "assistant", content: "确认了", media: [{ name: "c.png" }], ts: "t3" },
+    ];
+    calls[1].deferred.resolve(okJson({ messages: history, updated_at: "read-3" }));
+    await sendP;
+    await flush();
+    assert.equal(calls.length, 2, "confirm 边界不得触加强制同步");
+    assert.equal(state.clearCount, clearsBefore, "confirm 边界不得触发整区重画");
+    assert.equal(state.renderedFp, "4|t3");
+    const assistants = state.messagesEl.querySelectorAll(".msg.assistant");
+    assert.equal(assistants.length, 2, "confirm 后图片仍归并到正文气泡，不丢不重复");
+    assert.equal(assistants[1].querySelectorAll(".chat-image").length, 1);
+    assert.equal(assistants[1].querySelector(".bubble")._rawText, "确认了");
+  }
+
+  // 可重试 error 边界：图片未落盘，暂存媒体不得残留成幽灵图片气泡。
+  {
+    const { state, calls, run } = await makeComboCtx();
+    state.currentSession = "s1";
+    state.sessionEpoch = 2;
+    state.renderedFp = "0|";
+    run("renderHistory([])");
+    state.inputEl.value = "发图失败";
+    state.sseQueue.push([
+      { type: "delta", content: "先发" },
+      { type: "tool_start", tool_call_id: "t1", tool_name: "media_send", tool_args: {} },
+      { type: "media", media: [{ name: "ghost.png" }] },
+      { type: "tool_result", tool_call_id: "t1", tool_result: "sent" },
+      { type: "error", retryable: true, error: "boom-retry", retry_of: "u-old" },
+    ]);
+    const sendP = run('sendMessageNow("s1")');
+    assert.equal(calls.length, 1);
+    calls[0].deferred.resolve(okJson({ messages: [] }));
+    await until(() => calls.length >= 2);
+    assert.equal(calls[1].url, "/api/sessions/s1", "失败收尾走 refreshFp");
+    await sendP;
+    await flush();
+    const history = [
+      { role: "user", content: "发图失败", ts: "t1" },
+      {
+        role: "assistant",
+        content: "先发",
+        tool_calls: [{ id: "t1", name: "media_send", arguments: "{}" }],
+        ts: "t2",
+      },
+      { role: "tool", tool_call_id: "t1", content: "sent", ts: "t2a" },
+    ];
+    calls[1].deferred.resolve(okJson({ messages: history, updated_at: "read-3" }));
+    await flush();
+    assert.equal(state.renderedFp, "3|t2a", "错误轮次按未含媒体的历史轻量校准");
+    assert.equal(state.messagesEl.querySelectorAll(".chat-image").length, 0, "未落盘的暂存图片不得残留");
+    assert.equal(state.messagesEl.querySelectorAll(".msg.assistant").length, 1);
+    assert.equal(state.messagesEl.querySelectorAll(".msg-retry").length, 1, "可重试错误入口保留");
+  }
+});
+
+test("P3 runCompact 压缩进度块标记为纯 UI，残留时不被当成历史摘要也不触发重画", async () => {
+  const { state, calls, run } = await makeComboCtx();
+  state.currentSession = "s1";
+  state.sessionEpoch = 2;
+  const msgs = [
+    { role: "user", content: "问", ts: "t1" },
+    { role: "assistant", content: "答", ts: "t2" },
+  ];
+  run(`renderHistory(${JSON.stringify(msgs)})`);
+  state.renderedFp = "2|t2";
+  const compactP = run("runCompact()");
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].url, "/api/sessions/s1/compact");
+  const block = state.messagesEl.querySelector(".thinking-block");
+  assert.ok(block, "压缩进度块已挂出");
+  assert.equal(block.dataset.kind, "compacting", "压缩进度块必须显式标记为纯 UI");
+  assert.equal(run("domHistorySigs().length"), 2, "进度块不得被当成摘要计入可见历史块");
+  assert.equal(run(`historyMatchesDom(${JSON.stringify(msgs)})`), true, "残留进度块不得导致历史比对不一致");
+
+  state.sseQueue.push([]);
+  calls[0].deferred.resolve({ ok: true, status: 200, body: null });
+  await compactP;
+  assert.equal(state.busy, false);
+  // 组合上下文的 selectSession 为空桩，进度块仍残留在消息区；此时 refreshFp 必须轻量校准。
+  assert.equal(run(`historyMatchesDom(${JSON.stringify(msgs)})`), true);
+  const refresh = run("refreshFp()");
+  assert.equal(calls.length, 2);
+  assert.equal(calls[1].url, "/api/sessions/s1");
+  calls[1].deferred.resolve(okJson({ messages: msgs, updated_at: "read-2" }));
+  await refresh;
+  assert.equal(calls.length, 2, "残留进度块不得触发强制重画");
+  assert.equal(state.renderedFp, "2|t2");
+  assert.equal(state.markReadCalls.length, 1);
+  assert.equal(state.markReadCalls[0].mark, "read-2");
+});
+
 let failed = 0;
 for (const t of tests) {
   try {

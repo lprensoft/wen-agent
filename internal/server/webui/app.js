@@ -1770,6 +1770,11 @@ function toolSigFromNode(node) {
   let result = null;
   let running = false;
   if (detail) {
+    // 真实 i18n 文案带尾随空格（如 "参数: " / "Arguments: "），比较前双方都要
+    // 过 normalizeAnchorText，否则标签永远匹配不上、参数与结果都会被漏掉。
+    const argsLabel = normalizeAnchorText(t("block.toolArgs"));
+    const resultLabel = normalizeAnchorText(t("block.toolResult"));
+    const runningLabel = normalizeAnchorText(t("block.toolRunning"));
     let mode = "";
     const scan = (n) => {
       for (const c of nodeChildren(n)) {
@@ -1783,9 +1788,9 @@ function toolSigFromNode(node) {
         const cls = c.classList;
         if (cls && cls.contains("label")) {
           const label = normalizeAnchorText(c.textContent);
-          if (label === t("block.toolArgs")) mode = "args";
-          else if (label === t("block.toolResult")) { mode = "result"; result = ""; }
-          else if (label === t("block.toolRunning")) { mode = ""; running = true; }
+          if (label === argsLabel) mode = "args";
+          else if (label === resultLabel) { mode = "result"; result = ""; }
+          else if (label === runningLabel) { mode = ""; running = true; }
           continue;
         }
         scan(c);
@@ -3269,8 +3274,9 @@ async function sendMessageNow(targetSession, retry = null) {
     assistantBubble = null;
     assistantRaw = "";
   };
-  // flushStreamMedia 把暂存的图片落成一条独立助手气泡：没有后续正文可挂时
-  // （媒体之后直接走到工具调用或 done）也要与历史重绘出的单条气泡对齐。
+  // flushStreamMedia 把暂存的图片落成一条独立助手气泡：只有走到收尾（done）
+  // 仍没有后续正文可挂时才需要落出来。工具调用边界不落，避免同一 assistant
+  // 的多个工具调用之间插入图片气泡（图片属于下一条 assistant 消息）。
   const flushStreamMedia = () => {
     if (streamMedia.length === 0) return null;
     const images = streamMedia.slice();
@@ -3366,9 +3372,8 @@ async function sendMessageNow(targetSession, retry = null) {
       } else if (ev.type === "tool_start") {
         finishBubble();   // 工具前的文本气泡定稿
         finishThinking(); // 本轮思考结束，下一轮会新建
-        // 这条 assistant 消息只有媒体没有正文却已进入工具调用：图片气泡必须排在
-        // 工具块之前，才能与历史重绘顺序一致。
-        flushStreamMedia();
+        // 暂存媒体不在这里落出：同一 assistant 可能连续/并行执行多个工具调用，
+        // 图片属于下一条 assistant 消息，要留到后续正文增量或 done 收尾再归并。
         toolBlocks[ev.tool_call_id] = { el: addToolBlock(ev.tool_name, ev.tool_args), args: ev.tool_args };
       } else if (ev.type === "tool_result") {
         const tb = toolBlocks[ev.tool_call_id];
@@ -3746,9 +3751,10 @@ async function runCompact() {
   flowEpoch++; // 作废在途轮询，压缩过程不能被旧历史覆盖
   busy = true;
   sendBtn.disabled = true;
-  // 压缩过程的动态展示块：摘要内容实时流入
+  // 压缩过程的动态展示块：摘要内容实时流入；纯 UI 进度块，不参与历史一致性比对
   const block = document.createElement("details");
   block.className = "thinking-block";
+  block.dataset.kind = "compacting";
   block.open = true;
   const summary = document.createElement("summary");
   summary.textContent = t("compact.running");
