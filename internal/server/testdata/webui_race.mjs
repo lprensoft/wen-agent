@@ -6199,6 +6199,111 @@ test("P3 确认锁定期间用户再次上翻解除跟随并保留阅读位置�
   }
 });
 
+test("P2 锁定期间小幅上翻按方向解除锁定不被 nearBottom 容差拉回", async () => {
+  // 复现：视口 400、输入框 96（有效可见高 304）、确认卡片高 340、两张图各 140。
+  // 操作区贴底且高 24 时，卡片滚到底后距 scrollHeight 仅 16px，旧逻辑用
+  // nearBottom() 的 80px 容差判断，单次上翻 10/40/64px 都会被当作回到底部
+  // 重新 pin；按方向优先后，scrollTop 变小即解除锁定且不再被容差拉回。
+  for (const upStep of [10, 40, 64]) {
+    const { state, calls, run } = await makeComboCtx();
+    installSimpleMessagesLayout(state, {
+      viewport: 400,
+      composerHeight: 96,
+      imageHeight: 140,
+      confirmHeight: 340,
+      confirmActionsHeight: 24,
+    });
+    state.currentSession = "s1";
+    state.sessionEpoch = 2;
+    state.renderedFp = "0|";
+    run("renderHistory([])");
+    const clearsBefore = state.clearCount;
+    let releaseConfirm;
+    const confirmGate = new Promise((resolve) => { releaseConfirm = resolve; });
+    state.sseEvents = async function* () {
+      yield { type: "media", media: [{ name: "a.png" }, { name: "b.png" }] };
+      yield { type: "confirm_request", id: "c1", title: "确认" };
+      await confirmGate;
+      yield { type: "confirm_done", id: "c1", approved: true };
+      yield { type: "delta", content: "确认了" };
+      yield { type: "done" };
+    };
+    state.inputEl.value = "小幅上翻";
+    const sendP = run('sendMessageNow("s1")');
+    assert.equal(calls.length, 1);
+    calls[0].deferred.resolve(okJson({ messages: [] }));
+    await until(() => state.messagesEl.querySelector(".confirm-block"));
+    assertConfirmActionsVisible(state, "初始锁定 actions（" + upStep + "px）");
+    // 先在锁定状态下向下滚回底部：方向向上（scrollTop 增大）且 nearBottom 为真，
+    // 保持/恢复锁定并把操作区重新摆到有效可见区内。
+    state.messagesEl.scrollTop = state.messagesEl.scrollHeight;
+    state.messagesEl.dispatch("scroll");
+    assert.equal(run("confirmPinnedCards.size"), 1, "锁定期间向下滚到底保持锁定");
+    assert.equal(run("confirmScrollLocked()"), true);
+    assert.equal(run("followStick"), true, "向下滚回底部恢复跟随");
+    assert.equal(run("confirmPendingCards.size"), 1);
+    assertConfirmActionsVisible(state, "向下滚到底后 actions（" + upStep + "px）");
+    assert.equal(state.scrollLatestBtn.classList.contains("hidden"), true, "回到最新提示隐藏");
+    const startScrollTop = state.messagesEl.scrollTop;
+    // 连续上翻 12 次：每次都不能被拉回，且第一次即解除锁定
+    for (let i = 0; i < 12; i++) {
+      const before = state.messagesEl.scrollTop;
+      const want = Math.max(0, before - upStep);
+      state.messagesEl.scrollTop = want;
+      state.messagesEl.dispatch("scroll");
+      assert.equal(
+        state.messagesEl.scrollTop,
+        want,
+        "单次上翻 " + upStep + "px 第 " + (i + 1) + " 次不得被拉回",
+      );
+      assert.equal(run("confirmPinnedCards.size"), 0, "上翻立即清空 pinned（第 " + (i + 1) + " 次）");
+      assert.equal(run("confirmScrollLocked()"), false, "上翻后确认锁解除（第 " + (i + 1) + " 次）");
+      assert.equal(run("confirmPendingCards.size"), 1, "待确认记录保留（第 " + (i + 1) + " 次）");
+      assert.equal(run("confirmScrollResumeStick"), false, "上翻清除跟随收尾意图");
+      assert.equal(run("followStick"), false, "上翻后 followStick=false（第 " + (i + 1) + " 次）");
+      assert.equal(
+        state.scrollLatestBtn.classList.contains("hidden"),
+        false,
+        "上翻后回到最新提示可见（第 " + (i + 1) + " 次）",
+      );
+    }
+    assert.equal(state.messagesEl.scrollTop < startScrollTop, true, "连续上翻后 scrollTop 持续减小");
+    // 可继续上翻到卡片顶部说明区域，仍不会被容差拉回
+    state.messagesEl.scrollTop = 0;
+    state.messagesEl.dispatch("scroll");
+    assert.equal(state.messagesEl.scrollTop, 0, "可上翻到卡片顶部说明且不被拉回");
+    const card = state.messagesEl.querySelector(".confirm-block");
+    const cardRect = card.getBoundingClientRect();
+    const viewRect = state.messagesEl.getBoundingClientRect();
+    assert.equal(cardRect.top - viewRect.top >= 0, true, "卡片顶部说明区域已进入视口");
+    assert.equal(cardRect.top - viewRect.top < 304, true, "卡片顶部说明区域位于有效可见区内");
+    assert.equal(run("confirmScrollLocked()"), false);
+    assert.equal(run("confirmPendingCards.size"), 1);
+    // 未锁定状态下主动滚回底部：真正到底部才重新纳入锁定并展示操作区
+    state.messagesEl.scrollTop = state.messagesEl.scrollHeight;
+    state.messagesEl.dispatch("scroll");
+    assert.equal(run("confirmPinnedCards.size"), 1, "滚回底部后重新锁定");
+    assert.equal(run("confirmScrollLocked()"), true);
+    assert.equal(run("followStick"), true, "滚回底部恢复跟随");
+    assert.equal(run("confirmPendingCards.size"), 1);
+    assertConfirmActionsVisible(state, "滚回底部重新锁定 actions（" + upStep + "px）");
+    assert.equal(state.scrollLatestBtn.classList.contains("hidden"), true, "重新锁定隐藏回到最新");
+    releaseConfirm();
+    await until(() => calls.length >= 2);
+    const history = [
+      { role: "user", content: "小幅上翻", ts: "t1" },
+      { role: "assistant", content: "确认了", media: [{ name: "a.png" }, { name: "b.png" }], ts: "t2" },
+    ];
+    calls[1].deferred.resolve(okJson({ messages: history, updated_at: "read-2" }));
+    await sendP;
+    await flush();
+    assert.equal(state.clearCount, clearsBefore, "确认边界不得触发整区重画");
+    assert.equal(run("confirmPendingCards.size"), 0);
+    assert.equal(run("confirmPinnedCards.size"), 0);
+    assert.equal(run("followStick"), true, "确认结束后恢复跟随底部");
+  }
+});
+
 let failed = 0;
 for (const t of tests) {
   try {

@@ -2268,6 +2268,12 @@ function confirmScrollHasPending() {
   return confirmPendingCards.size > 0;
 }
 
+// 真正滚到可滚动范围底部（不套用 nearBottom 的 80px 容差）：有待确认卡片但
+// 尚未锁定时，只有用户确实回到底部才重新纳入锁定，避免小幅上翻被容差拉回。
+function confirmAtBottom() {
+  return messagesEl.scrollHeight - (messagesEl.scrollTop || 0) - (messagesEl.clientHeight || 0) <= 1;
+}
+
 // confirmVisibleHeight 计算消息区真正可见的高度：悬浮输入框盖住底部时，
 // 有效下界取消息区底边与输入框顶边的较小值；无测量或输入框不遮挡时退回完整高度。
 function confirmVisibleHeight(viewRect, fullHeight) {
@@ -2479,13 +2485,16 @@ messagesEl.addEventListener("scroll", () => {
   if (confirmScrollLocked()) {
     // 位置没变的事件（程序化滚动自身触发的异步事件、测试 dispatch）不是用户滚动
     if (confirmKnownScrollTop !== null && scrollTop === confirmKnownScrollTop) return;
-    if (nearBottom()) {
-      // 用户在锁定期间主动滚回底部：切回跟随，重新纳入锁定并优先展示确认卡片
+    const known = confirmKnownScrollTop !== null ? confirmKnownScrollTop : scrollTop;
+    if (scrollTop > known && nearBottom()) {
+      // 用户向下滚回底部：切回跟随，重新纳入锁定并优先展示确认卡片
       followStick = true;
       pinPendingConfirmCards();
       hideScrollLatest();
     } else {
-      // 用户在锁定期间主动上翻：解除自动跟随但保留待确认记录，保持当前阅读位置
+      // 方向优先：scrollTop 变小即使用户主动上翻，不套用 nearBottom() 的 80px
+      // 容差；向下滚但未接近底部同样不拉回、不重新 pin。解除自动跟随但保留
+      // 待确认记录，保持当前阅读位置。
       confirmPinnedCards.clear();
       confirmScrollResumeStick = false;
       confirmKnownScrollTop = null;
@@ -2494,16 +2503,21 @@ messagesEl.addEventListener("scroll", () => {
     }
     return;
   }
-  followStick = nearBottom();
-  if (followStick) {
-    if (confirmPendingCards.size > 0) {
-      // 用户自己滚回底部：视为切回跟随，把待确认卡片纳入锁定并展示
+  if (confirmPendingCards.size > 0) {
+    // 有待确认卡片但未锁定：只有真正到底部才重新纳入锁定；普通滚动事件不得
+    // 借用 nearBottom() 容差把刚上翻的用户重新拉回卡片位置。
+    if (nearBottom() && confirmAtBottom()) {
+      followStick = true;
       pinPendingConfirmCards();
+      hideScrollLatest();
+    } else {
+      followStick = false;
+      if (scrollLatestBtn) scrollLatestBtn.classList.remove("hidden");
     }
-    hideScrollLatest();
-  } else if (confirmPendingCards.size > 0 && scrollLatestBtn) {
-    scrollLatestBtn.classList.remove("hidden");
+    return;
   }
+  followStick = nearBottom();
+  if (followStick) hideScrollLatest();
 });
 
 function addBubble(role, text, images = [], files = []) {
