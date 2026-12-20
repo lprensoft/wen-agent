@@ -83,23 +83,49 @@ function showToast(msg, kind = "info") {
 // Tab/Shift+Tab 只在最上层循环，关闭时把焦点还给触发元素（若它还在 DOM 里）。
 const modalFocusStack = [];
 
+// canFocusTarget 判断元素此刻能否真正接住焦点：脱离 DOM、被隐藏、禁用或没有
+// 布局盒子的都不算，否则兜底焦点会落空。
+function canFocusTarget(el) {
+  if (!el || !document.contains(el) || typeof el.focus !== "function" || el.disabled) return false;
+  if (el.closest(".hidden")) return false;
+  return el.getClientRects().length > 0;
+}
+
+// defaultModalFallbackFocus 在触发元素已被列表重渲染移除时给出一个稳定落点：
+// 设置页里回当前栏目入口，聊天界面回设置按钮或输入框。
+function defaultModalFallbackFocus() {
+  const view = $("#settings-view");
+  const candidates = [];
+  if (view && !view.classList.contains("hidden")) {
+    candidates.push($(".settings-nav-item.active"), $("#plugin-search"), $("#btn-settings-back"));
+  } else {
+    candidates.push($("#btn-settings"), $("#input"));
+  }
+  return candidates.find(canFocusTarget) || null;
+}
+
 function focusableIn(root) {
   const selector = 'a[href], button, input, select, textarea, [tabindex]:not([tabindex="-1"])';
   return [...root.querySelectorAll(selector)].filter((el) => {
     if (el.disabled || el.hidden) return false;
     if (el.getAttribute("aria-hidden") === "true") return false;
     if (el.closest(".hidden")) return false;
+    // tabindex="-1" 的控件（如数字步进器）不进 Tab 循环，但仍可被点击。
+    if (el.tabIndex < 0) return false;
     const style = window.getComputedStyle(el);
     return style.display !== "none" && style.visibility !== "hidden" && el.getClientRects().length > 0;
   });
 }
 
-function pushModalFocus(overlay, initialTarget) {
+function pushModalFocus(overlay, initialTarget, fallback) {
   if (!overlay) return;
-  if (!modalFocusStack.some((item) => item.overlay === overlay)) {
+  const existing = modalFocusStack.find((item) => item.overlay === overlay);
+  if (existing) {
+    if (fallback) existing.fallback = fallback;
+  } else {
     const active = document.activeElement;
     const prev = active && active !== document.body ? active : null;
-    modalFocusStack.push({ overlay, prev });
+    modalFocusStack.push({ overlay, prev, fallback: fallback || null });
   }
   const root = overlay.querySelector(".modal") || overlay;
   const items = focusableIn(root);
@@ -121,7 +147,20 @@ function popModalFocus(overlay) {
   const prev = item.prev;
   if (prev && document.contains(prev) && typeof prev.focus === "function") {
     prev.focus({ preventScroll: true });
+    return;
   }
+  // 触发元素可能随列表重渲染被换掉：先按调用方给的定位函数找回新元素，
+  // 再退到当前栏目的稳定入口，焦点不落到 body。
+  let target = null;
+  if (typeof item.fallback === "function") {
+    try {
+      target = item.fallback();
+    } catch {
+      target = null;
+    }
+  }
+  if (!canFocusTarget(target)) target = defaultModalFallbackFocus();
+  if (target) target.focus({ preventScroll: true });
 }
 
 function topModalOverlay() {
@@ -921,7 +960,7 @@ async function deleteSessionMeta(id) {
   });
   if (!ok) return;
   try {
-    const res = await fetch(`/api/sessions/${encodeURIComponent(id)}`, { method: "DELETE" });
+    const res = await fetch(withLang("/api/sessions/" + encodeURIComponent(id)), { method: "DELETE" });
     if (!res.ok) {
       const err = await res.json().catch(() => ({}));
       throw new Error(err.error || `HTTP ${res.status}`);
@@ -1190,6 +1229,14 @@ function renderSessions() {
   }
 }
 
+// 恢复选中项后把侧栏高亮对齐：失败回滚不一定伴随列表重渲染，
+// 高亮会停在请求失败的那个会话上。
+function syncSessionActiveItem() {
+  for (const li of sessionListEl.querySelectorAll(".session-item")) {
+    li.classList.toggle("active", li.dataset.id === currentSession);
+  }
+}
+
 async function newSession() {
   const res = await fetch("/api/sessions", { method: "POST" });
   const meta = await res.json();
@@ -1213,12 +1260,13 @@ async function selectSession(id, internal = false) {
   currentDomain = "";
   let res;
   try {
-    res = await fetch(`/api/sessions/${id}`);
+    res = await fetch(withLang("/api/sessions/" + encodeURIComponent(id)));
   } catch (e) {
     // 网络错误不能把当前会话清空：恢复原选中项，界面保持可用并给出提示。
     if (currentSession !== id) return;
     currentSession = prevSession;
     currentDomain = prevDomain;
+    syncSessionActiveItem();
     showToast(t("session.openFailed", { msg: errText(e) }), "error");
     return;
   }
@@ -1228,17 +1276,21 @@ async function selectSession(id, internal = false) {
   if (!res.ok) {
     let detail = "HTTP " + res.status;
     const err = await res.json().catch(() => ({}));
+    // 读错误体也是异步等待：期间用户可能已切到别的会话，旧请求不能再回滚状态。
+    if (currentSession !== id) return;
     if (err && err.error) detail = err.error;
     if (res.status === 404) {
       // 会话确实不在了：按原有逻辑清空当前会话并刷新列表。
       currentSession = null;
       currentDomain = "";
+      syncSessionActiveItem();
       loadPinnedState();
       await loadSessions();
     } else {
       // 其它请求失败（如 500）同样不把当前会话莫名清空。
       currentSession = prevSession;
       currentDomain = prevDomain;
+      syncSessionActiveItem();
       showToast(t("session.openFailed", { msg: detail }), "error");
     }
     return;
@@ -1250,6 +1302,7 @@ async function selectSession(id, internal = false) {
     if (currentSession !== id) return;
     currentSession = prevSession;
     currentDomain = prevDomain;
+    syncSessionActiveItem();
     showToast(t("session.openFailed", { msg: errText(e) }), "error");
     return;
   }
@@ -2766,10 +2819,23 @@ async function openSettings() {
 }
 
 async function loadSettingsPlugins() {
+  const seq = ++pluginsLoadSeq;
   try {
-    renderSettingsPlugins(await fetch(withLang("/api/plugins")).then((r) => r.json()));
+    const res = await fetch(withLang("/api/plugins"));
+    if (!res.ok) {
+      const err = await res.json().catch(() => ({}));
+      throw new Error((err && err.error) || "HTTP " + res.status);
+    }
+    const list = await res.json();
+    if (!Array.isArray(list)) throw new Error(t("common.unknownError"));
+    if (seq !== pluginsLoadSeq) return;
+    pluginsLoadError = "";
+    renderSettingsPlugins(list);
   } catch (e) {
-    settingsPluginsEl.textContent = t("settings.plugins.loadFailed", { msg: errText(e) });
+    if (seq !== pluginsLoadSeq) return;
+    // 保留上一次成功拿到的清单：失败只在视图上显示错误，成功重试后再恢复。
+    pluginsLoadError = errText(e);
+    renderSettingsPluginsView();
   }
 }
 
@@ -3454,9 +3520,16 @@ function setDayWeekDot(date, has) {
 function applyDayDotCache() {
   if (!dayWeekEl) return;
   for (const btn of dayWeekEl.querySelectorAll(".day-week-cell")) {
-    const cached = dayCacheGet(btn.dataset.date);
+    const ds = btn.dataset.date;
     const dot = btn.querySelector(".day-week-dot");
-    if (dot && cached !== null) dot.classList.toggle("hidden", !cached);
+    if (!dot) continue;
+    // 未来日期不可查看，也不该有打点
+    if (dayToday && ds > dayToday) {
+      dot.classList.add("hidden");
+      continue;
+    }
+    const cached = dayCacheGet(ds);
+    if (cached !== null) dot.classList.toggle("hidden", !cached);
   }
 }
 
@@ -3466,6 +3539,7 @@ function fetchDayWeekDots(dates, seq) {
   const jobs = [];
   for (const ds of dates) {
     if (ds === daySelected) continue;
+    if (dayToday && ds > dayToday) continue; // 未来日期不可查看，不必请求也不显示点
     const ck = dayCacheKey(ds);
     if (dayCacheGet(ds) !== null) continue;
     if (dayDotsPending.has(ck)) continue;
@@ -3491,6 +3565,20 @@ function fetchDayWeekDots(dates, seq) {
   }
 }
 
+// focusDayWeekCell 在整周重建后把键盘焦点放回同一天的格子；原日期翻出这一周
+// 或变成不可点的未来日时落到当前选中日。
+function focusDayWeekCell(date) {
+  if (!dayWeekEl) return;
+  const cells = [...dayWeekEl.querySelectorAll(".day-week-cell")];
+  let target = date ? cells.find((btn) => btn.dataset.date === date) : null;
+  if (!target || target.disabled) {
+    target = cells.find((btn) => btn.classList.contains("selected")) || null;
+  }
+  if (target && !target.disabled && typeof target.focus === "function") {
+    target.focus({ preventScroll: true });
+  }
+}
+
 // renderDayWeek 以选中日期为中心画七天：选中日高亮、今天有标记、未来日期不可点。
 // 打点基于 /api/day?date=YYYY-MM-DD，只请求这七天里的日期，不扫整月。
 function renderDayWeek() {
@@ -3510,6 +3598,11 @@ function renderDayWeek() {
   }
   dayWeekKey = key;
   const seq = ++dayWeekSeq;
+  // 整周重建会换掉按钮节点：先记下焦点所在的日期，建完再放回去。
+  const activeNode = document.activeElement;
+  const focusedDate = activeNode && dayWeekEl.contains(activeNode) && activeNode.classList.contains("day-week-cell")
+    ? activeNode.dataset.date
+    : "";
   dayWeekEl.textContent = "";
   const weekdayFmt = new Intl.DateTimeFormat(I18N.locale, { weekday: "short" });
   const dates = [];
@@ -3545,6 +3638,7 @@ function renderDayWeek() {
     if (!future) btn.addEventListener("click", () => loadDay(ds));
     dayWeekEl.appendChild(btn);
   }
+  if (focusedDate) focusDayWeekCell(focusedDate);
   applyDayDotCache();
   fetchDayWeekDots(dates, seq);
 }
@@ -3668,9 +3762,13 @@ function renderDayEvent(ev, showTime = false) {
 
 function renderDayFilters(keys) {
   if (!dayFiltersEl) return;
+  const activeNode = document.activeElement;
+  const hadFocus = !!(activeNode && dayFiltersEl.contains(activeNode) && activeNode.classList.contains("day-filter-chip"));
+  const focusedValue = hadFocus ? activeNode.dataset.dayFilter || "" : "";
   dayFiltersEl.textContent = "";
   if (!keys.length) {
     dayFiltersEl.classList.add("hidden");
+    if (hadFocus) focusDayWeekCell(daySelected);
     return;
   }
   dayFiltersEl.classList.remove("hidden");
@@ -3679,6 +3777,7 @@ function renderDayFilters(keys) {
     btn.type = "button";
     btn.className = "day-filter-chip" + (daySourceFilter === value ? " active" : "");
     btn.setAttribute("aria-pressed", daySourceFilter === value ? "true" : "false");
+    btn.dataset.dayFilter = value;
     btn.textContent = label;
     btn.addEventListener("click", () => {
       if (daySourceFilter === value) return;
@@ -3689,6 +3788,13 @@ function renderDayFilters(keys) {
   };
   add("all", t("settings.day.filter.all"));
   for (const key of keys) add(key, dayFilterLabel(key));
+  if (!hadFocus) return;
+  // 整组重建后把焦点放回同一筛选项；它已不在新日期里则落到当前选中的那项。
+  const chips = [...dayFiltersEl.querySelectorAll(".day-filter-chip")];
+  const target = chips.find((b) => b.dataset.dayFilter === focusedValue)
+    || chips.find((b) => b.classList.contains("active"));
+  if (target) target.focus({ preventScroll: true });
+  else focusDayWeekCell(daySelected);
 }
 
 function renderDay(snap) {
@@ -4058,6 +4164,8 @@ const pluginFilterEl = $("#plugin-filter");
 const pluginBadgeEl = $("#plugins-badge");
 let pluginsCache = [];
 let pluginsLoaded = false;
+let pluginsLoadError = ""; // 最近一次加载失败的原因：视图优先显示它，不清空缓存
+let pluginsLoadSeq = 0;
 let pluginQuery = "";
 let pluginFilter = "all";
 
@@ -4080,7 +4188,11 @@ function pluginSearchText(p) {
   if ((p.requires || []).length) parts.push(t("settings.plugins.requires", { names: I18N.list(p.requires) }));
   if ((p.conflicting || []).length) parts.push(t("settings.plugins.conflicts", { names: I18N.list(p.conflicting) }));
   if ((p.unmet || []).length) parts.push(t("settings.plugins.blocked", { names: I18N.list(p.unmet) }));
-  if (p.init_error) parts.push(t("settings.plugins.initFailed"), p.init_error);
+  // 与卡片标签一致：初始化失败与「配置未生效」分开，工具名也纳入搜索。
+  if (p.init_error) {
+    parts.push(t(p.enabled ? "settings.plugins.configNotApplied" : "settings.plugins.initFailed"), p.init_error);
+  }
+  if ((p.tool_names || []).length) parts.push(t("settings.plugins.tools", { names: I18N.list(p.tool_names) }));
   return parts.filter(Boolean).join(" ").toLowerCase();
 }
 
@@ -4110,6 +4222,7 @@ function syncPluginFilterButtons() {
 // 未声明分组的插件（如外源插件）由后端归入「其他」，自然落在最后。
 // 搜索/筛选状态放在模块变量里，切换插件开关或保存配置后重渲染不会丢失。
 function renderSettingsPlugins(list) {
+  pluginsLoadError = "";
   pluginsCache = Array.isArray(list) ? list : [];
   pluginsLoaded = true;
   updatePluginsBadge(pluginsCache);
@@ -4117,6 +4230,11 @@ function renderSettingsPlugins(list) {
 }
 
 function renderSettingsPluginsView() {
+  // 加载失败时搜索/筛选不能拿旧缓存把错误文案盖回去。
+  if (pluginsLoadError) {
+    settingsPluginsEl.textContent = t("settings.plugins.loadFailed", { msg: pluginsLoadError });
+    return;
+  }
   if (!pluginsLoaded) return;
   settingsPluginsEl.textContent = "";
   const q = pluginQuery.trim().toLowerCase();
@@ -4174,9 +4292,21 @@ if (pluginFilterEl) {
 }
 syncPluginFilterButtons();
 
+// pluginCardFocusTarget 在插件列表重渲染后按插件名找回新的触发按钮；
+// 找不到（如该插件已被筛掉）时返回 null，由通用兜底接管。
+function pluginCardFocusTarget(name) {
+  if (!name || !settingsPluginsEl) return null;
+  for (const card of settingsPluginsEl.querySelectorAll(".plugin-card")) {
+    if (card.dataset.pluginName !== name) continue;
+    return card.querySelector(".btn-gear") || card.querySelector('input[type="checkbox"]') || null;
+  }
+  return null;
+}
+
 function buildPluginCard(p) {
   const card = document.createElement("div");
   card.className = "plugin-card";
+  card.dataset.pluginName = p.name;
 
   const head = document.createElement("div");
   head.className = "plugin-card-head";
@@ -4290,7 +4420,11 @@ function buildPluginCard(p) {
       // 初始化失败时 wanted 仍为 true，重新拉一次才能显示成「开 + 初始化失败」，
       // 用户才有机会再关掉、取消下次启动的自动重试。
       try {
-        renderSettingsPlugins(await fetch(withLang("/api/plugins")).then((r) => r.json()));
+        const res = await fetch(withLang("/api/plugins"));
+        if (res.ok) {
+          const list = await res.json();
+          if (Array.isArray(list)) renderSettingsPlugins(list);
+        }
       } catch {
         // 拉不到就保留上面的手动回滚。
       }
@@ -4511,7 +4645,7 @@ function openPluginConfig(p) {
   configInitial = JSON.stringify(readConfigValues()); // 初始快照：关闭前判断有无未保存改动
   configModal.classList.remove("hidden");
   const first = configFormEl.querySelector("input, select, textarea");
-  pushModalFocus(configModal, first || undefined);
+  pushModalFocus(configModal, first || undefined, () => pluginCardFocusTarget(p.name));
 }
 
 // 操作结束后就地更新配置弹窗里那几个按钮的文案。
@@ -4975,9 +5109,22 @@ async function saveFallbacks(fallbacks) {
   }
 }
 
+// providerCardFocusTarget 在模型列表重渲染后按提供商名找回新的编辑按钮；
+// 找不到就落到「添加提供商」这个不随列表重建的入口。
+function providerCardFocusTarget(name) {
+  const cards = [...document.querySelectorAll("#settings-models .provider-card")];
+  if (name) {
+    const card = cards.find((c) => c.dataset.providerName === name);
+    const edit = card && card.querySelector(".provider-actions .btn-gear");
+    if (edit) return edit;
+  }
+  return $("#btn-add-provider");
+}
+
 function buildProviderCard(p) {
   const card = document.createElement("div");
   card.className = "provider-card";
+  card.dataset.providerName = p.name;
   if (modelsDoc.current.provider === p.name) card.classList.add("active");
 
   const head = document.createElement("div");
@@ -5030,9 +5177,29 @@ function trimPrice(v) {
   return String(Number(n.toFixed(4)));
 }
 
+// modelRowFocusTarget 在重渲染后按提供商与模型 ID 找回那一行的编辑按钮，
+// 再退到该提供商的「添加模型」链接、提供商编辑按钮。
+function modelRowFocusTarget(provider, id) {
+  const cards = [...document.querySelectorAll("#settings-models .provider-card")];
+  const card = cards.find((c) => c.dataset.providerName === provider) || null;
+  if (card && id) {
+    const row = [...card.querySelectorAll(".model-row")].find((r) => r.dataset.modelId === id);
+    const edit = row && row.querySelector(".model-row-actions .btn-gear");
+    if (edit) return edit;
+  }
+  if (card) {
+    const addModel = card.querySelector(".model-list .btn-link");
+    if (addModel) return addModel;
+    const editProvider = card.querySelector(".provider-actions .btn-gear");
+    if (editProvider) return editProvider;
+  }
+  return $("#btn-add-provider");
+}
+
 function buildModelRow(p, m) {
   const row = document.createElement("div");
   row.className = "model-row";
+  row.dataset.modelId = m.id;
   const active = modelsDoc.current.provider === p.name && modelsDoc.current.model === m.id;
   if (active) row.classList.add("active");
   row.title = active ? t("models.inUse") : t("models.switchTo");
@@ -5454,7 +5621,10 @@ function openProviderModal(name, preset) {
     base_url: urlInput, api_key: keyInput, prompt_cache: cacheSwitch.input };
 
   providerModal.classList.remove("hidden");
-  pushModalFocus(providerModal, nameInput);
+  pushModalFocus(providerModal, nameInput, () => {
+    const typed = providerInputs.name ? providerInputs.name.value.trim() : "";
+    return providerCardFocusTarget(typed);
+  });
 }
 
 function closeProviderModal() {
@@ -5625,7 +5795,7 @@ function openModelModal(provider, id) {
   };
 
   modelModal.classList.remove("hidden");
-  pushModalFocus(modelModal, idInput);
+  pushModalFocus(modelModal, idInput, () => modelRowFocusTarget(provider, idInput.value.trim()));
 }
 
 function closeModelModal() {
@@ -6252,7 +6422,9 @@ function stepButton(svg, input, dir) {
   btn.type = "button";
   btn.className = "number-step";
   btn.tabIndex = -1; // 键盘上下键本来就能调值，按钮不进 Tab 顺序
-  btn.title = t(dir > 0 ? "common.increase" : "common.decrease");
+  const label = t(dir > 0 ? "common.increase" : "common.decrease");
+  btn.title = label;
+  btn.setAttribute("aria-label", label);
   btn.innerHTML = svg;
   btn.addEventListener("click", () => {
     // 空值时从下限（没有下限则从 0）起步，避免浏览器各自的默认行为
@@ -6572,12 +6744,15 @@ function notifyTurn(n) {
 // 延迟一小段再显示，避免短暂重连时横幅闪烁；恢复（open / online）立即隐藏与复位。
 // 重连仍由 EventSource 自带逻辑与 CLOSED 后的 5 秒兜底负责，这里只做状态展示。
 let sseDisconnected = false;
+let sseOpen = false; // EventSource 是否真正连通：连上就说明服务可达
 let browserOnline = navigator.onLine !== false;
 let connBannerTimer = null;
 let connBannerShown = false;
 
 function connIsDown() {
-  return !browserOnline || sseDisconnected;
+  // SSE 开着就说明本机服务可用，不因浏览器的离线标志误报；只有 SSE 断开，
+  // 或 SSE 还没连上且浏览器也报告离线时才算连接断开。
+  return sseDisconnected || (!sseOpen && !browserOnline);
 }
 
 function updateConnBanner() {
@@ -6619,6 +6794,7 @@ updateConnBanner(); // 页面就是离线打开的：等 SSE 报错或立刻把�
 function subscribeNotices() {
   const es = new EventSource("/api/events");
   es.addEventListener("open", () => {
+    sseOpen = true;
     sseDisconnected = false;
     updateConnBanner();
   });
@@ -6650,6 +6826,7 @@ function subscribeNotices() {
   // EventSource 自带重连；这里记录断线状态，只在彻底关闭时兜一次底。
   es.addEventListener("error", () => {
     if (es.readyState !== EventSource.OPEN) {
+      sseOpen = false;
       sseDisconnected = true;
       updateConnBanner();
     }
