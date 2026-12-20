@@ -953,6 +953,7 @@ function installSimpleMessagesLayout(state, opts = {}) {
     viewport: 600,
     imageHeight: 260,
     confirmHeight: 150,
+    confirmActionsHeight: 48,
     textHeight: 40,
     composerHeight: 0,
     ...opts,
@@ -969,6 +970,7 @@ function installSimpleMessagesLayout(state, opts = {}) {
     if (node.classList) {
       if (node.classList.contains("chat-image")) return cfg.imageHeight;
       if (node.classList.contains("confirm-block")) return cfg.confirmHeight;
+      if (node.classList.contains("confirm-actions")) return cfg.confirmActionsHeight;
     }
     let sum = 0;
     for (const c of node.children || []) sum += heightOf(c);
@@ -978,6 +980,17 @@ function installSimpleMessagesLayout(state, opts = {}) {
   }
   function offsetInMessages(node) {
     if (!node || node === messagesEl) return 0;
+    // 超高确认卡片以固定高度模拟，操作区贴在卡片底部
+    if (node.classList && node.classList.contains("confirm-actions")) {
+      let p = node.parentNode;
+      while (p && p !== messagesEl) {
+        if (p.classList && p.classList.contains("confirm-block")) {
+          return offsetInMessages(p)
+            + Math.max(0, cfg.confirmHeight - Math.max(0, cfg.confirmActionsHeight));
+        }
+        p = p.parentNode;
+      }
+    }
     const parent = node.parentNode;
     if (!parent) return 0;
     let top = offsetInMessages(parent);
@@ -1064,6 +1077,31 @@ function assertConfirmCardVisible(state, label) {
   assert.equal(top >= scrollTop, true, label + "：卡片顶部可见 (" + top + " >= " + scrollTop + ")");
   assert.equal(bottom <= viewBottom, true, label + "：卡片底部可见 (" + bottom + " <= " + viewBottom + ")");
   return { card, top, bottom, visibleHeight };
+}
+
+// assertConfirmActionsVisible 断言确认卡片底部 .confirm-actions 操作区（按钮所在）
+// 完整落在有效可见区内；超高卡片应保证整个操作区而不是仅卡片底边可见。
+function assertConfirmActionsVisible(state, label) {
+  const card = state.messagesEl.querySelector(".confirm-block");
+  assert.ok(card, label + "：确认卡片存在");
+  const actions = card.querySelector(".confirm-actions");
+  assert.ok(actions, label + "：操作按钮区存在");
+  const viewRect = state.messagesEl.getBoundingClientRect();
+  let visibleHeight = state.messagesEl.clientHeight;
+  const composer = state.composerBox;
+  if (composer && typeof composer.getBoundingClientRect === "function") {
+    const composerRect = composer.getBoundingClientRect();
+    const effective = Math.min(viewRect.bottom, composerRect.top) - viewRect.top;
+    if (effective > 0) visibleHeight = Math.min(visibleHeight, effective);
+  }
+  const top = actions.offsetTop;
+  const bottom = top + actions.offsetHeight;
+  const scrollTop = state.messagesEl.scrollTop;
+  const viewBottom = scrollTop + visibleHeight;
+  assert.equal(actions.offsetHeight > 0, true, label + "：操作区有高度");
+  assert.equal(top >= scrollTop, true, label + "：操作区顶部可见 (" + top + " >= " + scrollTop + ")");
+  assert.equal(bottom <= viewBottom, true, label + "：操作区底部可见 (" + bottom + " <= " + viewBottom + ")");
+  return { actions, top, bottom, visibleHeight };
 }
 
 const tests = [];
@@ -5998,6 +6036,166 @@ test("P2 上翻后点击回到最新会锁定待确认卡片并展示，确认�
       state.messagesEl.scrollHeight - state.messagesEl.clientHeight,
       "确认结束后滚到底部（" + path + "）",
     );
+  }
+});
+
+test("P2 超高确认卡片以操作区为目标保证按钮完整可见", async () => {
+  // 复现：消息区 400px、输入框 96px（有效可见高 304px）、确认卡片高 340px、
+  // 两张图各 140px。滚到底部时卡片位于 -332~8px，旧逻辑只看卡片底边在可见区内
+  // 就返回，操作按钮被截断；现在应以 .confirm-actions 完整可见为目标。
+  const { state, calls, run } = await makeComboCtx();
+  installSimpleMessagesLayout(state, {
+    viewport: 400,
+    composerHeight: 96,
+    imageHeight: 140,
+    confirmHeight: 340,
+    confirmActionsHeight: 48,
+  });
+  state.currentSession = "s1";
+  state.sessionEpoch = 2;
+  state.renderedFp = "0|";
+  run("renderHistory([])");
+  const clearsBefore = state.clearCount;
+  let releaseConfirm;
+  const confirmGate = new Promise((resolve) => { releaseConfirm = resolve; });
+  state.sseEvents = async function* () {
+    yield { type: "media", media: [{ name: "a.png" }, { name: "b.png" }] };
+    yield { type: "confirm_request", id: "c1", title: "确认" };
+    await confirmGate;
+    yield { type: "confirm_done", id: "c1", approved: true };
+    yield { type: "delta", content: "确认了" };
+    yield { type: "done" };
+  };
+  state.inputEl.value = "超高卡片";
+  const sendP = run('sendMessageNow("s1")');
+  assert.equal(calls.length, 1);
+  calls[0].deferred.resolve(okJson({ messages: [] }));
+  await until(() => state.messagesEl.querySelector(".confirm-block"));
+  assert.equal(state.composerBox.getBoundingClientRect().top, 304, "输入框顶边为有效可见下界");
+  assertConfirmActionsVisible(state, "超高卡片 confirm_request 后");
+  // 用户手动滚回底部：旧逻辑会把卡片放到 -332~8px，操作按钮被输入框遮挡
+  state.messagesEl.scrollTop = state.messagesEl.scrollHeight;
+  run("scrollBottom()");
+  assertConfirmActionsVisible(state, "超高卡片 scrollBottom 后");
+  // 手动滚到底并派发 scroll 事件后同样以操作区可见为准
+  state.messagesEl.scrollTop = state.messagesEl.scrollHeight;
+  state.messagesEl.dispatch("scroll");
+  assertConfirmActionsVisible(state, "超高卡片滚到底 scroll 事件后");
+  assert.equal(run("followStick"), true, "锁定期间用户滚到底保持跟随");
+  releaseConfirm();
+  await until(() => calls.length >= 2);
+  const history = [
+    { role: "user", content: "超高卡片", ts: "t1" },
+    { role: "assistant", content: "确认了", media: [{ name: "a.png" }, { name: "b.png" }], ts: "t2" },
+  ];
+  calls[1].deferred.resolve(okJson({ messages: history, updated_at: "read-2" }));
+  await sendP;
+  await flush();
+  assert.equal(state.clearCount, clearsBefore, "确认边界不得触发整区重画");
+  assert.equal(run("confirmPendingCards.size"), 0);
+  assert.equal(run("confirmPinnedCards.size"), 0);
+  assert.equal(run("followStick"), true, "确认结束后恢复跟随底部");
+  assert.equal(
+    state.messagesEl.scrollTop,
+    state.messagesEl.scrollHeight - state.messagesEl.clientHeight,
+    "确认结束后滚到底部",
+  );
+});
+
+test("P3 确认锁定期间用户再次上翻解除跟随并保留阅读位置，滚回底部重新锁定", async () => {
+  for (const mode of ["stay-up", "scroll-back"]) {
+    const { state, calls, run } = await makeComboCtx();
+    installSimpleMessagesLayout(state, { viewport: 600, imageHeight: 320 });
+    state.currentSession = "s1";
+    state.sessionEpoch = 2;
+    state.renderedFp = "0|";
+    run("renderHistory([])");
+    const clearsBefore = state.clearCount;
+    let releaseMedia;
+    let releaseConfirm;
+    const mediaGate = new Promise((resolve) => { releaseMedia = resolve; });
+    const confirmGate = new Promise((resolve) => { releaseConfirm = resolve; });
+    state.sseEvents = async function* () {
+      yield { type: "media", media: [{ name: "a.png" }, { name: "b.png" }] };
+      await mediaGate;
+      yield { type: "confirm_request", id: "c1", title: "确认" };
+      await confirmGate;
+      yield { type: "confirm_done", id: "c1", approved: true };
+      yield { type: "delta", content: "确认了" };
+      yield { type: "done" };
+    };
+    state.inputEl.value = "再次上翻";
+    const sendP = run('sendMessageNow("s1")');
+    assert.equal(calls.length, 1);
+    calls[0].deferred.resolve(okJson({ messages: [] }));
+    await until(() => state.messagesEl.querySelectorAll(".chat-image").length === 2);
+    // 上翻阅读 → confirm_request 到达（未自动锁定）
+    run("followStick = false");
+    state.messagesEl.scrollTop = 20;
+    state.scrollLatestBtn.classList.add("hidden");
+    releaseMedia();
+    await until(() => state.messagesEl.querySelector(".confirm-block"));
+    assert.equal(run("confirmPendingCards.size"), 1);
+    assert.equal(run("confirmPinnedCards.size"), 0);
+    // 点击回到最新：进入 pinned 锁定
+    run("scrollBottom()");
+    assert.equal(run("confirmPinnedCards.size"), 1);
+    assert.equal(run("confirmScrollLocked()"), true);
+    assert.equal(run("followStick"), true);
+    assert.equal(run("confirmScrollResumeStick"), true);
+    assertConfirmCardVisible(state, "回到最新后（" + mode + "）");
+    assert.equal(state.messagesEl.scrollTop, 20, "卡片已可见时回到最新不跳动");
+    // 锁定期间用户再次主动上翻：改变 scrollTop 并派发 scroll
+    state.messagesEl.scrollTop = 0;
+    state.messagesEl.dispatch("scroll");
+    assert.equal(state.messagesEl.scrollTop, 0, "保持用户上翻后的阅读位置");
+    assert.equal(run("confirmPinnedCards.size"), 0, "用户上翻立即解除自动跟随锁定");
+    assert.equal(run("confirmPendingCards.size"), 1, "待确认卡片记录保留");
+    assert.equal(run("confirmScrollResumeStick"), false, "清除跟随收尾意图");
+    assert.equal(run("followStick"), false, "上翻后 followStick=false");
+    assert.equal(run("confirmScrollLocked()"), false);
+    assert.equal(state.scrollLatestBtn.classList.contains("hidden"), false, "亮出回到最新提示");
+    if (mode === "scroll-back") {
+      // 锁定期间主动滚回底部：重新纳入锁定并优先展示确认卡片
+      const bottomTop = state.messagesEl.scrollHeight - state.messagesEl.clientHeight;
+      state.messagesEl.scrollTop = bottomTop;
+      state.messagesEl.dispatch("scroll");
+      assert.equal(run("confirmPinnedCards.size"), 1, "滚回底部后重新纳入锁定");
+      assert.equal(run("confirmPendingCards.size"), 1);
+      assert.equal(run("confirmScrollLocked()"), true);
+      assert.equal(run("followStick"), true);
+      assert.equal(run("confirmScrollResumeStick"), true);
+      assert.equal(state.messagesEl.scrollTop < bottomTop, true, "优先展示确认卡片而非停到底部");
+      assertConfirmCardVisible(state, "滚回底部重新锁定后");
+      assert.equal(state.scrollLatestBtn.classList.contains("hidden"), true, "重新锁定隐藏提示");
+      // 锁定期间位置未变的 scroll 事件仍是程序化事件，不解除跟随
+      state.messagesEl.dispatch("scroll");
+      assert.equal(run("followStick"), true);
+      assert.equal(run("confirmPinnedCards.size"), 1);
+    }
+    releaseConfirm();
+    await until(() => calls.length >= 2);
+    const history = [
+      { role: "user", content: "再次上翻", ts: "t1" },
+      { role: "assistant", content: "确认了", media: [{ name: "a.png" }, { name: "b.png" }], ts: "t2" },
+    ];
+    calls[1].deferred.resolve(okJson({ messages: history, updated_at: "read-2" }));
+    await sendP;
+    await flush();
+    assert.equal(state.clearCount, clearsBefore, "确认边界不得触发整区重画");
+    assert.equal(run("confirmPendingCards.size"), 0);
+    assert.equal(run("confirmPinnedCards.size"), 0);
+    if (mode === "stay-up") {
+      assert.equal(state.messagesEl.scrollTop, 0, "确认结束后不把上翻用户拉到底部");
+      assert.equal(run("followStick"), false, "确认结束后保持上翻状态");
+    } else {
+      assert.equal(run("followStick"), true, "确认结束后恢复跟随底部");
+      assert.equal(
+        state.messagesEl.scrollTop,
+        state.messagesEl.scrollHeight - state.messagesEl.clientHeight,
+        "确认结束后滚到底部",
+      );
+    }
   }
 });
 

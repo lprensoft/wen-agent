@@ -2255,6 +2255,10 @@ function hideScrollLatest() {
 const confirmPendingCards = new Set();
 const confirmPinnedCards = new Set();
 let confirmScrollResumeStick = false;
+// 锁定期间记录最近一次已知的滚动位置（程序化滚动后的位置或用户滚动处理后的基准）。
+// scroll 事件里只有 scrollTop 真的变了才算用户主动滚动；位置没变的事件（程序化滚动
+// 自己触发的异步事件、测试 dispatch）不得被误判成上翻。
+let confirmKnownScrollTop = null;
 
 function confirmScrollLocked() {
   return confirmPinnedCards.size > 0;
@@ -2280,8 +2284,28 @@ function confirmVisibleHeight(viewRect, fullHeight) {
   return Math.min(fullHeight, visible);
 }
 
-// revealConfirmCard 用真实布局把确认卡片完整摆进有效可见区：优先保证整张卡片
-// 可见，卡片本身高于有效可见区时优先露出底部操作区；已完整可见时不做任何滚动。
+// measureConfirmElement 把元素位置换算到滚动内容坐标：真实浏览器用 getBoundingClientRect，
+// 缺测量能力时回退 offsetTop/offsetHeight。
+function measureConfirmElement(el, viewRect, scrollTop) {
+  if (!el) return null;
+  if (viewRect && typeof el.getBoundingClientRect === "function") {
+    const rect = el.getBoundingClientRect();
+    if (rect && typeof rect.top === "number" && typeof rect.height === "number") {
+      return { top: rect.top - (viewRect.top || 0) + scrollTop, height: rect.height };
+    }
+  }
+  if (typeof el.offsetTop === "number" || typeof el.offsetHeight === "number") {
+    return {
+      top: typeof el.offsetTop === "number" ? el.offsetTop : 0,
+      height: typeof el.offsetHeight === "number" ? el.offsetHeight : 0,
+    };
+  }
+  return null;
+}
+
+// revealConfirmCard 用真实布局把确认卡片完整摆进有效可见区：卡片能整张放进有效区时
+// 保证整卡可见；卡片高于有效区时以底部 .confirm-actions 操作区为目标，保证整块
+// 按钮区完整可见（操作区已完整可见则不动）；缺失操作区测量时回退到卡片底部可见。
 function revealConfirmCard(box) {
   if (!box) return;
   const fullHeight = messagesEl.clientHeight || 0;
@@ -2292,39 +2316,64 @@ function revealConfirmCard(box) {
   const viewHeight = confirmVisibleHeight(viewRect, fullHeight);
   if (viewHeight <= 0) return;
   const scrollTop = messagesEl.scrollTop || 0;
-  let cardTop;
-  let cardHeight;
-  if (viewRect && typeof box.getBoundingClientRect === "function") {
-    const cardRect = box.getBoundingClientRect();
-    cardTop = cardRect.top - (viewRect.top || 0) + scrollTop;
-    cardHeight = cardRect.height || 0;
-  } else {
-    cardTop = typeof box.offsetTop === "number" ? box.offsetTop : 0;
-    cardHeight = typeof box.offsetHeight === "number" ? box.offsetHeight : 0;
-  }
+  const card = measureConfirmElement(box, viewRect, scrollTop);
+  if (!card) return;
+  const cardTop = card.top;
+  const cardHeight = card.height;
   const viewTop = scrollTop;
   const viewBottom = scrollTop + viewHeight;
   const cardBottom = cardTop + cardHeight;
   let next = scrollTop;
-  if (cardHeight >= viewHeight) {
-    // 卡片比有效可见区还高：优先保证底部操作区在可见区内；底部已可见就不动
-    if (cardBottom > viewBottom || cardBottom < viewTop) next = cardBottom - viewHeight;
-  } else if (cardTop < viewTop) {
-    next = cardTop; // 卡片顶部滚出可见区上方：上移到卡片顶部贴齐
-  } else if (cardBottom > viewBottom) {
-    next = cardBottom - viewHeight; // 卡片底部在可见区下方：下移到卡片底部贴齐
+  if (cardHeight <= viewHeight) {
+    // 卡片能完整放进有效可见区：保持整卡可见逻辑，已完整可见时不动
+    if (cardTop < viewTop) {
+      next = cardTop; // 卡片顶部滚出可见区上方：上移到卡片顶部贴齐
+    } else if (cardBottom > viewBottom) {
+      next = cardBottom - viewHeight; // 卡片底部在可见区下方：下移到卡片底部贴齐
+    } else {
+      return;
+    }
   } else {
-    return; // 卡片已经完整可见：保持当前位置，不无谓跳动
+    // 卡片高于有效可见区：以底部操作区为目标，保证按钮区完整可见
+    const actions = typeof box.querySelector === "function"
+      ? box.querySelector(".confirm-actions")
+      : null;
+    const actionsBox = actions ? measureConfirmElement(actions, viewRect, scrollTop) : null;
+    if (actionsBox && actionsBox.height > 0) {
+      const actionTop = actionsBox.top;
+      const actionBottom = actionTop + actionsBox.height;
+      if (actionsBox.height >= viewHeight) {
+        // 操作区本身高于有效区：优先保证其底部（按钮）可见，已可见则不动
+        if (actionBottom > viewBottom || actionBottom < viewTop) next = actionBottom - viewHeight;
+        else return;
+      } else if (actionTop < viewTop) {
+        next = actionTop; // 操作区顶部滚出上方：上移到操作区顶部贴齐
+      } else if (actionBottom > viewBottom) {
+        next = actionBottom - viewHeight; // 操作区底部滚出下方：下移到操作区底部贴齐
+      } else {
+        return; // 操作区已经完整可见：保持当前位置，不无谓跳动
+      }
+    } else if (cardBottom > viewBottom || cardBottom < viewTop) {
+      // 缺失操作区测量时回退到保证卡片底部可见
+      next = cardBottom - viewHeight;
+    } else {
+      return;
+    }
   }
   // 上界仍按真实可滚动范围夹取，不能用扣掉输入框后的高度，否则干脆滚不到卡片。
   const maxScroll = Math.max(0, (messagesEl.scrollHeight || 0) - fullHeight);
   if (next < 0) next = 0;
   if (next > maxScroll) next = maxScroll;
-  if (next !== scrollTop) messagesEl.scrollTop = next;
+  if (next !== scrollTop) {
+    messagesEl.scrollTop = next;
+    // 写入后立刻校准已知位置，程序化滚动产生的 scroll 事件不会被当成用户上翻。
+    if (confirmScrollLocked()) confirmKnownScrollTop = messagesEl.scrollTop || 0;
+  }
 }
 
 function revealLockedConfirmCards() {
   for (const box of confirmPinnedCards) revealConfirmCard(box);
+  if (confirmScrollLocked()) confirmKnownScrollTop = messagesEl.scrollTop || 0;
 }
 
 function pinPendingConfirmCards() {
@@ -2334,6 +2383,7 @@ function pinPendingConfirmCards() {
     confirmScrollResumeStick = true;
   }
   revealLockedConfirmCards();
+  confirmKnownScrollTop = messagesEl.scrollTop || 0;
 }
 
 // lockConfirmScroll 在确认请求到达时调用：任何确认请求都先登记为待确认卡片；
@@ -2365,6 +2415,7 @@ function releaseConfirmScrollLock(box) {
   const resume = confirmScrollResumeStick;
   confirmScrollResumeStick = false;
   confirmPinnedCards.clear();
+  confirmKnownScrollTop = null;
   if (!resume) return;
   followStick = true;
   messagesEl.scrollTop = messagesEl.scrollHeight;
@@ -2374,6 +2425,7 @@ function releaseConfirmScrollLock(box) {
 function releaseAllConfirmScrollLocks() {
   confirmPendingCards.clear();
   confirmPinnedCards.clear();
+  confirmKnownScrollTop = null;
   if (!confirmScrollResumeStick) return;
   confirmScrollResumeStick = false;
   followStick = true;
@@ -2423,8 +2475,25 @@ if (scrollLatestBtn) {
   scrollLatestBtn.addEventListener("click", () => scrollBottom());
 }
 messagesEl.addEventListener("scroll", () => {
-  // 确认卡片处于自动跟随锁定期间：程序化滚动（把卡片摆进视口）不能被误判成上翻
-  if (confirmScrollLocked()) return;
+  const scrollTop = messagesEl.scrollTop || 0;
+  if (confirmScrollLocked()) {
+    // 位置没变的事件（程序化滚动自身触发的异步事件、测试 dispatch）不是用户滚动
+    if (confirmKnownScrollTop !== null && scrollTop === confirmKnownScrollTop) return;
+    if (nearBottom()) {
+      // 用户在锁定期间主动滚回底部：切回跟随，重新纳入锁定并优先展示确认卡片
+      followStick = true;
+      pinPendingConfirmCards();
+      hideScrollLatest();
+    } else {
+      // 用户在锁定期间主动上翻：解除自动跟随但保留待确认记录，保持当前阅读位置
+      confirmPinnedCards.clear();
+      confirmScrollResumeStick = false;
+      confirmKnownScrollTop = null;
+      followStick = false;
+      if (scrollLatestBtn) scrollLatestBtn.classList.remove("hidden");
+    }
+    return;
+  }
   followStick = nearBottom();
   if (followStick) {
     if (confirmPendingCards.size > 0) {
@@ -2432,6 +2501,8 @@ messagesEl.addEventListener("scroll", () => {
       pinPendingConfirmCards();
     }
     hideScrollLatest();
+  } else if (confirmPendingCards.size > 0 && scrollLatestBtn) {
+    scrollLatestBtn.classList.remove("hidden");
   }
 });
 
