@@ -1534,11 +1534,19 @@ function isUserBubbleNode(node) {
   return !!(cls && cls.contains("msg") && cls.contains("user"));
 }
 
+// isHistoryUserBubble 判断用户气泡是否由 renderHistory 从服务端历史渲染而来。
+// 未落盘的乐观气泡（失败残留、重试补挂）与本地命令气泡没有对应的历史条目，
+// 计数锚点相对位置时必须排除，否则重发同文消息会被误判成歧义。
+function isHistoryUserBubble(node) {
+  return isUserBubbleNode(node) && !!(node.dataset && node.dataset.fromHistory === "1");
+}
+
 // promptBlockSigFromDom 从提示词块所在位置向前找最近一条 .msg.user（跳过中间可能
 // 存在的回复、思考、工具与系统块），提取该用户气泡的签名；找不到前置用户消息时返回 null。
-// 同时记下锚点之前同签名气泡的条数 beforeSame：重绘后同签名气泡总数必须等于
-// beforeSame + 1（锚点自身），才能确定本轮消息仍处在同一相对位置；重复/归一化后
-// 同文的场景只靠文本无法区分归属，多一条或少一条都按歧义处理。
+// 同时记下锚点之前「真正来自历史渲染」的同签名气泡条数 beforeSame：重绘后同签名
+// 气泡总数必须等于 beforeSame + 1（锚点自身），才能确定本轮消息仍处在同一相对位置；
+// 重复/归一化后同文的场景只靠文本无法区分归属，多一条或少一条都按歧义处理。
+// 乐观气泡与命令气泡不计入 beforeSame：它们不会出现在重绘后的历史里。
 function promptBlockSigFromDom(el) {
   const kids = (messagesEl && messagesEl.children) || [];
   let at = -1;
@@ -1559,7 +1567,7 @@ function promptBlockSigFromDom(el) {
   const sig = userAnchorSig(kids[anchorAt]);
   let beforeSame = 0;
   for (let i = 0; i < anchorAt; i++) {
-    if (isUserBubbleNode(kids[i]) && sameAnchorSig(sig, userAnchorSig(kids[i]))) beforeSame++;
+    if (isHistoryUserBubble(kids[i]) && sameAnchorSig(sig, userAnchorSig(kids[i]))) beforeSame++;
   }
   return { text: sig.text, images: sig.images, files: sig.files, beforeSame };
 }
@@ -1602,9 +1610,14 @@ function restorePromptBlocks(entries) {
       ? messagesEl.querySelectorAll(".prompt-block")
       : [],
   );
-  const users = typeof messagesEl.querySelectorAll === "function"
+  // 只在历史渲染出的 .msg.user 里找锚点：乐观气泡/命令气泡不属于落盘历史。
+  const renderedUsers = typeof messagesEl.querySelectorAll === "function"
     ? messagesEl.querySelectorAll(".msg.user")
     : [];
+  const users = [];
+  for (const u of renderedUsers) {
+    if (isHistoryUserBubble(u)) users.push(u);
+  }
   const userSigs = [];
   for (const u of users) userSigs.push(userAnchorSig(u));
   const afterByAnchor = new Map();
@@ -2545,7 +2558,11 @@ function renderHistory(messages) {
         .filter((img) => img.name)
         .map((img) => imageSrc(img.name));
       const files = (m.files || []).filter((file) => file.name || file.stored);
-      addBubble("user", m.content, images, files);
+      const bubble = addBubble("user", m.content, images, files);
+      const wrap = bubble && bubble.parentElement;
+      // 打上历史来源标记：提示词锚点的 beforeSame 只统计真正来自历史渲染的用户
+      // 气泡，乐观气泡与命令气泡不参与计数，避免重发同文时误判成歧义。
+      if (wrap && wrap.dataset) wrap.dataset.fromHistory = "1";
     } else if (m.role === "assistant") {
       if (m.reasoning_content) addThinkingBlock(m.reasoning_content, false);
       // 她发出去的图片挂在 assistant 消息上（m.media），只给界面看

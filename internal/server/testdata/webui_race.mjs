@@ -2949,6 +2949,69 @@ test("P3 重复文本气泡按捕获时同签名数量消歧，未落盘或混�
   }
 });
 
+test("P3 失败残留乐观气泡不计入 beforeSame，重发同文后提示词块仍紧跟本轮消息", async () => {
+  const { state, calls, run } = await makeComboCtx();
+  state.currentSession = "s1";
+  state.sessionEpoch = 2;
+  state.renderedFp = "0|";
+  state.filters.prompt = true;
+
+  // 首轮：可重试错误 retry_of=""，refreshFp 不重绘，DOM 留下乐观 dup 气泡与旧提示词块。
+  state.inputEl.value = "dup";
+  state.sseQueue.push([
+    { type: "prompt", prompt: { messages: [{ role: "user", content: "dup" }], n: 1 } },
+    { type: "error", retryable: true, error: "boom-first", retry_of: "" },
+  ]);
+  const first = run('sendMessageNow("s1")');
+  assert.equal(calls.length, 1);
+  calls[0].deferred.resolve(okJson({ messages: [] }));
+  await until(() => calls.length >= 2);
+  assert.equal(calls[1].url, "/api/sessions/s1");
+  calls[1].deferred.resolve(okJson({ messages: [], updated_at: "" }));
+  await first;
+  await flush();
+  assert.equal(state.messagesEl.querySelectorAll(".msg.user").length, 1, "首轮失败后乐观气泡仍在");
+  assert.equal(state.messagesEl.querySelectorAll(".prompt-block").length, 1, "首轮旧提示词块仍在");
+  assert.equal(state.messagesEl.querySelectorAll(".msg-retry").length, 1);
+
+  // 用户忽略重试，直接再次发送同文本 dup。
+  state.inputEl.value = "dup";
+  state.sseQueue.push([
+    { type: "prompt", prompt: { messages: [{ role: "user", content: "dup" }], n: 2 } },
+    { type: "delta", content: "new-a" },
+    { type: "done" },
+  ]);
+  const second = run('sendMessageNow("s1")');
+  assert.equal(calls.length, 3, "第二次发送发起 /api/chat");
+  assert.equal(calls[2].url, "/api/chat");
+  assert.equal(state.messagesEl.querySelectorAll(".msg-retry").length, 0, "开始新发送清除旧重试入口");
+  await run("syncCurrentSession()");
+  assert.equal(state.syncDirty, true);
+  assert.equal(state.messagesEl.querySelectorAll(".msg.user").length, 2, "上一轮残留的乐观气泡仍在 DOM");
+
+  calls[2].deferred.resolve(okJson({ messages: [] }));
+  await until(() => calls.length >= 4);
+  assert.equal(calls[3].url, "/api/sessions/s1");
+  const beforeRedrawPrompts = state.messagesEl.querySelectorAll(".prompt-block");
+  const promptNode = beforeRedrawPrompts[beforeRedrawPrompts.length - 1];
+  assert.ok(promptNode, "第二轮提示词块已创建");
+
+  calls[3].deferred.resolve(okJson({
+    messages: [
+      { role: "user", content: "dup", ts: "t1" },
+      { role: "assistant", content: "new-a", ts: "t2" },
+    ],
+    updated_at: "read-2",
+  }));
+  await second;
+  const prompts = state.messagesEl.querySelectorAll(".prompt-block");
+  assert.equal(prompts.length, 1, "重绘后只保留本轮提示词块");
+  assert.equal(prompts[0], promptNode);
+  assertPromptAfterUser(state.messagesEl, "dup", [promptNode], "new-a");
+  const kids = state.messagesEl.children;
+  assert.equal(kids.indexOf(promptNode) === kids.length - 1, false, "提示词块不得退化到末尾");
+});
+
 let failed = 0;
 for (const t of tests) {
   try {
