@@ -38,6 +38,8 @@ const CHUNKS = {
   releaseFailedDraftFn: slice("function releaseFailedDraft(sessionId) {", "// 等待当前排队的附件读取全部落地"),
   formatArgs: slice("function formatArgs(args) {", "function addError(text, onRetry) {"),
   addImages: slice("function addImages(container, images, before = null) {", "// openImageViewer 打开一张原图"),
+  bubbleParts: slice("function ensureBubbleMedia(bubble) {", "function addImages(container, images, before = null) {"),
+  noticeDedupe: slice("// ---------- 会话注记去重 ----------", "function renderHistory(messages) {"),
 };
 
 // makeVmTimers 为每个测试上下文提供确定性定时器：不依赖真实时钟，超时由测试
@@ -644,6 +646,11 @@ async function makeComboCtx(realDraft = false) {
   state.inputEl.focus = () => {};
   state.t = (k, p) => (p ? k + ":" + JSON.stringify(p) : k);
   state.errText = (e) => (e && e.message) || String(e);
+  state.parseTS = (s) => {
+    if (!s) return 0;
+    const ms = Date.parse(String(s).replace(/(\.\d{3})\d+/, "$1"));
+    return ms > 0 ? ms : 0;
+  };
   state.withLang = (u) => u;
   state.showToast = (msg, kind) => {
     state.toastCalls.push({ msg, kind });
@@ -709,10 +716,11 @@ async function makeComboCtx(realDraft = false) {
     state.messagesEl.appendChild(el);
     return el;
   };
-  state.addSysBlock = (text, kind) => {
+  state.addSysBlock = (text, kind, ts) => {
     const el = doc.createElement("div");
     el.className = "sys-block";
     if (kind) el.dataset.kind = kind;
+    if (ts) el.dataset.ts = String(ts);
     el.textContent = text;
     state.messagesEl.appendChild(el);
     return el;
@@ -779,29 +787,45 @@ async function makeComboCtx(realDraft = false) {
     bubble.className = role === "assistant" ? "bubble md" : "bubble";
     if (role === "assistant") {
       bubble._rawText = text || "";
-      if (text) bubble.textContent = text;
-    }
-    for (const src of images || []) {
-      const img = doc.createElement("img");
-      img.className = "chat-image";
-      img.src = src;
-      bubble.appendChild(img);
-    }
-    for (const f of files || []) {
-      const card = doc.createElement("div");
-      card.className = "chat-file";
-      const name = doc.createElement("span");
-      name.className = "chat-file-name";
-      name.textContent = f.name || "";
-      card.appendChild(name);
-      if (f.url) card.dataset.url = f.url;
-      if (f.stored) card.dataset.stored = f.stored;
-      bubble.appendChild(card);
-    }
-    if (role !== "assistant" && text) {
-      const line = doc.createElement("div");
-      line.textContent = text;
-      bubble.appendChild(line);
+      // 与生产的 addBubble 一致：图片容器在前、Markdown 正文容器在后。
+      if (images && images.length) {
+        const media = doc.createElement("div");
+        media.className = "bubble-media";
+        for (const src of images) {
+          const img = doc.createElement("img");
+          img.className = "chat-image";
+          img.src = src;
+          media.appendChild(img);
+        }
+        bubble.appendChild(media);
+      }
+      const body = doc.createElement("div");
+      body.className = "bubble-body md-body";
+      state.renderMarkdown(body, text || "");
+      bubble.appendChild(body);
+    } else {
+      for (const src of images || []) {
+        const img = doc.createElement("img");
+        img.className = "chat-image";
+        img.src = src;
+        bubble.appendChild(img);
+      }
+      for (const f of files || []) {
+        const card = doc.createElement("div");
+        card.className = "chat-file";
+        const name = doc.createElement("span");
+        name.className = "chat-file-name";
+        name.textContent = f.name || "";
+        card.appendChild(name);
+        if (f.url) card.dataset.url = f.url;
+        if (f.stored) card.dataset.stored = f.stored;
+        bubble.appendChild(card);
+      }
+      if (text) {
+        const line = doc.createElement("div");
+        line.textContent = text;
+        bubble.appendChild(line);
+      }
     }
     wrap.appendChild(bubble);
     if (role === "assistant") {
@@ -860,7 +884,7 @@ async function makeComboCtx(realDraft = false) {
     return d.promise;
   };
   const ctx = vm.createContext(state);
-  const names = ["sync", "sending", "sendNow", "renderHistory", "addError", "sessionNotice", "promptBlock", "handleTurn", "runCompact", "formatArgs", "addImages"];
+  const names = ["sync", "sending", "noticeDedupe", "bubbleParts", "sendNow", "renderHistory", "addError", "sessionNotice", "promptBlock", "handleTurn", "runCompact", "formatArgs", "addImages"];
   if (realDraft) names.push("failedDraft", "releaseFailedDraftFn");
   for (const name of names) {
     vm.runInContext(CHUNKS[name], ctx, { filename: "app.js:" + name });
@@ -4937,6 +4961,357 @@ test("P3 runCompact 压缩进度块标记为纯 UI，残留时不被当成历史
   assert.equal(state.renderedFp, "2|t2");
   assert.equal(state.markReadCalls.length, 1);
   assert.equal(state.markReadCalls[0].mark, "read-2");
+});
+
+test("P2 延迟到达的 notice 事件不重复显示注记，连续普通轮询后仍只有一条", async () => {
+  const noticeTs = "2026-12-20T10:00:00.000Z";
+  const noticeMsg = { kind: "notice", role: "system", content: "后台注记", ts: noticeTs };
+  const { state, calls, run } = await makeComboCtx();
+  state.currentSession = "s1";
+  state.sessionEpoch = 2;
+  state.currentDomain = "old-domain";
+  const old = [{ role: "user", content: "旧", ts: "t1" }];
+  state.renderedFp = "1|t1";
+  run(`renderHistory(${JSON.stringify(old)})`);
+  const clearsBefore = state.clearCount;
+  const next = [
+    { role: "user", content: "旧", ts: "t1" },
+    { role: "assistant", content: "新", ts: "t2" },
+    noticeMsg,
+  ];
+  const refresh = run("refreshFp()");
+  assert.equal(calls.length, 1);
+  calls[0].deferred.resolve(okJson({ messages: next, updated_at: "read-3" }));
+  await until(() => calls.length >= 2);
+  assert.equal(calls[1].url, "/api/sessions/s1", "历史不一致触发强制重画");
+  calls[1].deferred.resolve(okJson({ messages: next, updated_at: "read-3" }));
+  await until(() => state.renderedFp === "3|" + noticeTs);
+  await refresh;
+  assert.equal(state.clearCount, clearsBefore + 1, "强制重画一次补齐注记");
+  let notes = state.messagesEl.querySelectorAll(".sys-block");
+  assert.equal(notes.length, 1);
+  assert.equal(notes[0].dataset.kind, "notice");
+  assert.equal(notes[0].dataset.ts, noticeTs, "历史渲染的 notice 节点带 data-ts");
+
+  // 延迟的实时 notice 事件在强制重画后到达：同会话同 ts 已显示，不再重复追加。
+  run(`handleNoticeEvent(${JSON.stringify({
+    type: "notice", session_id: "s1", content: "后台注记", ts: noticeTs,
+  })})`);
+  notes = state.messagesEl.querySelectorAll(".sys-block");
+  assert.equal(notes.length, 1, "延迟 notice 事件不得重复追加");
+  assert.equal(state.clearCount, clearsBefore + 1, "重复事件不得触发重画");
+
+  // 连续普通轮询：指纹一致走轻量校准，注记仍只有一条。
+  for (let i = 0; i < 2; i++) {
+    const poll = run("syncCurrentSession()");
+    assert.equal(calls.length, 3 + i);
+    calls[2 + i].deferred.resolve(okJson({ messages: next, updated_at: "read-3" }));
+    await poll;
+  }
+  notes = state.messagesEl.querySelectorAll(".sys-block");
+  assert.equal(notes.length, 1, "连续普通轮询后仍只有一条注记");
+  assert.equal(state.clearCount, clearsBefore + 1, "普通轮询不得重画");
+});
+
+test("P2 注记去重按会话与时间戳隔离：实时后重绘不重复、不同 ts 都显示、无 ts 保持追加", async () => {
+  const ts1 = "2026-12-20T10:00:00.000Z";
+  const ts2 = "2026-12-20T10:00:05.000Z";
+  const { state, run } = await makeComboCtx();
+  state.currentSession = "s1";
+  state.sessionEpoch = 2;
+  run("renderHistory([])");
+
+  // 实时追加先到，随后历史重绘同一 ts 注记：不得重复。
+  run(`handleNoticeEvent(${JSON.stringify({ session_id: "s1", content: "同文注记", ts: ts1 })})`);
+  let notes = state.messagesEl.querySelectorAll(".sys-block");
+  assert.equal(notes.length, 1);
+  assert.equal(notes[0].dataset.ts, ts1, "实时追加的 notice 节点同样带 data-ts");
+  run(`renderHistory(${JSON.stringify([
+    { kind: "notice", role: "system", content: "同文注记", ts: ts1 },
+  ])})`);
+  notes = state.messagesEl.querySelectorAll(".sys-block");
+  assert.equal(notes.length, 1, "历史重绘不重复显示已实时追加的同 ts 注记");
+  assert.equal(notes[0].dataset.ts, ts1);
+  // 历史重绘后迟到的同 ts 实时事件仍被抑制。
+  run(`handleNoticeEvent(${JSON.stringify({ session_id: "s1", content: "同文注记", ts: ts1 })})`);
+  assert.equal(state.messagesEl.querySelectorAll(".sys-block").length, 1, "历史重绘后重复事件仍被抑制");
+
+  // 不同 ts 的同文注记都要显示。
+  run(`handleNoticeEvent(${JSON.stringify({ session_id: "s1", content: "同文注记", ts: ts2 })})`);
+  notes = state.messagesEl.querySelectorAll(".sys-block");
+  assert.equal(notes.length, 2, "不同 ts 的同文注记保持各自显示");
+  assert.equal(notes[1].dataset.ts, ts2);
+
+  // 没有 ts 的旧报文无法去重：保持现有行为照常追加。
+  run(`handleNoticeEvent(${JSON.stringify({ session_id: "s1", content: "无时间戳" })})`);
+  run(`handleNoticeEvent(${JSON.stringify({ session_id: "s1", content: "无时间戳" })})`);
+  notes = state.messagesEl.querySelectorAll(".sys-block");
+  assert.equal(notes.length, 4, "没有 ts 时无法去重，照常追加");
+
+  // 切换会话：同一 ts 在另一个会话里仍要显示，两边延迟事件互不压制。
+  state.currentSession = "s2";
+  run(`renderHistory(${JSON.stringify([
+    { kind: "notice", role: "system", content: "s2同ts", ts: ts1 },
+  ])})`);
+  notes = state.messagesEl.querySelectorAll(".sys-block");
+  assert.equal(notes.length, 1, "不同会话的相同 ts 注记不得被前一会话压制");
+  assert.equal(notes[0].dataset.ts, ts1);
+  run(`handleNoticeEvent(${JSON.stringify({ session_id: "s2", content: "s2同ts", ts: ts1 })})`);
+  assert.equal(state.messagesEl.querySelectorAll(".sys-block").length, 1, "s2 重复事件被抑制");
+
+  state.currentSession = "s1";
+  run(`renderHistory(${JSON.stringify([
+    { kind: "notice", role: "system", content: "同文注记", ts: ts1 },
+    { kind: "notice", role: "system", content: "同文注记", ts: ts2 },
+  ])})`);
+  assert.equal(state.messagesEl.querySelectorAll(".sys-block").length, 2, "切回 s1 历史注记完整重现");
+  run(`handleNoticeEvent(${JSON.stringify({ session_id: "s1", content: "同文注记", ts: ts1 })})`);
+  run(`handleNoticeEvent(${JSON.stringify({ session_id: "s2", content: "s2同ts", ts: ts1 })})`);
+  assert.equal(state.messagesEl.querySelectorAll(".sys-block").length, 2, "切换会话后延迟事件不串会话也不重复");
+});
+
+test("P3 media 事件立即显示临时图片，确认等待期间可见且定稿后才计入历史签名", async () => {
+  // confirm 后还有正文 delta：等待期间图片已可见，确认后归并进正文气泡不丢不重。
+  {
+    const { state, calls, run } = await makeComboCtx();
+    state.currentSession = "s1";
+    state.sessionEpoch = 2;
+    state.renderedFp = "0|";
+    run("renderHistory([])");
+    const clearsBefore = state.clearCount;
+    const snapshots = [];
+    const snapshot = () => {
+      const imgs = state.messagesEl.querySelectorAll(".chat-image");
+      const sigs = run("domHistorySigs()");
+      snapshots.push({
+        images: imgs.length,
+        imgEls: imgs.slice(),
+        sigKinds: sigs.map((s) => s.kind),
+        sigImages: sigs.map((s) => s.images),
+        tempNodes: state.messagesEl.children.filter(
+          (n) => n.dataset && n.dataset.streamTemp === "1",
+        ).length,
+      });
+    };
+    state.addConfirmBlock = () => {
+      snapshot(); // confirm_request 到达：等待用户确认期间
+      return { el: state.document.createElement("div"), settle() { snapshot(); } }; // confirm_done
+    };
+    state.inputEl.value = "确认后发";
+    state.sseQueue.push([
+      { type: "delta", content: "稍等" },
+      { type: "tool_start", tool_call_id: "t1", tool_name: "media_send", tool_args: {} },
+      { type: "media", media: [{ name: "c.png" }] },
+      { type: "confirm_request", id: "c1", title: "确认" },
+      { type: "confirm_done", id: "c1", approved: true },
+      { type: "tool_result", tool_call_id: "t1", tool_result: "sent" },
+      { type: "delta", content: "确认了" },
+      { type: "done" },
+    ]);
+    const sendP = run('sendMessageNow("s1")');
+    assert.equal(calls.length, 1);
+    calls[0].deferred.resolve(okJson({ messages: [] }));
+    await until(() => calls.length >= 2);
+    assert.equal(calls[1].url, "/api/sessions/s1", "发送收尾走 refreshFp");
+    const history = [
+      { role: "user", content: "确认后发", ts: "t1" },
+      {
+        role: "assistant",
+        content: "稍等",
+        tool_calls: [{ id: "t1", name: "media_send", arguments: "{}" }],
+        ts: "t2",
+      },
+      { role: "tool", tool_call_id: "t1", content: "sent", ts: "t2a" },
+      { role: "assistant", content: "确认了", media: [{ name: "c.png" }], ts: "t3" },
+    ];
+    calls[1].deferred.resolve(okJson({ messages: history, updated_at: "read-3" }));
+    await sendP;
+    await flush();
+    assert.equal(calls.length, 2, "confirm 边界不得追加强制同步");
+    assert.equal(state.clearCount, clearsBefore, "confirm 边界不得触发整区重画");
+    assert.equal(snapshots.length, 2, "confirm_request 与 confirm_done 期间均完成检查");
+    for (const snap of snapshots) {
+      assert.equal(snap.images, 1, "确认等待期间已发送图片必须可见");
+      assert.equal(snap.tempNodes, 1, "未定稿前临时图片气泡带临时标记");
+      assert.equal(snap.sigKinds.filter((k) => k === "assistant").length, 1, "临时媒体气泡定稿前不得计入可见历史签名");
+      assert.equal(snap.sigImages.every((n) => n === 0), true, "临时媒体气泡的图片不得计入历史签名");
+    }
+    assert.equal(
+      state.messagesEl.children.filter((n) => n.dataset && n.dataset.streamTemp === "1").length,
+      0,
+      "定稿后临时标记必须移除",
+    );
+    const assistants = state.messagesEl.querySelectorAll(".msg.assistant");
+    assert.equal(assistants.length, 2);
+    assert.equal(assistants[1].querySelectorAll(".chat-image").length, 1);
+    assert.equal(
+      assistants[1].querySelectorAll(".chat-image")[0],
+      snapshots[0].imgEls[0],
+      "确认后正文复用同一图片节点，不丢不重",
+    );
+    assert.equal(assistants[1].querySelector(".bubble")._rawText, "确认了");
+    assert.equal(run(`historyMatchesDom(${JSON.stringify(history)})`), true, "定稿后临时气泡必须计入并匹配历史签名");
+    assert.equal(state.renderedFp, "4|t3");
+    assert.equal(state.markReadCalls.length, 1);
+    assert.equal(state.markReadCalls[0].mark, "read-3");
+  }
+
+  // confirm 后直接 done（无正文）：等待期间可见，收尾定稿为正式图片气泡。
+  {
+    const { state, calls, run } = await makeComboCtx();
+    state.currentSession = "s1";
+    state.sessionEpoch = 2;
+    state.renderedFp = "0|";
+    run("renderHistory([])");
+    const clearsBefore = state.clearCount;
+    const snapshots = [];
+    const snapshot = () => {
+      const imgs = state.messagesEl.querySelectorAll(".chat-image");
+      snapshots.push({ images: imgs.length, imgEls: imgs.slice() });
+    };
+    state.addConfirmBlock = () => {
+      snapshot();
+      return { el: state.document.createElement("div"), settle() { snapshot(); } };
+    };
+    state.inputEl.value = "只发图确认";
+    state.sseQueue.push([
+      { type: "delta", content: "稍等" },
+      { type: "tool_start", tool_call_id: "t1", tool_name: "media_send", tool_args: {} },
+      { type: "media", media: [{ name: "d.png" }] },
+      { type: "confirm_request", id: "c1", title: "确认" },
+      { type: "confirm_done", id: "c1", approved: true },
+      { type: "tool_result", tool_call_id: "t1", tool_result: "sent" },
+      { type: "done" },
+    ]);
+    const sendP = run('sendMessageNow("s1")');
+    assert.equal(calls.length, 1);
+    calls[0].deferred.resolve(okJson({ messages: [] }));
+    await until(() => calls.length >= 2);
+    assert.equal(calls[1].url, "/api/sessions/s1");
+    const history = [
+      { role: "user", content: "只发图确认", ts: "t1" },
+      {
+        role: "assistant",
+        content: "稍等",
+        tool_calls: [{ id: "t1", name: "media_send", arguments: "{}" }],
+        ts: "t2",
+      },
+      { role: "tool", tool_call_id: "t1", content: "sent", ts: "t2a" },
+      { role: "assistant", content: "", media: [{ name: "d.png" }], ts: "t3" },
+    ];
+    calls[1].deferred.resolve(okJson({ messages: history, updated_at: "read-3" }));
+    await sendP;
+    await flush();
+    assert.equal(calls.length, 2, "confirm + done 不得追加强制同步");
+    assert.equal(state.clearCount, clearsBefore, "confirm + done 不得触发整区重画");
+    assert.equal(snapshots.length, 2);
+    assert.equal(snapshots[0].images, 1, "确认等待期间图片必须可见");
+    const assistants = state.messagesEl.querySelectorAll(".msg.assistant");
+    const tools = state.messagesEl.querySelectorAll(".tool-block");
+    assert.equal(assistants.length, 2, "done 定稿后图片占独立助手气泡");
+    assert.equal(tools.length, 1);
+    const kids = state.messagesEl.children;
+    assert.equal(
+      kids.indexOf(assistants[0]) < kids.indexOf(tools[0])
+        && kids.indexOf(tools[0]) < kids.indexOf(assistants[1]),
+      true,
+      "图片助手气泡排在工具块之后",
+    );
+    assert.equal(assistants[1].querySelectorAll(".chat-image").length, 1);
+    assert.equal(assistants[1].querySelectorAll(".chat-image")[0], snapshots[0].imgEls[0], "图片节点保持同一份");
+    assert.equal(assistants[1].querySelector(".bubble")._rawText, "");
+    assert.equal(
+      state.messagesEl.children.filter((n) => n.dataset && n.dataset.streamTemp === "1").length,
+      0,
+      "done 定稿后临时标记移除",
+    );
+    assert.equal(run(`historyMatchesDom(${JSON.stringify(history)})`), true, "定稿后计入历史签名并与历史一致");
+    assert.equal(state.renderedFp, "4|t3");
+  }
+});
+
+test("P3 流式 delta 只刷新正文容器，图片节点与容器跨多次增量保持不变", async () => {
+  const { state, calls, run } = await makeComboCtx();
+  state.currentSession = "s1";
+  state.sessionEpoch = 2;
+  state.renderedFp = "0|";
+  run("renderHistory([])");
+  const clearsBefore = state.clearCount;
+  const snapshots = [];
+  const baseRender = state.renderMarkdown;
+  state.renderMarkdown = (el, raw) => {
+    baseRender(el, raw);
+    if (!raw) return;
+    const bubble = el.parentElement;
+    const wrap = bubble && bubble.parentElement;
+    const imgs = state.messagesEl.querySelectorAll(".chat-image");
+    snapshots.push({
+      raw: el.textContent,
+      bubbleRaw: bubble ? bubble._rawText : "",
+      bodyEl: el,
+      imgCount: imgs.length,
+      imgEls: imgs.slice(),
+      structure: bubble ? bubble.children.map((c) => c.className) : [],
+      connected: !!(wrap && wrap.parentNode === state.messagesEl),
+    });
+  };
+  state.inputEl.value = "看图";
+  state.sseQueue.push([
+    { type: "media", media: [{ name: "p.png" }] },
+    { type: "delta", content: "第一段" },
+    { type: "delta", content: "第二句" },
+    { type: "done" },
+  ]);
+  const sendP = run('sendMessageNow("s1")');
+  assert.equal(calls.length, 1);
+  calls[0].deferred.resolve(okJson({ messages: [] }));
+  await until(() => calls.length >= 2);
+  assert.equal(calls[1].url, "/api/sessions/s1", "发送收尾走 refreshFp");
+  const history = [
+    { role: "user", content: "看图", ts: "t1" },
+    { role: "assistant", content: "第一段第二句", media: [{ name: "p.png" }], ts: "t2" },
+  ];
+  calls[1].deferred.resolve(okJson({ messages: history, updated_at: "read-2" }));
+  await sendP;
+  await flush();
+  assert.equal(calls.length, 2, "流式正文增量不得触发额外同步");
+  assert.equal(state.clearCount, clearsBefore, "增量刷新不得整区重画");
+  assert.equal(state.renderedFp, "2|t2");
+  assert.equal(state.markReadCalls.length, 1);
+  assert.equal(snapshots.length, 2, "两个 delta 各触发一次正文渲染");
+  assert.equal(snapshots[0].raw, "第一段");
+  assert.equal(snapshots[1].raw, "第一段第二句");
+  assert.equal(snapshots[0].bubbleRaw, "第一段");
+  assert.equal(snapshots[1].bubbleRaw, "第一段第二句");
+  assert.equal(snapshots[0].imgCount, 1);
+  assert.equal(snapshots[1].imgCount, 1, "图片数量不增不减");
+  assert.equal(snapshots[0].imgEls[0], snapshots[1].imgEls[0], "首个图片节点在多次 delta 后仍是同一节点");
+  assert.equal(snapshots[0].bodyEl, snapshots[1].bodyEl, "正文容器跨 delta 保持不变");
+  assert.equal(snapshots[1].connected, true, "图片气泡仍在消息区");
+  for (const snap of snapshots) {
+    const mediaIdx = snap.structure.findIndex((c) => c.split(/\s+/).includes("bubble-media"));
+    const bodyIdx = snap.structure.findIndex((c) => c.split(/\s+/).includes("bubble-body"));
+    assert.equal(mediaIdx >= 0 && bodyIdx > mediaIdx, true, "图片容器必须在正文容器之前");
+  }
+  const firstImg = snapshots[0].imgEls[0];
+  const assistants = state.messagesEl.querySelectorAll(".msg.assistant");
+  assert.equal(assistants.length, 1);
+  assert.equal(assistants[0].querySelectorAll(".chat-image").length, 1);
+  assert.equal(assistants[0].querySelectorAll(".chat-image")[0], firstImg, "最终 DOM 中仍是同一图片节点");
+  assert.equal(assistants[0].querySelectorAll(".bubble-media")[0].querySelectorAll(".chat-image")[0], firstImg, "图片节点始终在图片容器里");
+  assert.equal(assistants[0].querySelector(".bubble-body").textContent, "第一段第二句", "正文内容正确更新");
+  assert.equal(assistants[0].querySelector(".bubble")._rawText, "第一段第二句");
+  assert.equal(run(`historyMatchesDom(${JSON.stringify(history)})`), true, "流式结构与历史签名一致");
+
+  // 历史重绘生成的助手气泡同样采用图片容器 + 正文容器结构。
+  run(`renderHistory(${JSON.stringify(history)})`);
+  assert.equal(run(`historyMatchesDom(${JSON.stringify(history)})`), true, "历史重绘与流式结构签名一致");
+  const histAssistant = state.messagesEl.querySelectorAll(".msg.assistant")[0];
+  const histBubble = histAssistant.querySelector(".bubble");
+  assert.equal(histAssistant.querySelectorAll(".chat-image").length, 1);
+  assert.equal(histAssistant.querySelector(".bubble-body").textContent, "第一段第二句");
+  assert.equal(histBubble.children[0].classList.contains("bubble-media"), true, "历史气泡图片容器在前");
+  assert.equal(histBubble.children[1].classList.contains("bubble-body"), true, "历史气泡正文容器在后");
 });
 
 let failed = 0;

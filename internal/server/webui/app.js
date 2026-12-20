@@ -1828,7 +1828,8 @@ function domHistorySigs() {
         if (!isHistoryUserBubble(node)) continue;
         out.push(bubbleSigFromNode(node));
       } else if (cls.contains("assistant")) {
-        out.push(bubbleSigFromNode(node));
+        // 流式媒体临时气泡在定稿前不参与历史比对；定稿会移除该标记并计入签名。
+        if (!(node.dataset && node.dataset.streamTemp)) out.push(bubbleSigFromNode(node));
       }
       continue;
     }
@@ -2275,9 +2276,10 @@ function addBubble(role, text, images = [], files = []) {
   bubble.className = "bubble";
   if (role === "assistant") {
     bubble.classList.add("md");
-    renderMarkdown(bubble, text);
-    // 图片是在工具执行中发出去的，接着才是这一轮的话：排在正文之前。
-    addImages(bubble, images, bubble.firstChild);
+    // 图片容器与 Markdown 正文容器分离：流式增量只刷新正文，图片节点保持不变。
+    // 图片是在工具执行中发出去的，接着才是这一轮的话：图片容器排在正文之前。
+    if (images && images.length) addImages(ensureBubbleMedia(bubble), images);
+    renderMarkdown(ensureBubbleBody(bubble), text);
   } else {
     addImages(bubble, images);
     addFileCards(bubble, files);
@@ -2313,6 +2315,32 @@ function addBubble(role, text, images = [], files = []) {
 // 会话图片的地址。助手发出去的图片与用户发来的共用同一个附件接口。
 function imageSrc(name) {
   return `/api/sessions/${encodeURIComponent(currentSession)}/images/${encodeURIComponent(name)}`;
+}
+
+// ensureBubbleMedia 取/建助手气泡里的图片容器。图片容器固定在正文容器之前，
+// 流式增量只重建正文，图片节点（及图片查看器的焦点）因此跨 delta 保持同一份。
+function ensureBubbleMedia(bubble) {
+  const existing = typeof bubble.querySelector === "function"
+    ? bubble.querySelector(".bubble-media") : null;
+  if (existing) return existing;
+  const media = document.createElement("div");
+  media.className = "bubble-media";
+  const body = typeof bubble.querySelector === "function"
+    ? bubble.querySelector(".bubble-body") : null;
+  if (body) bubble.insertBefore(media, body);
+  else bubble.appendChild(media);
+  return media;
+}
+
+// ensureBubbleBody 取/建助手气泡里的 Markdown 正文容器。
+function ensureBubbleBody(bubble) {
+  const existing = typeof bubble.querySelector === "function"
+    ? bubble.querySelector(".bubble-body") : null;
+  if (existing) return existing;
+  const body = document.createElement("div");
+  body.className = "bubble-body";
+  bubble.appendChild(body);
+  return body;
 }
 
 // addImages 把一组图片地址塞进容器；before 非空时插在它前面（用于「先图后话」）。
@@ -2413,11 +2441,13 @@ function addFileCards(container, files) {
 }
 
 // kind 供显示内容筛选按块过滤；不传表示不受筛选影响（如「已停止生成」这类提示）
-function addSysBlock(text, kind) {
+function addSysBlock(text, kind, ts) {
   hideHint();
   const div = document.createElement("div");
   div.className = "sys-block";
   if (kind) div.dataset.kind = kind;
+  // 历史注记带时间戳：与常驻 SSE 的 notice 事件按会话 + ts 去重。
+  if (ts) div.dataset.ts = String(ts);
   div.textContent = text;
   messagesEl.appendChild(div);
   followBottom();
@@ -2879,8 +2909,55 @@ function addConfirmBlock(ev) {
   return { el: box, settle };
 }
 
+// ---------- 会话注记去重 ----------
+// 历史渲染与常驻 SSE 通道可能先后送达同一条已落盘注记（同一会话 + 同一时间戳）：
+// 例如 refreshFp 先强制重画显示了已落盘的注记，随后延迟的 notice 事件才到达。
+// 按会话记录已经显示过的注记 ts，两边共用这份状态；没有 ts 的旧报文无法去重，照常追加。
+const shownNoticeTs = new Map(); // sessionId -> Set(ts)
+
+// resetShownNotices 以一次历史渲染为权威快照重置该会话已显示的注记集合：切换会话
+// 不串状态，重新渲染历史后也只认快照里真实出现过的注记（不会误压制其它 ts）。
+function resetShownNotices(sessionId) {
+  if (!sessionId) return;
+  shownNoticeTs.set(sessionId, new Set());
+}
+
+function noticeWasShown(sessionId, ts) {
+  if (!sessionId || !ts) return false;
+  const set = shownNoticeTs.get(sessionId);
+  return !!(set && set.has(String(ts)));
+}
+
+function rememberShownNotice(sessionId, ts) {
+  if (!sessionId || !ts) return;
+  let set = shownNoticeTs.get(sessionId);
+  if (!set) {
+    set = new Set();
+    shownNoticeTs.set(sessionId, set);
+  }
+  set.add(String(ts));
+}
+
+// handleNoticeEvent 处理一条实时 notice 事件：当前会话且未显示过的注记才追加。
+// 重复事件仍刷新会话列表与已读（markRead 只前进，无副作用），只是不再重复挂节点。
+function handleNoticeEvent(n) {
+  if (!n || !n.content) return;
+  // 注记同样更新了那个会话的 last_message_at：列表刷一下，未读点才跟得上，
+  // 不管这条注记是不是当前会话的。
+  loadSessions();
+  if (n.session_id !== currentSession) return;
+  if (!noticeWasShown(n.session_id, n.ts)) {
+    addSysBlock(n.content, "notice", n.ts);
+    rememberShownNotice(n.session_id, n.ts);
+  }
+  if (chatVisible()) markRead(n.session_id, parseTS(n.ts));
+}
+
 function renderHistory(messages) {
   clearMessages();
+  // 历史渲染是当前会话的权威快照：重置该会话已显示注记的集合（按快照里的
+  // 注记 ts 重建），切换会话不串状态，重新渲染也不会误压制其它注记。
+  resetShownNotices(currentSession);
   if (!messages || messages.length === 0) {
     renderFailedDraft();
     renderSessionNotice();
@@ -2895,7 +2972,9 @@ function renderHistory(messages) {
       addSummaryBlock(m.content, files, media);
     } else if (m.kind === "notice") {
       // 会话注记：只给人看的一行，模型从来看不到它
-      addSysBlock(m.content, "notice");
+      addSysBlock(m.content, "notice", m.ts);
+      // 记下已显示的注记 ts：延迟到达的同一条实时 notice 事件不再重复追加。
+      rememberShownNotice(currentSession, m.ts);
     } else if (m.role === "user" && (m.kind === "ephemeral" || m.origin === "heartbeat")) {
       // 机器注入的一次性输入：不渲染成用户气泡，只留一行来源提示。
       // origin=heartbeat 的兜底覆盖标记机制上线前落盘的旧心跳。
@@ -3258,9 +3337,10 @@ async function sendMessageNow(targetSession, retry = null) {
   let assistantBubble = null; // 惰性创建，收到第一个 delta 才建
   let assistantRaw = "";      // 当前气泡的原始 Markdown 文本
   // 媒体事件属于下一条 assistant 消息（核心把它挂在下一条落盘的 assistant 上，
-  // 与后续正文同属一个气泡）：先暂存，等正文增量或工具调用/收尾时落到同一条
-  // 助手气泡里，保持「先图后话」且与 renderHistory 的重绘结果一致。
-  let streamMedia = [];
+  // 与后续正文同属一个气泡）：收到时立即挂出临时助手气泡（确认等待期间也能看到
+  // 图片），后续正文增量复用同一条气泡，done 时定稿。临时气泡带 data-stream-temp
+  // 标记，定稿前不参与历史一致性比对。
+  let pendingMediaBubble = null;
   let sawText = false;        // 本轮是否出现过任何正文增量
   let sawMedia = false;       // 本轮是否发过图片（只发图时不该提示「没有回复」）
   let sawError = false;       // 本轮是否报过错（报过就不再提示空回复）
@@ -3274,14 +3354,33 @@ async function sendMessageNow(targetSession, retry = null) {
     assistantBubble = null;
     assistantRaw = "";
   };
-  // flushStreamMedia 把暂存的图片落成一条独立助手气泡：只有走到收尾（done）
-  // 仍没有后续正文可挂时才需要落出来。工具调用边界不落，避免同一 assistant
-  // 的多个工具调用之间插入图片气泡（图片属于下一条 assistant 消息）。
-  const flushStreamMedia = () => {
-    if (streamMedia.length === 0) return null;
-    const images = streamMedia.slice();
-    streamMedia = [];
-    return addBubble("assistant", "", images);
+  // finalizeMediaBubble 把临时媒体气泡转成正式助手气泡：移除纯 UI 标记，使其
+  // 参与可见历史签名；返回该气泡以便后续正文增量复用。
+  const finalizeMediaBubble = () => {
+    const bubble = pendingMediaBubble;
+    if (!bubble) return null;
+    pendingMediaBubble = null;
+    const wrap = bubble.parentElement;
+    if (wrap && wrap.dataset) delete wrap.dataset.streamTemp;
+    return bubble;
+  };
+  // dropPendingMediaBubble 撤销尚未定稿的临时媒体气泡（error/abort 清理），
+  // 不留幽灵图片；已经并入正文气泡的图片维持原有失败轮次处理。
+  const dropPendingMediaBubble = () => {
+    if (!pendingMediaBubble) return;
+    const wrap = pendingMediaBubble.parentElement;
+    if (wrap && typeof wrap.remove === "function") wrap.remove();
+    pendingMediaBubble = null;
+  };
+  // keepPendingMediaAtEnd 把临时媒体气泡移到消息区末尾：它属于工具调用之后的
+  // 下一条 assistant，工具块先落出时图片气泡必须排在工具之后。
+  const keepPendingMediaAtEnd = () => {
+    if (!pendingMediaBubble) return;
+    const wrap = pendingMediaBubble.parentElement;
+    if (wrap && wrap.parentNode === messagesEl) {
+      messagesEl.removeChild(wrap);
+      messagesEl.appendChild(wrap);
+    }
   };
   const finishThinking = () => {
     if (thinkingBlock) thinkingBlock.open = false;
@@ -3351,42 +3450,45 @@ async function sendMessageNow(targetSession, retry = null) {
         sawText = true;
         if (thinkingBlock) thinkingBlock.open = false; // 正文开始，折叠思考
         if (!assistantBubble) {
-          // 同一条 assistant 消息里先发出的媒体图挂在正文气泡上，只渲染一个气泡。
-          const pending = streamMedia.slice();
-          streamMedia = [];
-          assistantBubble = addBubble("assistant", "", pending);
-          assistantBubble._mediaSrcs = pending;
+          // 已有临时媒体气泡时直接复用为正文气泡（先图后话，图片节点不动）；
+          // 没有就新建普通助手气泡。
+          assistantBubble = finalizeMediaBubble() || addBubble("assistant", "", []);
           assistantBubble.classList.add("streaming");
         }
         assistantRaw += ev.content || "";
         assistantBubble._rawText = assistantRaw;
         const acts = assistantBubble.parentElement && assistantBubble.parentElement.querySelector(".msg-actions");
         if (acts) acts.classList.remove("hidden");
-        renderMarkdown(assistantBubble, assistantRaw);
-        // renderMarkdown 会重建气泡内容：把同一条 assistant 消息的图片插回正文
-        // 之前，流式显示与历史重绘（先图后话）保持同一结构。
-        if (assistantBubble._mediaSrcs && assistantBubble._mediaSrcs.length) {
-          addImages(assistantBubble, assistantBubble._mediaSrcs, assistantBubble.firstChild);
-        }
+        // 只刷新正文容器：图片容器里的节点保持不变，不随每次增量重建。
+        renderMarkdown(ensureBubbleBody(assistantBubble), assistantRaw);
         followBottom();
       } else if (ev.type === "tool_start") {
         finishBubble();   // 工具前的文本气泡定稿
         finishThinking(); // 本轮思考结束，下一轮会新建
-        // 暂存媒体不在这里落出：同一 assistant 可能连续/并行执行多个工具调用，
-        // 图片属于下一条 assistant 消息，要留到后续正文增量或 done 收尾再归并。
+        // 媒体临时气泡保持在下一条 assistant 的位置：工具块落出后把它挪到工具
+        // 之后，避免同一 assistant 连续/并行工具调用之间夹着图片气泡。
         toolBlocks[ev.tool_call_id] = { el: addToolBlock(ev.tool_name, ev.tool_args), args: ev.tool_args };
+        keepPendingMediaAtEnd();
       } else if (ev.type === "tool_result") {
         const tb = toolBlocks[ev.tool_call_id];
         if (tb) setToolDetail(tb.el.querySelector(".tool-detail"), tb.args, ev.tool_result);
       } else if (ev.type === "media") {
-        // 她在这一轮里发出了一张图片：先把正在流的正文/思考定稿，图片暂存到
-        // streamMedia，由后续正文增量、工具调用或收尾归并进同一条助手气泡（先图后话）。
+        // 她在这一轮里发出了一张图片：先把正在流的正文/思考定稿，再立即挂出临时
+        // 图片气泡（确认等待期间用户能看到图）。后续正文增量复用同一条气泡，
+        // done 收尾时定稿为正式图片气泡。
         finishBubble();
         finishThinking();
         const images = (ev.media || []).filter((img) => img.name).map((img) => imageSrc(img.name));
         if (images.length) {
           sawMedia = true;
-          for (const src of images) streamMedia.push(src);
+          if (!pendingMediaBubble) {
+            pendingMediaBubble = addBubble("assistant", "", images);
+            const wrap = pendingMediaBubble.parentElement;
+            if (wrap && wrap.dataset) wrap.dataset.streamTemp = "1";
+          } else {
+            addImages(ensureBubbleMedia(pendingMediaBubble), images);
+          }
+          followBottom();
         }
       } else if (ev.type === "confirm_request") {
         finishBubble();   // 等待期间正文气泡先定稿
@@ -3430,6 +3532,8 @@ async function sendMessageNow(targetSession, retry = null) {
       } else if (ev.type === "error") {
         sawTerminal = true;
         sawError = true;
+        // 未定稿的临时图片气泡不能留成幽灵图片；错误提示/重试按原逻辑处理。
+        dropPendingMediaBubble();
         if (ev.retryable) {
           markFailedTurn();
           retryError = {
@@ -3443,8 +3547,8 @@ async function sendMessageNow(targetSession, retry = null) {
         }
       } else if (ev.type === "done") {
         sawTerminal = true;
-        // 媒体之后没有正文时也要把图片气泡落出来，与历史重绘的单条气泡对齐。
-        flushStreamMedia();
+        // 媒体之后没有正文时把临时图片气泡定稿为正式助手气泡，与历史重绘对齐。
+        finalizeMediaBubble();
         finishBubble();
         finishThinking();
         // 一次没有任何正文的成功轮次：不提示的话界面完全静默，像什么都没发生。
@@ -3467,6 +3571,7 @@ async function sendMessageNow(targetSession, retry = null) {
   } finally {
     finishBubble();
     finishThinking();
+    dropPendingMediaBubble(); // 任何未定稿的临时媒体气泡都在收尾清理，不留幽灵图片
     setSending(false);
     chatAbort = null;
     if (deletedSessions.has(target)) {
@@ -7936,13 +8041,7 @@ function subscribeNotices() {
     } catch {
       return;
     }
-    if (!n.content) return;
-    // 注记同样更新了那个会话的 last_message_at：列表刷一下，未读点才跟得上，
-    // 不管这条注记是不是当前会话的。
-    loadSessions();
-    if (n.session_id !== currentSession) return;
-    addSysBlock(n.content, "notice");
-    if (chatVisible()) markRead(n.session_id, parseTS(n.ts));
+    handleNoticeEvent(n);
   });
   es.addEventListener("turn", (e) => {
     let n;
