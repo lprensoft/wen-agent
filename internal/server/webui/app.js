@@ -1441,7 +1441,7 @@ let renderedFp = ""; // 消息区当前渲染内容对应的指纹
 // 强制重绘代际：开始/结束强制同步都会推进。更早发起或与强制重绘重叠的
 // refreshFp 在写回前发现代际变化就丢弃自己的指纹/已读校准，不能把它当成已展示。
 let fpEpoch = 0;
-let forceSyncActive = 0; // 在途强制同步请求数：期间 refreshFp 一律不写回
+let forceSyncActive = 0; // 在途强制同步请求数（计数；refreshFp 放行看最新有效在途请求与指纹代际）
 // 后台同步请求代际：每次发起同步自增。后发起的请求胜出，迟到的旧响应（例如前一次
 // 慢的强制同步）不得把更新的渲染、指纹、已读与可见域回退到旧快照。
 let syncReqSeq = 0;
@@ -1487,14 +1487,13 @@ function noteSyncDiscarded(sid, epoch, flow) {
   }
 }
 
-// hasValidSyncInFlight 判断当前会话/代际/流程下是否还有在途的后台同步。
-// 旧会话、旧代际或发送/压缩前的陈旧请求不算：它们本就会被丢弃，不能拿来
-// 阻断发送收尾的 refreshFp，也不能让新会话的同步无限等待。
+// hasValidSyncInFlight 判断「最新一次」后台同步是否仍在途且仍属于当前会话/代际/流程。
+// 被更新请求取代的旧请求、旧会话或旧代际/流程的陈旧请求都不算：它们的内容会被
+// 丢弃，不能拿来阻断普通轮询合并、补发或 refreshFp，否则挂起的旧请求会让该会话
+// 的后台刷新永久停摆。
 function hasValidSyncInFlight() {
-  for (const v of activeSyncReqs.values()) {
-    if (v.sid === currentSession && v.epoch === sessionEpoch && v.flow === flowEpoch) return true;
-  }
-  return false;
+  const v = activeSyncReqs.get(syncReqSeq);
+  return !!(v && v.sid === currentSession && v.epoch === sessionEpoch && v.flow === flowEpoch);
 }
 
 // normalizeAnchorText 统一空白，避免 DOM 文本与历史消息的换行/缩进差异导致签名对不上。
@@ -1793,10 +1792,14 @@ async function syncCurrentSession(force = false) {
   } finally {
     activeSyncReqs.delete(reqGen);
     if (force) forceSyncActive = Math.max(0, forceSyncActive - 1);
-    // 同步结束同样推进代际：期间发起或返回的 refreshFp 也一并作废。
-    fpEpoch++;
-    // 在途期间合并的普通刷新：等最后一个有效请求结束后补发一次。当前会话或
-    // 代际已变时不补发，避免把刷新意图带到切换后的会话。
+    // 只有仍属于当前会话/代际/流程的最新请求结束才推进指纹代际，作废期间发起或
+    // 返回的 refreshFp。被切换/发送作废、或被更新请求取代的陈旧请求不影响当前
+    // 视图，不得无谓作废当前会话刚发起的 refreshFp（其开始已推进过一次代际）。
+    const stillCurrent = reqGen === syncReqSeq && currentSession === sid
+      && sessionEpoch === epoch && flowEpoch === flow;
+    if (stillCurrent) fpEpoch++;
+    // 在途期间合并的普通刷新：等最新有效请求结束后补发一次。当前会话或代际已变
+    // 时不补发，避免把刷新意图带到切换后的会话。
     if (syncQueued && currentSession === sid && sessionEpoch === epoch
         && !hasValidSyncInFlight()) {
       syncQueued = false;
@@ -1824,7 +1827,7 @@ async function refreshFp() {
     }
     // 已有强制重绘开始/完成：这份迟到的指纹校准过期了，静默丢弃，
     // 不再写 renderedFp/已读/域，也不追加脏标记（待同步由强制重绘路径负责）。
-    if (fpGen !== fpEpoch || forceSyncActive > 0 || hasValidSyncInFlight()) return;
+    if (fpGen !== fpEpoch || hasValidSyncInFlight()) return;
     // 消息区还没有对齐到当前历史（强制重绘失败/被更新请求作废/语言切换）：
     // 这份快照不能当成「已显示」去校准指纹与已读，否则后台消息会被永久漏掉。
     // 保留待重画意图，交给下一次同步强制渲染完整历史。
@@ -1838,7 +1841,7 @@ async function refreshFp() {
       noteSyncDiscarded(sid, epoch, flow);
       return;
     }
-    if (fpGen !== fpEpoch || forceSyncActive > 0 || hasValidSyncInFlight()) return;
+    if (fpGen !== fpEpoch || hasValidSyncInFlight()) return;
     if (redrawPending || renderedFp === "") {
       redrawPending = true;
       syncDirty = true;
