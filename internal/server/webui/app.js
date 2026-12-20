@@ -980,6 +980,7 @@ renameModal.addEventListener("mousedown", (e) => {
 // 立即取消对应请求，避免继续往已删会话上产生副作用与界面残留。
 function forgetDeletedSession(id) {
   deletedSessions.add(id);
+  clearSessionNotice(id);
   releaseFailedDraft(id);
   if (activeSendSession === id && chatAbort) chatAbort.abort();
 }
@@ -1490,6 +1491,7 @@ function restorePromptBlocks(blocks) {
     const anchor = users.length ? users[users.length - 1] : null;
     if (anchor && anchor.parentNode === messagesEl) after = anchor.nextSibling;
   }
+  let inserted = 0;
   for (const el of blocks) {
     if (!el || existing.has(el)) continue;
     if (el.parentNode) el.parentNode.removeChild(el);
@@ -1498,7 +1500,10 @@ function restorePromptBlocks(blocks) {
     } else {
       messagesEl.appendChild(el);
     }
+    inserted++;
   }
+  // 空历史的强制重绘会保留空态提示；提示词块挂回后它就不再是空历史了。
+  if (inserted > 0) hideHint();
 }
 
 async function syncCurrentSession(force = false) {
@@ -2141,6 +2146,60 @@ function restoreFailedDraft(sessionId, draft) {
   clearFailedDraft(sessionId);
 }
 
+// ---------- 会话级临时提示（按会话保存） ----------
+// 可重试错误（含 retry_of 回调）、无正文提示、压缩失败这类 DOM-only 提示不落盘，
+// 但发送/压缩收尾的补同步重绘会清空消息区；按会话记住它们，由 renderHistory 末尾
+// 统一重挂，切换会话不会串，也不会因迟到旧轮询触发的后续重绘而丢失。
+let sessionNotices = new Map(); // sessionId -> { kind: "error"|"sys", text, retry? }
+
+function renderSessionNotice() {
+  for (const n of messagesEl.querySelectorAll(".session-notice")) n.remove();
+  if (!currentSession) return;
+  const notice = sessionNotices.get(currentSession);
+  if (!notice) return;
+  hideHint();
+  if (notice.kind === "sys") {
+    const div = document.createElement("div");
+    div.className = "sys-block session-notice";
+    div.textContent = notice.text;
+    messagesEl.appendChild(div);
+    followBottom();
+    return;
+  }
+  const div = document.createElement("div");
+  div.className = "msg-error session-notice";
+  div.textContent = notice.text;
+  if (notice.retry) {
+    const sessionId = currentSession;
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "btn-ghost msg-retry";
+    btn.textContent = t("chat.retry");
+    btn.addEventListener("click", () => {
+      if (busy || sending) return;
+      if (currentSession !== sessionId || deletedSessions.has(sessionId)) return;
+      btn.disabled = true;
+      clearSessionNotice(sessionId);
+      notice.retry();
+    });
+    div.appendChild(btn);
+  }
+  messagesEl.appendChild(div);
+  followBottom();
+}
+
+function setSessionNotice(sessionId, notice) {
+  if (!sessionId || deletedSessions.has(sessionId) || !notice || !notice.text) return;
+  sessionNotices.set(sessionId, notice);
+  if (currentSession === sessionId) renderSessionNotice();
+}
+
+function clearSessionNotice(sessionId) {
+  if (!sessionId) return;
+  sessionNotices.delete(sessionId);
+  if (currentSession === sessionId) renderSessionNotice();
+}
+
 // addConfirmBlock 渲染一次操作确认请求。这一轮对话正阻塞在这里等回答，
 // 因此不设默认动作：必须显式点一个按钮，或让它超时（按拒绝处理）。
 function addConfirmBlock(ev) {
@@ -2218,6 +2277,7 @@ function renderHistory(messages) {
   clearMessages();
   if (!messages || messages.length === 0) {
     renderFailedDraft();
+    renderSessionNotice();
     return;
   }
   hideHint();
@@ -2257,8 +2317,9 @@ function renderHistory(messages) {
       if (tb) setToolDetail(tb.el.querySelector(".tool-detail"), tb.args, m.content);
     }
   }
-  // 重绘清掉了消息区：当前会话若留有失败草稿，把恢复入口重新挂出来。
+  // 重绘清掉了消息区：当前会话若留有失败草稿或临时提示，把它们重新挂出来。
   renderFailedDraft();
+  renderSessionNotice();
 }
 
 // ---------- 发送消息 + SSE 流 ----------
@@ -2522,7 +2583,8 @@ async function sendMessageNow(targetSession, retry = null) {
   activeSendSession = target;
   // 等待附件读取期间会话已被删除：不再请求，也不把草稿写回。
   if (deletedSessions.has(target)) return;
-  // 这个会话重新发送了：上一次失败留下的草稿作废，恢复入口一并撤掉。
+  // 这个会话重新发送了：上一次失败留下的临时提示与失败草稿作废，入口一并撤掉。
+  clearSessionNotice(target);
   releaseFailedDraft(target);
 
   chatAbort = new AbortController();
@@ -2584,6 +2646,7 @@ async function sendMessageNow(targetSession, retry = null) {
   // 在屏幕上，不再重复插用户气泡，也不再重新上传附件。
   const retryFailedTurn = (retryOfValue) => {
     if (sending || busy) return;
+    clearSessionNotice(target);
     for (const n of failedTurnNodes) n.remove();
     failedTurnNodes = [];
     runSend(target, {
@@ -2769,7 +2832,7 @@ async function sendMessageNow(targetSession, retry = null) {
         // 历史重绘会自动重新挂载，不会被轮询重画清掉。
         saveFailedDraft(target, { text, images, files, error: settleError });
       } else if (currentSession === target) {
-        addError(settleError, null);
+        setSessionNotice(target, { kind: "error", text: settleError });
       }
     } else {
       // 本轮内容已在流式过程中上屏：没有丢弃过轮询才只校准指纹；
@@ -2777,9 +2840,14 @@ async function sendMessageNow(targetSession, retry = null) {
       await syncAfterTurn();
       if (!deletedSessions.has(target) && currentSession === target) {
         if (retryError) {
-          addError(retryError.text, () => retryFailedTurn(retryError.retryOf));
+          setSessionNotice(target, {
+            kind: "error",
+            text: retryError.text,
+            retry: () => retryFailedTurn(retryError.retryOf),
+          });
+        } else if (noTextNote) {
+          setSessionNotice(target, { kind: "sys", text: noTextNote });
         }
-        if (noTextNote) addSysBlock(noTextNote);
       }
     }
     loadSessions(); // 刷新标题
@@ -2988,6 +3056,7 @@ async function runCompact() {
     addSysBlock(t("compact.noSession"));
     return;
   }
+  const compactSid = currentSession;
   flowEpoch++; // 作废在途轮询，压缩过程不能被旧历史覆盖
   busy = true;
   sendBtn.disabled = true;
@@ -3034,7 +3103,7 @@ async function runCompact() {
         addSysBlock(t("compact.done"));
       } else {
         await resyncIfDirty(); // 压缩失败也补上期间被跳过的后台同步，别让错误块盖掉
-        if (failMsg) addError(failMsg);
+        if (failMsg) setSessionNotice(compactSid, { kind: "error", text: failMsg });
       }
     } finally {
       sendBtn.disabled = false;

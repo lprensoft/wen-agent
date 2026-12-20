@@ -30,6 +30,7 @@ const CHUNKS = {
   sendNow: slice("async function sendMessageNow(targetSession, retry = null) {", "// ---------- 命令菜单"),
   renderHistory: slice("function renderHistory(messages) {", "// ---------- 发送消息 + SSE 流"),
   addError: slice("function addError(text, onRetry) {", "// ---------- 失败草稿（按会话保存） ----------"),
+  sessionNotice: slice("// ---------- 会话级临时提示（按会话保存） ----------", "// addConfirmBlock 渲染一次操作确认请求。"),
   promptBlock: slice("function addPromptBlock(payload) {", "function formatArgs(args) {"),
   handleTurn: slice("function handleTurn(n) {", "// notifyTurn 弹一条桌面通知"),
 };
@@ -598,7 +599,7 @@ async function makeComboCtx() {
     return d.promise;
   };
   const ctx = vm.createContext(state);
-  const names = ["sync", "sending", "sendNow", "renderHistory", "addError", "promptBlock", "handleTurn"];
+  const names = ["sync", "sending", "sendNow", "renderHistory", "addError", "sessionNotice", "promptBlock", "handleTurn"];
   for (const name of names) {
     vm.runInContext(CHUNKS[name], ctx, { filename: "app.js:" + name });
   }
@@ -1274,6 +1275,148 @@ test("P2 调试提示词块在强制重绘后保留不重复，同时显示后�
   await again;
   assert.equal(state.messagesEl.querySelectorAll(".prompt-block").length, 1);
   assert.equal(state.messagesEl.querySelectorAll(".prompt-block")[0], promptNode);
+});
+
+test("P2 迟到旧轮询触发的强制重绘后仍保留可重试错误与重试按钮", async () => {
+  const { state, calls, run } = await makeComboCtx();
+  const historyMsgs = [
+    { role: "user", content: "hello", ts: "t1" },
+    { role: "assistant", content: "旧回复", ts: "t2" },
+  ];
+  state.currentSession = "s1";
+  state.sessionEpoch = 2;
+  state.renderedFp = "2|t2";
+  state.inputEl.value = "hello";
+  state.sseQueue.push([{ type: "error", retryable: true, error: "boom-late", retry_of: "user-9" }]);
+
+  // 发送开始前已有一个普通轮询在途。
+  const oldPoll = run("syncCurrentSession()");
+  assert.equal(calls.length, 1);
+  const sendP = run('sendMessageNow("s1")');
+  assert.equal(calls.length, 2);
+  assert.equal(calls[1].url, "/api/chat");
+  calls[1].deferred.resolve(okJson({ messages: [] }));
+  await until(() => calls.length >= 3);
+  assert.equal(calls[2].url, "/api/sessions/s1", "收尾时 syncDirty 为 false，走 refreshFp");
+  calls[2].deferred.resolve(okJson({ messages: historyMsgs, updated_at: "read-2" }));
+  await flush();
+  await sendP;
+  assert.equal(state.syncDirty, false);
+  assert.equal(state.messagesEl.querySelectorAll(".msg-error").length, 1);
+  assert.equal(state.messagesEl.querySelectorAll(".msg-retry").length, 1);
+
+  // 收尾之后旧轮询才返回：留下 dirty。
+  calls[0].deferred.resolve(okJson({ messages: historyMsgs, updated_at: "read-2" }));
+  await oldPoll;
+  assert.equal(state.syncDirty, true);
+  assert.equal(state.messagesEl.querySelectorAll(".msg-error").length, 1);
+
+  // 下一次普通轮询消费 dirty 强制重绘：错误与重试按钮必须重新挂出。
+  const poll = run("syncCurrentSession()");
+  assert.equal(calls.length, 4);
+  calls[3].deferred.resolve(okJson({ messages: historyMsgs, updated_at: "read-2" }));
+  await poll;
+  assert.equal(state.syncDirty, false);
+  assert.equal(state.messagesEl.querySelectorAll(".msg").length, 2);
+  const errs = state.messagesEl.querySelectorAll(".msg-error");
+  assert.equal(errs.length, 1, "强制重绘后错误提示仍在");
+  assert.equal(domText(errs[0]).includes("boom-late"), true);
+  const retry = state.messagesEl.querySelectorAll(".msg-retry");
+  assert.equal(retry.length, 1, "强制重绘后重试按钮仍在");
+  assert.equal(errs[0], state.messagesEl.children[state.messagesEl.children.length - 1]);
+
+  retry[0].click();
+  assert.equal(state.runSendCalls.length, 1);
+  assert.equal(state.runSendCalls[0].target, "s1");
+  assert.equal(state.runSendCalls[0].retry.retryOf, "user-9", "重试仍携带原 retry_of");
+  assert.equal(state.messagesEl.querySelectorAll(".msg-error").length, 0, "点击重试后提示清除");
+});
+
+test("P2 无正文 done 的提示在迟到旧轮询触发的强制重绘后仍在", async () => {
+  const { state, calls, run } = await makeComboCtx();
+  const historyMsgs = [
+    { role: "user", content: "hello", ts: "t1" },
+    { role: "assistant", content: "旧回复", ts: "t2" },
+  ];
+  state.currentSession = "s1";
+  state.sessionEpoch = 2;
+  state.renderedFp = "2|t2";
+  state.inputEl.value = "hello";
+  state.sseQueue.push([{ type: "done" }]);
+
+  const oldPoll = run("syncCurrentSession()");
+  assert.equal(calls.length, 1);
+  const sendP = run('sendMessageNow("s1")');
+  calls[1].deferred.resolve(okJson({ messages: [] }));
+  await until(() => calls.length >= 3);
+  calls[2].deferred.resolve(okJson({ messages: historyMsgs, updated_at: "read-2" }));
+  await flush();
+  await sendP;
+  let notes = state.messagesEl.querySelectorAll(".sys-block");
+  assert.equal(notes.length, 1);
+  assert.equal(domText(notes[0]).includes("chat.noText"), true);
+
+  calls[0].deferred.resolve(okJson({ messages: historyMsgs, updated_at: "read-2" }));
+  await oldPoll;
+  assert.equal(state.syncDirty, true);
+  const poll = run("syncCurrentSession()");
+  assert.equal(calls.length, 4);
+  calls[3].deferred.resolve(okJson({ messages: historyMsgs, updated_at: "read-2" }));
+  await poll;
+
+  notes = state.messagesEl.querySelectorAll(".sys-block");
+  assert.equal(notes.length, 1, "无正文提示在强制重绘后仍在");
+  assert.equal(domText(notes[0]).includes("chat.noText"), true);
+});
+
+test("P2 开始新发送清除旧提示且重复设置不重复挂载", async () => {
+  const { state, calls, run } = await makeComboCtx();
+  const historyMsgs = [{ role: "user", content: "next", ts: "t1" }];
+  state.currentSession = "s1";
+  state.sessionEpoch = 2;
+  state.renderedFp = "1|t1";
+
+  run('setSessionNotice("s1", { kind: "error", text: "old-error" })');
+  assert.equal(state.messagesEl.querySelectorAll(".msg-error.session-notice").length, 1);
+  run('setSessionNotice("s1", { kind: "error", text: "old-error" })');
+  assert.equal(state.messagesEl.querySelectorAll(".msg-error.session-notice").length, 1, "重复设置不得重复挂载");
+
+  // 开始新发送：旧提示立刻清除，新发送期间的强制重绘也不会让它回来。
+  state.inputEl.value = "next";
+  state.sseQueue.push([{ type: "delta", content: "新的回复" }, { type: "done" }]);
+  const sendP = run('sendMessageNow("s1")');
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].url, "/api/chat");
+  assert.equal(state.messagesEl.querySelectorAll(".session-notice").length, 0, "开始新发送必须清除旧提示");
+  await run("syncCurrentSession()");
+  assert.equal(state.syncDirty, true);
+  calls[0].deferred.resolve(okJson({ messages: [] }));
+  await until(() => calls.length >= 2);
+  assert.equal(calls[1].url, "/api/sessions/s1");
+  calls[1].deferred.resolve(okJson({ messages: historyMsgs, updated_at: "read-1" }));
+  await sendP;
+  assert.equal(state.messagesEl.querySelectorAll(".session-notice").length, 0);
+});
+
+test("P2 空历史强制重绘 + 提示词块时空态提示被隐藏", async () => {
+  const { state, calls, run } = await makeComboCtx();
+  state.currentSession = "s1";
+  state.sessionEpoch = 2;
+  state.renderedFp = "1|t0";
+
+  run('addPromptBlock({ messages: [{ role: "user", content: "hi" }] })');
+  assert.equal(state.messagesEl.querySelectorAll(".prompt-block").length, 1);
+  const syncing = run("syncCurrentSession(true)");
+  assert.equal(calls.length, 1);
+  calls[0].deferred.resolve(okJson({ messages: [] }));
+  await syncing;
+
+  assert.equal(state.messagesEl.querySelectorAll(".prompt-block").length, 1, "提示词块仍应保留");
+  assert.equal(state.messagesEl.querySelectorAll(".empty-hint").length, 0, "空态提示必须隐藏");
+  assert.equal(
+    state.messagesEl.children.some((n) => n.classList.contains("empty-hint")),
+    false,
+  );
 });
 
 let failed = 0;
