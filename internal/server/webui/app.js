@@ -1458,6 +1458,9 @@ let redrawPending = false;
 // （force=true）仍可并发作废旧请求，保持「最新胜出」。
 let activeSyncReqs = new Map();
 let syncQueued = false; // 在途期间被合并的普通刷新：在途请求结束后补发一次
+// 后台历史同步请求超时（毫秒）：覆盖等待响应头与读取响应体两个阶段。响应体
+// 一直不返回时若不超时，在途登记永不释放，单飞合并会让该会话的后台轮询停摆。
+let syncTimeoutMs = 25000;
 
 // domainOf 取会话里最后一条带标签的消息所属的域。状态页据此把其它人格
 // 折叠起来；没有标签（共享域）时返回空串。
@@ -1678,6 +1681,119 @@ function restorePromptBlocks(entries) {
   if (inserted > 0) hideHint();
 }
 
+// bubbleSigFromNode 从一条 .msg 气泡提取可与历史消息比对的签名：角色、原始文本
+// （助手用 _rawText，避免 Markdown 渲染格式差异；用户用子树归一化文本）、图片
+// 数量与附件名。思考/工具/提示词/系统/确认块不是 .msg 气泡，不参与比对。
+function bubbleSigFromNode(node) {
+  const user = !!(node.classList && node.classList.contains("user"));
+  const sig = userAnchorSig(node);
+  if (user) {
+    return { role: "user", text: sig.text, images: sig.images, files: sig.files };
+  }
+  const bubble = (typeof node.querySelector === "function" ? node.querySelector(".bubble") : null) || node;
+  let text = sig.text;
+  if (bubble && typeof bubble._rawText === "string") text = normalizeAnchorText(bubble._rawText);
+  return { role: "assistant", text, images: sig.images, files: [] };
+}
+
+// domBubbleSigs 收集当前消息区里已经上屏、能与历史对应的气泡序列：
+//   - 助手气泡全部参与（流式中创建，没有历史来源标记）；
+//   - 用户气泡只计入历史渲染或落盘确认后打过 fromHistory 标记的：命令气泡与
+//     未落盘的乐观气泡没有对应历史条目，不参与比对，避免误触发整区重画。
+// 消息区不可检查时返回 null 表示无法确认（按不一致处理，走重画）。
+function domBubbleSigs() {
+  const kids = messagesEl && messagesEl.children;
+  if (!kids || typeof kids.length !== "number") return null;
+  const out = [];
+  for (let i = 0; i < kids.length; i++) {
+    const node = kids[i];
+    const cls = node && node.classList;
+    if (!cls || !cls.contains("msg")) continue;
+    if (cls.contains("user")) {
+      if (!isHistoryUserBubble(node)) continue;
+      out.push(bubbleSigFromNode(node));
+    } else if (cls.contains("assistant")) {
+      out.push(bubbleSigFromNode(node));
+    }
+  }
+  return out;
+}
+
+// historyBubbleSigs 按 renderHistory 的同一判定提取实际会渲染成 user/assistant
+// 气泡的历史消息签名（跳过摘要、注记、一次性输入/心跳与纯工具/思考消息）。
+function historyBubbleSigs(messages) {
+  const out = [];
+  for (const m of messages || []) {
+    if (!m) continue;
+    if (m.kind === "summary" || m.kind === "notice") continue;
+    if (m.role === "user" && (m.kind === "ephemeral" || m.origin === "heartbeat")) continue;
+    if (m.role === "user") {
+      const files = (m.files || [])
+        .filter((f) => f && (f.name || f.stored))
+        .map((f) => normalizeAnchorText(f.name || t("chat.fileFallback")))
+        .filter(Boolean);
+      files.sort();
+      out.push({
+        role: "user",
+        text: normalizeAnchorText(m.content),
+        images: (m.images || []).filter((img) => img && img.name).length,
+        files,
+      });
+    } else if (m.role === "assistant") {
+      const images = (m.media || []).filter((img) => img && img.name).length;
+      if (m.content || images) {
+        out.push({ role: "assistant", text: normalizeAnchorText(m.content), images, files: [] });
+      }
+    }
+  }
+  return out;
+}
+
+function sameBubbleSig(a, b) {
+  if (!a || !b) return false;
+  if (a.role !== b.role || a.text !== b.text || a.images !== b.images) return false;
+  if (a.files.length !== b.files.length) return false;
+  for (let i = 0; i < a.files.length; i++) {
+    if (a.files[i] !== b.files[i]) return false;
+  }
+  return true;
+}
+
+// historyMatchesDom 判断服务端历史里所有会渲染成气泡的消息是否已经按顺序上屏。
+// refreshFp 只在一致时才能校准指纹与已读；不一致说明还有后台消息没显示，交由
+// 强制重画补齐，绝不能把未展示内容提前标成已读。
+function historyMatchesDom(messages) {
+  const dom = domBubbleSigs();
+  if (!dom) return false;
+  const want = historyBubbleSigs(messages);
+  if (dom.length !== want.length) return false;
+  for (let i = 0; i < want.length; i++) {
+    if (!sameBubbleSig(want[i], dom[i])) return false;
+  }
+  return true;
+}
+
+// withSyncTimeout 给后台同步请求加超时，覆盖「等待响应头」与「读取响应体」两个
+// 阶段。超时后中止请求（若环境支持 AbortController）并按失败路径清理，避免挂起
+// 的请求永久占用在途登记、让单飞合并停止刷新。
+function withSyncTimeout(promise, ms, onTimeout) {
+  if (!(ms > 0)) return promise;
+  let timer = null;
+  const timeout = new Promise((_, reject) => {
+    timer = setTimeout(() => {
+      try {
+        if (onTimeout) onTimeout();
+      } catch { /* 忽略中止失败 */ }
+      reject(new Error("sync timeout"));
+    }, ms);
+    // Node 测试环境下让挂起的计时器不阻止进程退出（浏览器为数字无 unref）
+    if (timer && typeof timer.unref === "function") timer.unref();
+  });
+  return Promise.race([promise, timeout]).finally(() => {
+    if (timer !== null) clearTimeout(timer);
+  });
+}
+
 async function syncCurrentSession(force = false) {
   if (!currentSession) return;
   if (busy) {
@@ -1720,8 +1836,15 @@ async function syncCurrentSession(force = false) {
     renderedFp = "";
     redrawPending = true;
   }
+  const ctrl = typeof AbortController === "function" ? new AbortController() : null;
+  const abortSync = () => {
+    if (ctrl) {
+      try { ctrl.abort(); } catch { /* 忽略中止失败 */ }
+    }
+  };
+  const init = ctrl ? { signal: ctrl.signal } : undefined;
   try {
-    const res = await fetch(`/api/sessions/${sid}`);
+    const res = await withSyncTimeout(fetch(`/api/sessions/${sid}`, init), syncTimeoutMs, abortSync);
     if (!res.ok) {
       noteSyncDiscarded(sid, epoch, flow);
       if (consumedDirty && reqGen === syncReqSeq
@@ -1735,7 +1858,7 @@ async function syncCurrentSession(force = false) {
       noteSyncDiscarded(sid, epoch, flow);
       return;
     }
-    const data = await res.json();
+    const data = await withSyncTimeout(res.json(), syncTimeoutMs, abortSync);
     // res.json() 也是异步等待，期间可能已经切走/重载/新建/开始发送：写任何状态前再核验一次。
     if (currentSession !== sid || sessionEpoch !== epoch || busy || flowEpoch !== flow) {
       noteSyncDiscarded(sid, epoch, flow);
@@ -1768,8 +1891,9 @@ async function syncCurrentSession(force = false) {
     // 重画前记住用户是不是在底部：在底部就继续跟随新内容，上翻阅读时保留位置并提示。
     const wasNearBottom = followStick;
     const prevTop = messagesEl.scrollTop;
-    // 补同步的强制重绘会清空消息区：先收好当前轮的调试提示词块，画完历史再挂回。
-    const keptPrompts = force ? capturePromptBlocks(sid) : [];
+    // 任何同会话历史重绘都会清空消息区：先收好当前轮的调试提示词块，画完历史
+    // 再挂回（强制重绘与普通轮询重绘同样保留；旧轮次块由 capture 按 turn 过滤）。
+    const keptPrompts = capturePromptBlocks(sid);
     renderHistory(data.messages);
     if (keptPrompts.length) restorePromptBlocks(keptPrompts);
     renderedFp = fp;
@@ -1819,8 +1943,15 @@ async function refreshFp() {
   const epoch = sessionEpoch;
   const flow = flowEpoch;
   const fpGen = fpEpoch;
+  const ctrl = typeof AbortController === "function" ? new AbortController() : null;
+  const abortSync = () => {
+    if (ctrl) {
+      try { ctrl.abort(); } catch { /* 忽略中止失败 */ }
+    }
+  };
+  const init = ctrl ? { signal: ctrl.signal } : undefined;
   try {
-    const res = await fetch(`/api/sessions/${sid}`);
+    const res = await withSyncTimeout(fetch(`/api/sessions/${sid}`, init), syncTimeoutMs, abortSync);
     if (!res.ok || currentSession !== sid || sessionEpoch !== epoch || busy || flowEpoch !== flow) {
       noteSyncDiscarded(sid, epoch, flow);
       return;
@@ -1836,7 +1967,7 @@ async function refreshFp() {
       syncDirty = true;
       return;
     }
-    const data = await res.json();
+    const data = await withSyncTimeout(res.json(), syncTimeoutMs, abortSync);
     if (currentSession !== sid || sessionEpoch !== epoch || busy || flowEpoch !== flow) {
       noteSyncDiscarded(sid, epoch, flow);
       return;
@@ -1845,6 +1976,16 @@ async function refreshFp() {
     if (redrawPending || renderedFp === "") {
       redrawPending = true;
       syncDirty = true;
+      return;
+    }
+    // 指纹只代表「条数 + 末条时间」，不能证明服务端历史里的每条消息都已上屏：
+    // 其他客户端可能先写了消息而本页尚未收到通知/重绘。写回前核对历史气泡序列与
+    // 当前 DOM 是否逐条一致；不一致或无法确认时绝不推进指纹/已读/域，改走完整
+    // 强制重绘，把后台消息显示出来（已读只在真实渲染时推进）。
+    if (!historyMatchesDom(data.messages)) {
+      redrawPending = true;
+      syncDirty = true;
+      syncCurrentSession(true);
       return;
     }
     currentDomain = domainOf(data.messages);
