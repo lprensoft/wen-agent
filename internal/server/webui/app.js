@@ -2147,55 +2147,81 @@ function restoreFailedDraft(sessionId, draft) {
 }
 
 // ---------- 会话级临时提示（按会话保存） ----------
-// 可重试错误（含 retry_of 回调）、无正文提示、压缩失败这类 DOM-only 提示不落盘，
-// 但发送/压缩收尾的补同步重绘会清空消息区；按会话记住它们，由 renderHistory 末尾
-// 统一重挂，切换会话不会串，也不会因迟到旧轮询触发的后续重绘而丢失。
-let sessionNotices = new Map(); // sessionId -> { kind: "error"|"sys", text, retry? }
+// 可重试错误（含 retry_of 回调）、无正文提示、自动/手动压缩失败这类 DOM-only 提示
+// 不落盘，但发送/压缩收尾的补同步重绘会清空消息区；按会话记住它们，由
+// renderHistory 末尾统一重挂，切换会话不会串，也不会因迟到旧轮询触发的后续重绘
+// 而丢失。同一会话可以同时有多条（如压缩失败与无正文提示、失败压缩与旧重试入口），
+// 按加入顺序全部挂出；同一内容重复设置只更新那一条，不重复堆叠。
+let sessionNotices = new Map(); // sessionId -> [{ kind: "error"|"sys", text, retry? }]
+
+// 提示清空后若消息区已经没有任何实质内容，把空态提示放回去；仍有消息、提示词块、
+// 失败草稿、系统块等时不动，避免在非空历史里误插。
+function restoreEmptyHintIfNeeded() {
+  if (!messagesEl || !messagesEl.children) return;
+  const kids = Array.from(messagesEl.children);
+  const hasHint = kids.some((n) => n && n.classList && n.classList.contains("empty-hint"));
+  const hasContent = kids.some((n) => {
+    if (!n || !n.classList) return false;
+    return !n.classList.contains("empty-hint") && !n.classList.contains("session-notice");
+  });
+  if (hasContent || hasHint) return;
+  clearMessages();
+}
 
 function renderSessionNotice() {
   for (const n of messagesEl.querySelectorAll(".session-notice")) n.remove();
   if (!currentSession) return;
-  const notice = sessionNotices.get(currentSession);
-  if (!notice) return;
-  hideHint();
-  if (notice.kind === "sys") {
-    const div = document.createElement("div");
-    div.className = "sys-block session-notice";
-    div.textContent = notice.text;
-    messagesEl.appendChild(div);
-    followBottom();
+  const notices = sessionNotices.get(currentSession) || [];
+  if (notices.length === 0) {
+    restoreEmptyHintIfNeeded();
     return;
   }
-  const div = document.createElement("div");
-  div.className = "msg-error session-notice";
-  div.textContent = notice.text;
-  if (notice.retry) {
-    const sessionId = currentSession;
-    const btn = document.createElement("button");
-    btn.type = "button";
-    btn.className = "btn-ghost msg-retry";
-    btn.textContent = t("chat.retry");
-    btn.addEventListener("click", () => {
-      if (busy || sending) return;
-      if (currentSession !== sessionId || deletedSessions.has(sessionId)) return;
-      btn.disabled = true;
-      clearSessionNotice(sessionId);
-      notice.retry();
-    });
-    div.appendChild(btn);
+  hideHint();
+  const sessionId = currentSession;
+  for (const notice of notices) {
+    if (notice.kind === "sys") {
+      const div = document.createElement("div");
+      div.className = "sys-block session-notice";
+      div.textContent = notice.text;
+      messagesEl.appendChild(div);
+      continue;
+    }
+    const div = document.createElement("div");
+    div.className = "msg-error session-notice";
+    div.textContent = notice.text;
+    if (notice.retry) {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "btn-ghost msg-retry";
+      btn.textContent = t("chat.retry");
+      btn.addEventListener("click", () => {
+        if (busy || sending) return;
+        if (currentSession !== sessionId || deletedSessions.has(sessionId)) return;
+        btn.disabled = true;
+        // 重试意味着这一轮重来：清掉该会话全部临时提示（含并存的压缩失败等），
+        // 再由 retry 回调发起新一轮发送。
+        clearSessionNotice(sessionId);
+        notice.retry();
+      });
+      div.appendChild(btn);
+    }
+    messagesEl.appendChild(div);
   }
-  messagesEl.appendChild(div);
   followBottom();
 }
 
 function setSessionNotice(sessionId, notice) {
   if (!sessionId || deletedSessions.has(sessionId) || !notice || !notice.text) return;
-  sessionNotices.set(sessionId, notice);
+  const list = sessionNotices.get(sessionId) || [];
+  const idx = list.findIndex((n) => n && n.kind === notice.kind && n.text === notice.text);
+  if (idx >= 0) list[idx] = notice;
+  else list.push(notice);
+  sessionNotices.set(sessionId, list);
   if (currentSession === sessionId) renderSessionNotice();
 }
 
 function clearSessionNotice(sessionId) {
-  if (!sessionId) return;
+  if (!sessionId || !sessionNotices.has(sessionId)) return;
   sessionNotices.delete(sessionId);
   if (currentSession === sessionId) renderSessionNotice();
 }
@@ -2620,6 +2646,9 @@ async function sendMessageNow(targetSession, retry = null) {
   // 否则强制重绘历史会把刚建好的错误块、重试按钮与提示一起清掉。
   let retryError = null;
   let noTextNote = "";
+  // 流内自动压缩失败同样等收尾同步完成后再挂出，避免被强制重绘清掉。
+  // 它不置 sawError，因此可能与无正文提示同时存在，靠会话级多条提示一起保留。
+  let compactError = "";
   let sawTerminal = false; // 本轮是否收到过 done 或 error 终止帧
 
   let assistantBubble = null; // 惰性创建，收到第一个 delta 才建
@@ -2761,7 +2790,7 @@ async function sendMessageNow(targetSession, retry = null) {
         }
       } else if (ev.type === "compact_done") {
         if (ev.error) {
-          addError(t("chat.compactFailed", { msg: ev.error }));
+          compactError = t("chat.compactFailed", { msg: ev.error });
         } else {
           autoCompacted = true; // 流结束后重载历史并提示
           if (compactBlock) compactBlock.open = false;
@@ -2816,10 +2845,18 @@ async function sendMessageNow(targetSession, retry = null) {
     } else if (aborted) {
       await selectSession(currentSession, true); // 半截生成不落盘，按磁盘内容重载对齐
       await resyncIfDirty(); // 整页重载未提交时按脏标记补一次强制同步
+      // 同轮若先出现过自动压缩失败，重载历史不能把它带走。
+      if (compactError && currentSession === target) {
+        setSessionNotice(target, { kind: "error", text: compactError });
+      }
       addSysBlock(t("chat.stopped"));
     } else if (autoCompacted) {
       await selectSession(currentSession, true); // 重载压缩后的历史
       await resyncIfDirty(); // 整页重载未提交时按脏标记补一次强制同步
+      // 同轮若先出现过自动压缩失败，重载历史不能把它带走。
+      if (compactError && currentSession === target) {
+        setSessionNotice(target, { kind: "error", text: compactError });
+      }
       addSysBlock(t("chat.autoCompacted"));
     } else if (settleError) {
       syncDirty = false; // 本分支已强制重画完整历史
@@ -2827,27 +2864,36 @@ async function sendMessageNow(targetSession, retry = null) {
       if (deletedSessions.has(target)) {
         // 等待同步期间会话被删除：草稿不再保存，直接释放本轮附件的 Blob URL。
         for (const f of files) releaseFileURL(f.url);
-      } else if (canRestoreDraft) {
-        // 草稿按目标会话保存，并只在仍停留在这个会话时挂出恢复入口；之后
-        // 历史重绘会自动重新挂载，不会被轮询重画清掉。
-        saveFailedDraft(target, { text, images, files, error: settleError });
-      } else if (currentSession === target) {
-        setSessionNotice(target, { kind: "error", text: settleError });
+      } else {
+        // 强制重绘同样会清掉流内提示：同轮的自动压缩失败独立于本轮失败，先挂回。
+        if (compactError && currentSession === target) {
+          setSessionNotice(target, { kind: "error", text: compactError });
+        }
+        if (canRestoreDraft) {
+          // 草稿按目标会话保存，并只在仍停留在这个会话时挂出恢复入口；之后
+          // 历史重绘会自动重新挂载，不会被轮询重画清掉。
+          saveFailedDraft(target, { text, images, files, error: settleError });
+        } else if (currentSession === target) {
+          setSessionNotice(target, { kind: "error", text: settleError });
+        }
       }
     } else {
       // 本轮内容已在流式过程中上屏：没有丢弃过轮询才只校准指纹；
       // 发送期间被跳过/丢弃的轮询必须按完整历史重画，否则后台消息会永久漏显。
       await syncAfterTurn();
       if (!deletedSessions.has(target) && currentSession === target) {
+        // 收尾同步完成后统一挂出，按发生顺序：自动压缩失败、可重试错误、无正文提示。
+        // 它们可以同时存在（例如压缩失败不置 sawError，同轮无正文 done 也会提示），
+        // sessionNotices 按会话存多条，避免互相覆盖。
+        if (compactError) setSessionNotice(target, { kind: "error", text: compactError });
         if (retryError) {
           setSessionNotice(target, {
             kind: "error",
             text: retryError.text,
             retry: () => retryFailedTurn(retryError.retryOf),
           });
-        } else if (noTextNote) {
-          setSessionNotice(target, { kind: "sys", text: noTextNote });
         }
+        if (noTextNote) setSessionNotice(target, { kind: "sys", text: noTextNote });
       }
     }
     loadSessions(); // 刷新标题
@@ -3098,6 +3144,11 @@ async function runCompact() {
     busy = false; // selectSession/收尾同步都要求独占流程已结束
     try {
       if (completed) {
+        // 用户主动压缩成功会重写历史：旧轮次的可重试入口（retry_of）与空回复/压缩
+        // 失败提示指向的内容已被压缩掉，视为翻篇，重载前整体清掉，避免重挂失效按钮。
+        // 失败分支则相反：历史未变，旧提示仍然有效，因此不清空，由 sessionNotices
+        // 追加压缩错误，与旧提示并存互不覆盖。
+        clearSessionNotice(compactSid);
         await selectSession(currentSession, true); // 重新加载压缩后的历史
         await resyncIfDirty(); // 整页重载未提交时按脏标记补一次强制同步
         addSysBlock(t("compact.done"));

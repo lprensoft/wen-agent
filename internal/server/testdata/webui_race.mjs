@@ -33,6 +33,7 @@ const CHUNKS = {
   sessionNotice: slice("// ---------- 会话级临时提示（按会话保存） ----------", "// addConfirmBlock 渲染一次操作确认请求。"),
   promptBlock: slice("function addPromptBlock(payload) {", "function formatArgs(args) {"),
   handleTurn: slice("function handleTurn(n) {", "// notifyTurn 弹一条桌面通知"),
+  runCompact: slice("async function runCompact() {", "// ---------- 设置页"),
 };
 
 function makeClassList(initial) {
@@ -599,7 +600,7 @@ async function makeComboCtx() {
     return d.promise;
   };
   const ctx = vm.createContext(state);
-  const names = ["sync", "sending", "sendNow", "renderHistory", "addError", "sessionNotice", "promptBlock", "handleTurn"];
+  const names = ["sync", "sending", "sendNow", "renderHistory", "addError", "sessionNotice", "promptBlock", "handleTurn", "runCompact"];
   for (const name of names) {
     vm.runInContext(CHUNKS[name], ctx, { filename: "app.js:" + name });
   }
@@ -1417,6 +1418,166 @@ test("P2 空历史强制重绘 + 提示词块时空态提示被隐藏", async ()
     state.messagesEl.children.some((n) => n.classList.contains("empty-hint")),
     false,
   );
+});
+
+test("P2 流内自动压缩失败与无正文提示在收尾强制重绘后都保留", async () => {
+  const { state, calls, run } = await makeComboCtx();
+  const historyMsgs = [
+    { role: "user", content: "hello", ts: "t1" },
+    { role: "assistant", content: "旧回复", ts: "t2" },
+  ];
+  state.currentSession = "s1";
+  state.sessionEpoch = 2;
+  state.renderedFp = "2|t2";
+  state.inputEl.value = "hello";
+  state.sseQueue.push([
+    { type: "compact_done", error: "boom-compact" },
+    { type: "done" },
+  ]);
+
+  // 发送开始前已有一个普通轮询在途；发送期间又有一次轮询被跳过，留下 dirty。
+  const oldPoll = run("syncCurrentSession()");
+  assert.equal(calls.length, 1);
+  const sendP = run('sendMessageNow("s1")');
+  assert.equal(calls.length, 2);
+  await run("syncCurrentSession()");
+  assert.equal(state.syncDirty, true);
+  assert.equal(calls.length, 2, "发送期间轮询被跳过，不发请求");
+  calls[1].deferred.resolve(okJson({ messages: [] }));
+  await until(() => calls.length >= 3);
+  assert.equal(calls[2].url, "/api/sessions/s1", "收尾按 dirty 强制重同步完整历史");
+  calls[2].deferred.resolve(okJson({ messages: historyMsgs, updated_at: "read-2" }));
+  await sendP;
+
+  assert.equal(state.syncDirty, false);
+  let errs = state.messagesEl.querySelectorAll(".msg-error.session-notice");
+  assert.equal(errs.length, 1, "压缩失败提示在强制重绘后保留");
+  assert.equal(domText(errs[0]).includes("chat.compactFailed"), true);
+  assert.equal(domText(errs[0]).includes("boom-compact"), true);
+  let notes = state.messagesEl.querySelectorAll(".sys-block.session-notice");
+  assert.equal(notes.length, 1, "无正文提示与压缩失败提示并存");
+  assert.equal(domText(notes[0]).includes("chat.noText"), true);
+
+  // 迟到旧轮询再留下 dirty，下一次普通轮询强制重绘后两条提示仍然都在。
+  calls[0].deferred.resolve(okJson({ messages: historyMsgs, updated_at: "read-2" }));
+  await oldPoll;
+  assert.equal(state.syncDirty, true);
+  const poll = run("syncCurrentSession()");
+  assert.equal(calls.length, 4);
+  calls[3].deferred.resolve(okJson({ messages: historyMsgs, updated_at: "read-2" }));
+  await poll;
+  errs = state.messagesEl.querySelectorAll(".msg-error.session-notice");
+  notes = state.messagesEl.querySelectorAll(".sys-block.session-notice");
+  assert.equal(errs.length, 1);
+  assert.equal(domText(errs[0]).includes("boom-compact"), true);
+  assert.equal(notes.length, 1);
+  assert.equal(domText(notes[0]).includes("chat.noText"), true);
+});
+
+test("P2 自动压缩失败在 settleError 强制重绘后仍保留", async () => {
+  const { state, calls, run } = await makeComboCtx();
+  const historyMsgs = [
+    { role: "user", content: "hello", ts: "t1" },
+    { role: "assistant", content: "旧回复", ts: "t2" },
+  ];
+  state.currentSession = "s1";
+  state.sessionEpoch = 2;
+  state.renderedFp = "2|t2";
+  state.inputEl.value = "hello";
+  state.sseQueue.push([
+    { type: "compact_done", error: "boom-settle" },
+    { type: "error", retryable: false, error: "fatal-turn" },
+  ]);
+
+  const sendP = run('sendMessageNow("s1")');
+  assert.equal(calls.length, 1);
+  calls[0].deferred.resolve(okJson({ messages: [] }));
+  await until(() => calls.length >= 2);
+  assert.equal(calls[1].url, "/api/sessions/s1", "settleError 收尾强制同步完整历史");
+  calls[1].deferred.resolve(okJson({ messages: historyMsgs, updated_at: "read-2" }));
+  await sendP;
+
+  assert.equal(state.savedDrafts.length, 1);
+  assert.equal(state.savedDrafts[0].id, "s1");
+  assert.equal(String(state.savedDrafts[0].draft.error).includes("fatal-turn"), true);
+  let errs = state.messagesEl.querySelectorAll(".msg-error.session-notice");
+  assert.equal(errs.length, 1, "同轮压缩失败提示在 settleError 强制重绘后仍保留");
+  assert.equal(domText(errs[0]).includes("boom-settle"), true);
+
+  // 后续普通强制重绘也不能把压缩失败提示冲掉。
+  const poll = run("syncCurrentSession(true)");
+  assert.equal(calls.length, 3);
+  calls[2].deferred.resolve(okJson({ messages: historyMsgs, updated_at: "read-2" }));
+  await poll;
+  errs = state.messagesEl.querySelectorAll(".msg-error.session-notice");
+  assert.equal(errs.length, 1);
+  assert.equal(domText(errs[0]).includes("boom-settle"), true);
+});
+
+test("P2 可重试错误存在时成功 runCompact 清掉旧重试入口", async () => {
+  const { state, calls, run } = await makeComboCtx();
+  state.currentSession = "s1";
+  state.sessionEpoch = 2;
+  run('setSessionNotice("s1", { kind: "error", text: "old-retry", retry: () => {} })');
+  assert.equal(state.messagesEl.querySelectorAll(".msg-retry").length, 1);
+
+  const compactP = run("runCompact()");
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].url, "/api/sessions/s1/compact");
+  assert.equal(calls[0].opts.method, "POST");
+  calls[0].deferred.resolve(okJson({}));
+  await compactP;
+  assert.equal(state.messagesEl.querySelectorAll(".msg-retry").length, 0, "压缩成功后旧 retry_of 提示必须清掉");
+  assert.equal(state.messagesEl.querySelectorAll(".msg-error.session-notice").length, 0);
+  assert.equal(domText(state.messagesEl).includes("compact.done"), true);
+});
+
+test("P2 可重试错误存在时失败 runCompact 保留旧重试入口并追加压缩错误", async () => {
+  const { state, calls, run } = await makeComboCtx();
+  state.currentSession = "s1";
+  state.sessionEpoch = 2;
+  run('setSessionNotice("s1", { kind: "error", text: "old-retry", retry: () => {} })');
+  state.sseQueue.push([{ type: "error", error: "boom-manual" }]);
+
+  const compactP = run("runCompact()");
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].url, "/api/sessions/s1/compact");
+  calls[0].deferred.resolve(okJson({}));
+  await compactP;
+
+  const errs = state.messagesEl.querySelectorAll(".msg-error.session-notice");
+  assert.equal(errs.length, 2, "旧重试提示与压缩失败提示并存，不能互相覆盖");
+  assert.equal(domText(errs[0]).includes("old-retry"), true);
+  assert.equal(domText(errs[1]).includes("compact.failed"), true);
+  assert.equal(domText(errs[1]).includes("boom-manual"), true);
+  assert.equal(state.messagesEl.querySelectorAll(".msg-retry").length, 1, "旧重试入口必须保留");
+});
+
+test("P3 空历史清除提示后恢复空态提示，非空历史不误插", async () => {
+  const { state, run } = await makeComboCtx();
+  state.currentSession = "s1";
+  state.sessionEpoch = 2;
+
+  run("renderHistory([])");
+  assert.equal(state.messagesEl.querySelectorAll(".empty-hint").length, 1);
+  run('setSessionNotice("s1", { kind: "error", text: "retry-me" })');
+  assert.equal(state.messagesEl.querySelectorAll(".empty-hint").length, 0, "有提示时隐藏空态提示");
+  assert.equal(state.messagesEl.querySelectorAll(".session-notice").length, 1);
+  run('clearSessionNotice("s1")');
+  assert.equal(state.messagesEl.querySelectorAll(".session-notice").length, 0);
+  assert.equal(state.messagesEl.querySelectorAll(".empty-hint").length, 1, "空历史清除提示后恢复空态提示");
+
+  run('renderHistory([{ role: "user", content: "hi", ts: "t1" }, { role: "assistant", content: "yo", ts: "t2" }])');
+  assert.equal(state.messagesEl.querySelectorAll(".msg").length, 2);
+  assert.equal(state.messagesEl.querySelectorAll(".empty-hint").length, 0);
+  run('setSessionNotice("s1", { kind: "error", text: "again" })');
+  assert.equal(state.messagesEl.querySelectorAll(".session-notice").length, 1);
+  const clearsBefore = state.clearCount;
+  run('clearSessionNotice("s1")');
+  assert.equal(state.messagesEl.querySelectorAll(".session-notice").length, 0);
+  assert.equal(state.messagesEl.querySelectorAll(".empty-hint").length, 0, "非空历史清除提示不得误插空态提示");
+  assert.equal(state.messagesEl.querySelectorAll(".msg").length, 2);
+  assert.equal(state.clearCount, clearsBefore, "非空历史无需重建消息区");
 });
 
 let failed = 0;
