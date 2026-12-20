@@ -1280,6 +1280,7 @@ function clearCommittedSession() {
   currentSession = null;
   currentDomain = "";
   syncDirty = false;
+  redrawPending = false;
   sessionEpoch++;
   clearMessages();
   loadPinnedState();
@@ -1336,6 +1337,7 @@ async function newSession() {
   clearMessages();
   loadPinnedState();
   renderedFp = historyFp([]);
+  redrawPending = false;
   syncSessionActiveItem();
   await loadSessions();
   if (seq === sessionSelectSeq) inputEl.focus();
@@ -1415,6 +1417,7 @@ async function selectSession(id, internal = false) {
     renderHistory(data.messages);
     scrollBottom();
     renderedFp = historyFp(data.messages);
+    redrawPending = false;
     if (chatVisible() && data.messages.length) {
       markRead(id, readMarkOf(data));
     }
@@ -1442,6 +1445,10 @@ let syncReqSeq = 0;
 // 发送/压缩等独占流程期间有轮询被跳过或丢弃：收尾时必须强制重同步完整历史，
 // 不能只对齐指纹把漏掉的背景消息标成「已经显示过」。
 let syncDirty = false;
+// 消息区欠一次强制重画：强制同步开始就置位，直到有完整历史真正渲染进 DOM 才清除。
+// 与 syncDirty 分开，是因为 resyncIfDirty 会先清 dirty，而重画意图在请求失败、
+// 被更新请求作废或 refreshFp 竞态时都必须保留到真正渲染为止。
+let redrawPending = false;
 
 // domainOf 取会话里最后一条带标签的消息所属的域。状态页据此把其它人格
 // 折叠起来；没有标签（共享域）时返回空串。
@@ -1522,8 +1529,16 @@ function sameAnchorSig(a, b) {
   return true;
 }
 
+function isUserBubbleNode(node) {
+  const cls = node && node.classList;
+  return !!(cls && cls.contains("msg") && cls.contains("user"));
+}
+
 // promptBlockSigFromDom 从提示词块所在位置向前找最近一条 .msg.user（跳过中间可能
 // 存在的回复、思考、工具与系统块），提取该用户气泡的签名；找不到前置用户消息时返回 null。
+// 同时记下锚点之前同签名气泡的条数 beforeSame：重绘后同签名气泡总数必须等于
+// beforeSame + 1（锚点自身），才能确定本轮消息仍处在同一相对位置；重复/归一化后
+// 同文的场景只靠文本无法区分归属，多一条或少一条都按歧义处理。
 function promptBlockSigFromDom(el) {
   const kids = (messagesEl && messagesEl.children) || [];
   let at = -1;
@@ -1533,14 +1548,20 @@ function promptBlockSigFromDom(el) {
       break;
     }
   }
+  let anchorAt = -1;
   for (let i = at - 1; i >= 0; i--) {
-    const node = kids[i];
-    const cls = node && node.classList;
-    if (cls && cls.contains("msg") && cls.contains("user")) {
-      return userAnchorSig(node);
+    if (isUserBubbleNode(kids[i])) {
+      anchorAt = i;
+      break;
     }
   }
-  return null;
+  if (anchorAt < 0) return null;
+  const sig = userAnchorSig(kids[anchorAt]);
+  let beforeSame = 0;
+  for (let i = 0; i < anchorAt; i++) {
+    if (isUserBubbleNode(kids[i]) && sameAnchorSig(sig, userAnchorSig(kids[i]))) beforeSame++;
+  }
+  return { text: sig.text, images: sig.images, files: sig.files, beforeSame };
 }
 
 // capturePromptBlocks 保存当前轮次仅由 SSE 产生的调试提示词块：强制补同步会清空
@@ -1567,9 +1588,13 @@ function capturePromptBlocks(sid) {
 }
 
 // restorePromptBlocks 把保留的提示词块挂回重绘后的历史：按签名在新渲染的 .msg.user
-// 里找匹配（同内容取最后一条，对应本轮最新落盘的消息），紧跟其后再接回复；同一
-// 锚点的多个块保持原顺序。找不到匹配时不挂到别的用户消息下，直接放到末尾（历史
-// 里还没有本轮用户消息时也走这里，等它落盘后的下一次重绘再重新匹配）。
+// 里找匹配，并核对同签名气泡总数与捕获时一致后定位到对应序号那一项，紧跟其后再
+// 接回复；同一锚点的多个块保持原顺序。重复或归一化后同文的气泡在以下歧义场景
+// 一律按「找不到匹配」回退末尾，绝不猜测挂到别人的用户消息下：
+//   - 本轮消息尚未落盘（同签名条数少于捕获时预期）；
+//   - 本轮消息落盘后其他端又发了同文消息（同签名条数多于预期）。
+// 落盘后数量一致的正常同文场景仍能定位到本轮对应的那条，后续重绘按首次记录的
+// 签名与 beforeSame 继续匹配。
 function restorePromptBlocks(entries) {
   if (!entries || entries.length === 0) return;
   const existing = new Set(
@@ -1587,11 +1612,16 @@ function restorePromptBlocks(entries) {
     const sig = entry && entry.sig ? entry.sig : null;
     let anchor = null;
     if (sig) {
-      for (let i = users.length - 1; i >= 0; i--) {
-        if (sameAnchorSig(sig, userSigs[i])) {
-          anchor = users[i];
-          break;
-        }
+      const same = [];
+      for (let i = 0; i < users.length; i++) {
+        if (sameAnchorSig(sig, userSigs[i])) same.push(users[i]);
+      }
+      const beforeSame = Number.isInteger(sig.beforeSame) && sig.beforeSame >= 0
+        ? sig.beforeSame : null;
+      // 数量一致才定位：同签名气泡里第 beforeSame 个（0 基）就是捕获时的锚点。
+      // 数量不一致说明本轮消息未落盘或混入了其他端的同文消息，回退末尾。
+      if (beforeSame !== null && same.length === beforeSame + 1) {
+        anchor = same[beforeSame] || null;
       }
     }
     const key = anchor || "end";
@@ -1632,6 +1662,9 @@ async function syncCurrentSession(force = false) {
     syncDirty = false;
     force = true;
   }
+  // 指纹已失效或还有未完成的重画意图（强制同步失败/被更新请求作废/语言切换）：
+  // 普通轮询也必须按强制重画完整历史，不能只对齐指纹把漏掉的消息当成已显示。
+  if (redrawPending || renderedFp === "") force = true;
   const sid = currentSession;
   const epoch = sessionEpoch;
   const flow = flowEpoch;
@@ -1644,6 +1677,7 @@ async function syncCurrentSession(force = false) {
     fpEpoch++;
     forceSyncActive++;
     renderedFp = "";
+    redrawPending = true;
   }
   try {
     const res = await fetch(`/api/sessions/${sid}`);
@@ -1667,8 +1701,17 @@ async function syncCurrentSession(force = false) {
       return;
     }
     // 已有更新的同步请求开始（例如两个强制同步重叠、后一次轮询消费 dirty）：这份
-    // 旧快照静默作废，不写域/已读/指纹也不重画，避免把新结果回退。
-    if (reqGen !== syncReqSeq) return;
+    // 旧快照静默作废，不写域/已读/指纹也不重画，避免把新结果回退。若被作废的是
+    // 强制重画或消费了待同步标记且更新请求尚未成功渲染（renderedFp 仍失效），
+    // 必须保留重画意图，由后续请求/轮询真正渲染；若更新请求已渲染成功，则不再
+    // 制造额外待同步，避免脏标记残留导致重复重画。
+    if (reqGen !== syncReqSeq) {
+      if ((force || consumedDirty) && renderedFp === ""
+          && currentSession === sid && sessionEpoch === epoch) {
+        redrawPending = true;
+      }
+      return;
+    }
     // 域先更新：refreshFp 也会把指纹对齐，轮询随即因指纹相同提前返回，
     // 否则聊天里切换人格后 currentDomain 会一直停在上一个人格。
     currentDomain = domainOf(data.messages);
@@ -1689,6 +1732,7 @@ async function syncCurrentSession(force = false) {
     renderHistory(data.messages);
     if (keptPrompts.length) restorePromptBlocks(keptPrompts);
     renderedFp = fp;
+    redrawPending = false;
     if (wasNearBottom) {
       scrollBottom();
     } else {
@@ -1733,12 +1777,25 @@ async function refreshFp() {
     // 已有强制重绘开始/完成：这份迟到的指纹校准过期了，静默丢弃，
     // 不再写 renderedFp/已读/域，也不追加脏标记（待同步由强制重绘路径负责）。
     if (fpGen !== fpEpoch || forceSyncActive > 0) return;
+    // 消息区还没有对齐到当前历史（强制重绘失败/被更新请求作废/语言切换）：
+    // 这份快照不能当成「已显示」去校准指纹与已读，否则后台消息会被永久漏掉。
+    // 保留待重画意图，交给下一次同步强制渲染完整历史。
+    if (redrawPending || renderedFp === "") {
+      redrawPending = true;
+      syncDirty = true;
+      return;
+    }
     const data = await res.json();
     if (currentSession !== sid || sessionEpoch !== epoch || busy || flowEpoch !== flow) {
       noteSyncDiscarded(sid, epoch, flow);
       return;
     }
     if (fpGen !== fpEpoch || forceSyncActive > 0) return;
+    if (redrawPending || renderedFp === "") {
+      redrawPending = true;
+      syncDirty = true;
+      return;
+    }
     currentDomain = domainOf(data.messages);
     // 这一轮的内容是流式画上去的，不用重画；但它确实已经看过了。
     if (chatVisible() && data.messages.length) {
@@ -1759,10 +1816,16 @@ async function resyncIfDirty() {
   return true;
 }
 
-// syncAfterTurn 是发送成功收尾的同步出口：有脏标记就强制重同步完整历史，
-// 没有才保持原来的轻量指纹校准。
+// syncAfterTurn 是发送成功收尾的同步出口：有脏标记就强制重同步完整历史；
+// 指纹已失效或还有待重画意图时同样必须真实重画，不能只调用 refreshFp 把
+// 尚未显示的后台消息校准成「已经看过」；只有消息区与当前历史已对齐时才走
+// 轻量的指纹校准。
 async function syncAfterTurn() {
   if (await resyncIfDirty()) return;
+  if (redrawPending || renderedFp === "") {
+    await syncCurrentSession(true);
+    return;
+  }
   refreshFp();
 }
 
@@ -7308,6 +7371,7 @@ function retranslate() {
   loadPinnedState();
   if (currentSession && !busy) {
     renderedFp = ""; // 指纹作废，让同步把消息区按新语言整体重画
+    redrawPending = true;
     syncCurrentSession();
   }
   if (!settingsView.classList.contains("hidden")) {
