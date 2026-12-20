@@ -27,7 +27,7 @@ The goal is **someone you can keep company with**, not a window that only exists
 - **[It speaks first — and knows when not to](docs/en/plugins/background.md)** — a heartbeat wakes the model up on the most recently active session, and the character sets the timing of its next opening itself: closer when the conversation is lively, paused until morning when you say you are going to bed. Things like rain that has just started become a reason to speak. Scheduled tasks can be created mid-conversation and run in the background, writing their results back into the session
 - **[Remote channels](docs/en/plugins/im.md)** — QQ, WeChat, WeCom, DingTalk, Feishu, Lark, Telegram, Discord and Slack, each mapping a remote user to an ordinary session, with `/new` `/status` `/compact` `/help` and remote confirmation of dangerous operations; with the `reaction` plugin it can also react to your message with an emoji on Telegram, Discord, Slack, Feishu and Lark (QQ, WeChat, WeCom and DingTalk are not supported yet), and replies produced by background turns are pushed to the remote side
 - **[Images, files and voice](docs/en/plugins/im.md)** — all nine channels receive images and files in direct messages: images go to the model, files land in the session attachment directory for `read_file`; with the `media` plugin the model can also send images and files back into the chat, from chat channels and from background turns such as heartbeat and scheduled tasks alike, with images kept in the conversation and web UI (QQ cannot send files yet). QQ, WeCom, DingTalk and WeChat understand voice through the platform's own transcription, at no extra cost
-- **[Plugin architecture](docs/en/architecture.md)** — a small core (agent loop / session / server / llm) plus plugins; forty built-in plugins grouped by function, toggled and configured from the settings page, effective immediately. The core knows only general mechanisms — it has never heard of "memory", "persona" or "mood"
+- **[Plugin architecture](docs/en/architecture.md)** — a small core (agent loop / session / server / llm) plus plugins; forty-one built-in plugins grouped by function, toggled and configured from the settings page, effective immediately. The core knows only general mechanisms — it has never heard of "memory", "persona" or "mood"
 - **[Configurable models](docs/en/configuration.md)** — providers and models are added, edited and switched from the settings page and take effect on the next request; adding a provider starts from a list of presets (DeepSeek, Zhipu, Kimi, Qwen, Doubao, MiniMax, SiliconFlow, OpenAI, Anthropic, Gemini, xAI, OpenRouter, Ollama, with separate China and international entries) that fills in the endpoint and the common models, leaving only an API key to add; OpenAI-compatible and Anthropic Messages API are both supported, with an optional Responses API for better reasoning-model support and a fallback chain that takes over when the primary model hits a transient failure
 - **[A human in the loop for commands](docs/en/plugins/tools.md)** — `exec_command` intercepts before execution and asks you; the most destructive commands are refused outright. No path sandbox that could be trivially bypassed
 - **[Usage and budget](docs/en/usage.md)** — every model call whose provider reports usage appends a line to the ledger, background turns such as the heartbeat and scheduled jobs included; tokens turn into money using the prices you enter, and the settings page shows a calendar-month report of requests, tokens, cache hits and estimated cost. An optional monthly token or cost limit, by default pausing background work only
@@ -90,14 +90,14 @@ Before deploying to a remote server, read [Deployment and access control](docs/e
 
 ## Plugins
 
-Thirty-nine built-in plugins, grouped by function, all toggleable and configurable from the settings page. Per-plugin documentation and settings are in the [plugin overview](docs/en/plugins/README.md).
+Forty-one built-in plugins, grouped by function, all toggleable and configurable from the settings page. Per-plugin documentation and settings are in the [plugin overview](docs/en/plugins/README.md).
 
 | Group | Plugins |
 |---|---|
 | [Basic tools](docs/en/plugins/tools.md) | `read_file` `media` `web_fetch` `web_search` `exec_command` |
 | [Memory and search](docs/en/plugins/memory.md) | `memory` `session_search` `skills` |
 | [Roleplay](docs/en/plugins/roleplay.md) | `roleplay` `dual_persona` `growth` |
-| [The character's life](docs/en/plugins/life.md) | `scene` `weather` `festival` `belongings` `people` `agenda` `relationship` `unspoken` `bookshelf` `phone` `body_sense` `mood` `health` `presence` `style_watch` |
+| [The character's life](docs/en/plugins/life.md) | `scene` `weather` `festival` `belongings` `people` `agenda` `life_event` `relationship` `unspoken` `bookshelf` `phone` `body_sense` `mood` `health` `presence` `style_watch` |
 | [Background work](docs/en/plugins/background.md) | `heartbeat` `scheduler` |
 | [Chat channels](docs/en/plugins/im.md) | `qq_bot` `wechat_bot` `wecom_bot` `dingtalk_bot` `feishu_bot` `lark_bot` `telegram_bot` `discord_bot` `slack_bot` `reaction` |
 | [Maintenance](docs/en/plugins/self-update.md) | `self_update` |
@@ -108,7 +108,7 @@ Thirty-nine built-in plugins, grouped by function, all toggleable and configurab
 - [CLI](docs/en/cli.md) — the subcommands, and how to change plugin settings on a headless machine
 - [Configuration and models](docs/en/configuration.md) — the setup wizard, every option in config.yaml, and provider/model management
 - [Usage and budget](docs/en/usage.md) — what the ledger records, how prices become amounts, and who gets blocked at the limit
-- [Plugin overview](docs/en/plugins/README.md) — what each of the forty plugins does, with its settings, and which are on out of the box
+- [Plugin overview](docs/en/plugins/README.md) — what each of the forty-one plugins does, with its settings, and which are on out of the box
 - [Deployment and access control](docs/en/deployment.md) — the authentication model, a start/stop script, and systemd
 - [Docker deployment](docs/en/docker.md) — building the image, compose variables, data volumes and upgrades
 - [Backup and restore](docs/en/backup.md) — what `wen export` / `wen import` include, and their safety boundaries
