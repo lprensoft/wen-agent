@@ -266,7 +266,6 @@ let sessionEpoch = 0;
 let busy = false;          // 正在等待回复
 let flowEpoch = 0;         // 发送/压缩等独占流程的代际：开始新流程即作废在途的后台轮询
 let promptTurnId = 0;      // 当前发送轮次：补同步重绘时只保留这一轮的调试提示词块
-let promptUserAnchor = ""; // 当前轮提示词块锚定哪条用户消息（实际渲染顺序的 userSeq，仅 DOM）
 let chatAbort = null;      // 进行中对话的中断控制器，非 null 表示可停止
 
 // 发送按钮在等待回复期间变为「停止」，点击可中断本轮生成。
@@ -778,6 +777,9 @@ function setReadAt(id, ts) {
 // 时钟：浏览器快几分钟时，用 Date.now() 会把接下来那几分钟的消息一起吞掉。
 function markRead(id, ts) {
   if (!id || !(ts > 0)) return;
+  // 已读只允许前进：并发请求乱序返回时，旧快照不能把已读位置退回更早的时刻。
+  const prev = readAtOf(id);
+  if (prev !== null && prev > ts) return;
   setReadAt(id, ts);
 }
 
@@ -1434,6 +1436,9 @@ let renderedFp = ""; // 消息区当前渲染内容对应的指纹
 // refreshFp 在写回前发现代际变化就丢弃自己的指纹/已读校准，不能把它当成已展示。
 let fpEpoch = 0;
 let forceSyncActive = 0; // 在途强制同步请求数：期间 refreshFp 一律不写回
+// 后台同步请求代际：每次发起同步自增。后发起的请求胜出，迟到的旧响应（例如前一次
+// 慢的强制同步）不得把更新的渲染、指纹、已读与可见域回退到旧快照。
+let syncReqSeq = 0;
 // 发送/压缩等独占流程期间有轮询被跳过或丢弃：收尾时必须强制重同步完整历史，
 // 不能只对齐指纹把漏掉的背景消息标成「已经显示过」。
 let syncDirty = false;
@@ -1466,9 +1471,83 @@ function noteSyncDiscarded(sid, epoch, flow) {
   }
 }
 
+// normalizeAnchorText 统一空白，避免 DOM 文本与历史消息的换行/缩进差异导致签名对不上。
+function normalizeAnchorText(s) {
+  return String(s || "").replace(/\s+/g, " ").trim();
+}
+
+// userAnchorSig 从一条用户气泡的 DOM 提取可跨重绘匹配的签名：文本、图片数量、附件名。
+// 乐观气泡里的图片是本地 data URL、附件是 blob URL，重绘后换成服务端地址，因此只比
+// 数量与附件名，不比较地址。命令气泡（/status 等）没有对应历史，不参与锚定。
+function userAnchorSig(wrap) {
+  const bubble = (wrap && typeof wrap.querySelector === "function"
+    ? wrap.querySelector(".bubble") : null) || wrap;
+  let text = "";
+  let images = 0;
+  const files = [];
+  const visit = (node) => {
+    if (!node) return;
+    const cls = node.classList;
+    if (cls && cls.contains("chat-image")) {
+      images++;
+      return;
+    }
+    if (cls && cls.contains("chat-file")) {
+      const nameEl = typeof node.querySelector === "function"
+        ? node.querySelector(".chat-file-name") : null;
+      const name = normalizeAnchorText((nameEl && nameEl.textContent) || node.textContent);
+      if (name) files.push(name);
+      return;
+    }
+    const kids = node.children || [];
+    if (kids.length === 0) {
+      if (node.textContent) text += node.textContent;
+      return;
+    }
+    for (const c of kids) visit(c);
+  };
+  const kids = (bubble && bubble.children) || [];
+  for (const c of kids) visit(c);
+  files.sort();
+  return { text: normalizeAnchorText(text), images, files };
+}
+
+function sameAnchorSig(a, b) {
+  if (!a || !b) return false;
+  if (a.text !== b.text || a.images !== b.images) return false;
+  if (a.files.length !== b.files.length) return false;
+  for (let i = 0; i < a.files.length; i++) {
+    if (a.files[i] !== b.files[i]) return false;
+  }
+  return true;
+}
+
+// promptBlockSigFromDom 从提示词块所在位置向前找最近一条 .msg.user（跳过中间可能
+// 存在的回复、思考、工具与系统块），提取该用户气泡的签名；找不到前置用户消息时返回 null。
+function promptBlockSigFromDom(el) {
+  const kids = (messagesEl && messagesEl.children) || [];
+  let at = -1;
+  for (let i = 0; i < kids.length; i++) {
+    if (kids[i] === el) {
+      at = i;
+      break;
+    }
+  }
+  for (let i = at - 1; i >= 0; i--) {
+    const node = kids[i];
+    const cls = node && node.classList;
+    if (cls && cls.contains("msg") && cls.contains("user")) {
+      return userAnchorSig(node);
+    }
+  }
+  return null;
+}
+
 // capturePromptBlocks 保存当前轮次仅由 SSE 产生的调试提示词块：强制补同步会清空
 // 消息区，但提示词不落盘，不能让它随历史重绘一起消失。只收当前会话且属于当前
 // 发送轮次的块，上一轮留下的旧块仍按原有行为在重绘时清掉。
+// 同时记住每个块锚定的用户气泡签名：重绘后历史里的用户消息顺序可能与发送时不同
+// （其他端先落盘、命令气泡、未落盘重试），不能靠发送瞬间的序号猜。
 function capturePromptBlocks(sid) {
   if (!messagesEl || typeof messagesEl.querySelectorAll !== "function") return [];
   const out = [];
@@ -1476,17 +1555,23 @@ function capturePromptBlocks(sid) {
     if (!el || !el.dataset) continue;
     if (el.dataset.session && el.dataset.session !== sid) continue;
     if (el.dataset.turn !== undefined && String(el.dataset.turn) !== String(promptTurnId)) continue;
-    out.push(el);
+    // 已经锚定过的块沿用首次记录的签名：兜底挂到末尾后不能在下一次重绘时把末尾
+    // 其他用户的 .msg.user 误当成它的锚点。
+    if (!el._promptAnchorCaptured) {
+      el._promptAnchorSig = promptBlockSigFromDom(el);
+      el._promptAnchorCaptured = true;
+    }
+    out.push({ el, sig: el._promptAnchorSig || null });
   }
   return out;
 }
 
-// restorePromptBlocks 把保留的提示词块挂回重绘后的历史：优先按块记录的
-// dataset.userSeq 找本轮用户消息（实际渲染的 .msg.user 顺序，跳过不渲染成用户
-// 气泡的 notice/ephemeral/heartbeat），紧跟其后再接回复；找不到锚点时退回最后
-// 一条用户消息，没有用户消息则放到末尾，保持「用户消息 → 提示词 → 回复」且不重复。
-function restorePromptBlocks(blocks) {
-  if (!blocks || blocks.length === 0) return;
+// restorePromptBlocks 把保留的提示词块挂回重绘后的历史：按签名在新渲染的 .msg.user
+// 里找匹配（同内容取最后一条，对应本轮最新落盘的消息），紧跟其后再接回复；同一
+// 锚点的多个块保持原顺序。找不到匹配时不挂到别的用户消息下，直接放到末尾（历史
+// 里还没有本轮用户消息时也走这里，等它落盘后的下一次重绘再重新匹配）。
+function restorePromptBlocks(entries) {
+  if (!entries || entries.length === 0) return;
   const existing = new Set(
     typeof messagesEl.querySelectorAll === "function"
       ? messagesEl.querySelectorAll(".prompt-block")
@@ -1495,32 +1580,32 @@ function restorePromptBlocks(blocks) {
   const users = typeof messagesEl.querySelectorAll === "function"
     ? messagesEl.querySelectorAll(".msg.user")
     : [];
+  const userSigs = [];
+  for (const u of users) userSigs.push(userAnchorSig(u));
   const afterByAnchor = new Map();
-  const afterFor = (el) => {
-    const wanted = el && el.dataset && el.dataset.userSeq !== undefined
-      ? String(el.dataset.userSeq) : "";
-    const key = wanted !== "" ? "seq:" + wanted : "fallback";
-    if (afterByAnchor.has(key)) return afterByAnchor.get(key);
+  const afterFor = (entry) => {
+    const sig = entry && entry.sig ? entry.sig : null;
     let anchor = null;
-    if (wanted !== "") {
-      for (const u of users) {
-        if (u && u.dataset && u.dataset.userSeq !== undefined
-            && String(u.dataset.userSeq) === wanted) {
-          anchor = u;
+    if (sig) {
+      for (let i = users.length - 1; i >= 0; i--) {
+        if (sameAnchorSig(sig, userSigs[i])) {
+          anchor = users[i];
           break;
         }
       }
     }
-    if (!anchor && users.length) anchor = users[users.length - 1];
+    const key = anchor || "end";
+    if (afterByAnchor.has(key)) return afterByAnchor.get(key);
     const after = anchor && anchor.parentNode === messagesEl ? anchor.nextSibling : null;
     afterByAnchor.set(key, after);
     return after;
   };
   let inserted = 0;
-  for (const el of blocks) {
+  for (const entry of entries) {
+    const el = entry && entry.el ? entry.el : entry;
     if (!el || existing.has(el)) continue;
     if (el.parentNode) el.parentNode.removeChild(el);
-    const after = afterFor(el);
+    const after = afterFor(entry);
     if (after && after.parentNode === messagesEl) {
       messagesEl.insertBefore(el, after);
     } else {
@@ -1550,6 +1635,9 @@ async function syncCurrentSession(force = false) {
   const sid = currentSession;
   const epoch = sessionEpoch;
   const flow = flowEpoch;
+  // 本次同步的请求代际：后发起的同步胜出。收尾强制同步很慢时，发送期间补发的
+  // 轮询（消费 dirty）可能先完成并渲染更新历史；旧请求迟到不得再写回旧状态。
+  const reqGen = ++syncReqSeq;
   // 强制重绘开始即推进指纹代际并让指纹失效：更早发起的 refreshFp 不能再用旧
   // 响应把 renderedFp 校准回完整历史，否则这次失败后后台消息会被当成已展示。
   if (force) {
@@ -1561,7 +1649,8 @@ async function syncCurrentSession(force = false) {
     const res = await fetch(`/api/sessions/${sid}`);
     if (!res.ok) {
       noteSyncDiscarded(sid, epoch, flow);
-      if (consumedDirty && currentSession === sid && sessionEpoch === epoch) {
+      if (consumedDirty && reqGen === syncReqSeq
+          && currentSession === sid && sessionEpoch === epoch) {
         syncDirty = true; // 请求失败但仍在原会话/代际：保留待同步，下次轮询继续重画
       }
       return;
@@ -1577,6 +1666,9 @@ async function syncCurrentSession(force = false) {
       noteSyncDiscarded(sid, epoch, flow);
       return;
     }
+    // 已有更新的同步请求开始（例如两个强制同步重叠、后一次轮询消费 dirty）：这份
+    // 旧快照静默作废，不写域/已读/指纹也不重画，避免把新结果回退。
+    if (reqGen !== syncReqSeq) return;
     // 域先更新：refreshFp 也会把指纹对齐，轮询随即因指纹相同提前返回，
     // 否则聊天里切换人格后 currentDomain 会一直停在上一个人格。
     currentDomain = domainOf(data.messages);
@@ -1606,9 +1698,10 @@ async function syncCurrentSession(force = false) {
     }
     loadPinnedState();
   } catch {
-    // 网络抖动：只要仍停在原会话/代际，恢复这次消费掉的待同步状态，让下一次
-    // 普通轮询继续按完整历史重画；切走/重载后不把脏标记带到别的会话。
-    if (consumedDirty && currentSession === sid && sessionEpoch === epoch) {
+    // 网络抖动：只要仍停在原会话/代际且没有更新的同步接管，恢复这次消费掉的
+    // 待同步状态，让下一次普通轮询继续按完整历史重画；切走/重载后不把脏标记带到别的会话。
+    if (consumedDirty && reqGen === syncReqSeq
+        && currentSession === sid && sessionEpoch === epoch) {
       syncDirty = true;
     }
   } finally {
@@ -1995,9 +2088,6 @@ function addPromptBlock(payload) {
   details.dataset.kind = "prompt";
   details.dataset.session = currentSession || "";
   details.dataset.turn = String(promptTurnId);
-  if (promptUserAnchor !== "" && promptUserAnchor !== null && promptUserAnchor !== undefined) {
-    details.dataset.userSeq = String(promptUserAnchor);
-  }
 
   const text = JSON.stringify(payload, null, 2);
   const summary = document.createElement("summary");
@@ -2371,7 +2461,6 @@ function renderHistory(messages) {
   }
   hideHint();
   const toolBlocks = {}; // tool_call id -> {el, args}
-  let userSeq = 0; // 实际渲染的 .msg.user 顺序号（跳过 notice/ephemeral/heartbeat），供提示词块锚定
   for (const m of messages) {
     if (m.kind === "summary") {
       const files = (m.files || []).filter((file) => file.name || file.stored);
@@ -2393,10 +2482,7 @@ function renderHistory(messages) {
         .filter((img) => img.name)
         .map((img) => imageSrc(img.name));
       const files = (m.files || []).filter((file) => file.name || file.stored);
-      const bubble = addBubble("user", m.content, images, files);
-      const wrap = bubble && bubble.parentElement;
-      if (wrap && wrap.dataset) wrap.dataset.userSeq = String(userSeq);
-      userSeq++;
+      addBubble("user", m.content, images, files);
     } else if (m.role === "assistant") {
       if (m.reasoning_content) addThinkingBlock(m.reasoning_content, false);
       // 她发出去的图片挂在 assistant 消息上（m.media），只给界面看
@@ -2683,20 +2769,14 @@ async function sendMessageNow(targetSession, retry = null) {
   chatAbort = new AbortController();
   promptTurnId++;
   setSending(true);
-  // 本轮用户气泡在消息区里的 DOM 节点与锚点序号（实际渲染的 .msg.user 顺序）。
-  // retry_of 为空表示原消息尚未落盘，强制重绘后历史里没有它；重试时若原气泡已
-  // 不在消息区要补挂回来（含附件），仍在则复用，避免重复插气泡。
+  // 本轮用户气泡在消息区里的 DOM 节点。retry_of 为空表示原消息尚未落盘，强制重绘后
+  // 历史里没有它；重试时若原气泡已不在消息区要补挂回来（含附件），仍在则复用，
+  // 避免重复插气泡。提示词块锚定由重绘前的 DOM 签名负责，不依赖发送时猜序号。
   let userBubble = null;
-  let turnUserAnchor = "";
-  const renderedUserCount = () => {
-    if (!messagesEl || typeof messagesEl.querySelectorAll !== "function") return 0;
-    return messagesEl.querySelectorAll(".msg.user").length;
-  };
   const showUserBubble = () => {
     const bubble = addBubble("user", text, images.map((img) => img.dataUrl),
       files.map((f) => ({ name: f.name, size: f.size, url: f.url })));
     userBubble = bubble && bubble.parentElement ? bubble.parentElement : null;
-    if (userBubble && userBubble.dataset) userBubble.dataset.userSeq = turnUserAnchor;
     return userBubble;
   };
   if (!retrying) {
@@ -2705,7 +2785,6 @@ async function sendMessageNow(targetSession, retry = null) {
     for (const old of messagesEl.querySelectorAll(".msg-retry")) old.remove();
     inputEl.value = "";
     autoGrow();
-    turnUserAnchor = String(renderedUserCount());
     showUserBubble();
     scrollBottom();
     pendingImages = [];
@@ -2715,37 +2794,15 @@ async function sendMessageNow(targetSession, retry = null) {
   } else if (!retryOf) {
     // 未落盘重发：服务端历史里没有原用户消息。原气泡（可能已被收尾强制重绘
     // 清掉）不在消息区时按原文本与图片/附件重新挂出；还在就复用并保留 Blob URL。
-    const carriedAnchor = retry.userAnchor !== undefined && retry.userAnchor !== null
-      ? String(retry.userAnchor) : "";
     const kept = retry.userBubble;
     if (kept && kept.parentNode === messagesEl) {
       userBubble = kept;
-      turnUserAnchor = carriedAnchor
-        || (kept.dataset && kept.dataset.userSeq !== undefined ? String(kept.dataset.userSeq) : "")
-        || String(Math.max(0, renderedUserCount() - 1));
-      if (userBubble.dataset && userBubble.dataset.userSeq === undefined) {
-        userBubble.dataset.userSeq = turnUserAnchor;
-      }
     } else {
-      // 新补挂的气泡会成为当前 DOM 里的最后一条用户消息；历史若在失败后增加过
-      // 别的用户消息，当前渲染顺序才是它未来落盘后的序号。
-      turnUserAnchor = String(renderedUserCount());
       showUserBubble();
       scrollBottom();
     }
-  } else {
-    // 已落盘重试（retry_of 非空）：历史里已有原用户气泡，本轮不新建。
-    if (retry.userAnchor !== undefined && retry.userAnchor !== null && String(retry.userAnchor) !== "") {
-      turnUserAnchor = String(retry.userAnchor);
-    } else {
-      const users = typeof messagesEl.querySelectorAll === "function"
-        ? messagesEl.querySelectorAll(".msg.user") : [];
-      const last = users.length ? users[users.length - 1] : null;
-      turnUserAnchor = last && last.dataset && last.dataset.userSeq !== undefined
-        ? String(last.dataset.userSeq) : "";
-    }
   }
-  promptUserAnchor = turnUserAnchor;
+  // 已落盘重试（retry_of 非空）：历史里已有原用户气泡，本轮不新建。
 
   // 记下本轮开始前消息区里已有的节点：失败后重试时只撤掉这一轮留下的残缺
   // 输出（半截回复、思考块、工具块等），不影响之后新发的消息。
@@ -2788,8 +2845,7 @@ async function sendMessageNow(targetSession, retry = null) {
   };
   // 重试：先撤掉这一轮失败的残缺输出，再按服务端指回的原用户消息重试
   // （retry_of 为空表示原消息还没落盘，按原内容重发；调用方按需补回原用户气泡
-  // 并复用附件，不重新上传）。把当前用户气泡节点与锚点序号带过去，保证连续重试
-  // 不重复插气泡、提示词块仍锚定同一条用户消息。
+  // 并复用附件，不重新上传）。把当前用户气泡节点带过去，保证连续重试不重复插气泡。
   const retryFailedTurn = (retryOfValue) => {
     if (sending || busy) return;
     clearSessionNotice(target);
@@ -2802,7 +2858,6 @@ async function sendMessageNow(targetSession, retry = null) {
       images,
       files,
       userBubble,
-      userAnchor: turnUserAnchor,
     });
   };
   // 原消息已落盘的重试（retry_of 非空）失败时用户气泡仍在历史里，没必要再放回

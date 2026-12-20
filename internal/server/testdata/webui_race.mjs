@@ -245,6 +245,30 @@ function domText(node) {
   return out;
 }
 
+// assertPromptAfterUser 断言提示词块紧跟指定用户消息之后（多个块按给定顺序连续排列），
+// 且排在对应助手回复之前。
+function assertPromptAfterUser(dom, userText, promptNodes, assistantText) {
+  const kids = dom.children;
+  const userIdx = kids.findIndex(
+    (n) => n.classList && n.classList.contains("user") && domText(n).includes(userText),
+  );
+  assert.equal(userIdx >= 0, true, "页面应渲染目标用户消息: " + userText);
+  let expect = userIdx;
+  for (const p of promptNodes) {
+    const idx = kids.indexOf(p);
+    assert.equal(idx, expect + 1, "提示词块必须紧跟目标用户消息，且多块保持原顺序");
+    expect = idx;
+  }
+  if (assistantText) {
+    const aIdx = kids.findIndex(
+      (n) => n.classList && n.classList.contains("assistant")
+        && domText(n).includes(assistantText),
+    );
+    assert.equal(aIdx > expect, true, "提示词块必须排在对应的助手回复之前");
+  }
+  return { userIdx, endIdx: expect };
+}
+
 function defer() {
   let resolve;
   let reject;
@@ -287,9 +311,9 @@ function makeCtx(names) {
     renderedFp: "",
     fpEpoch: 0,
     forceSyncActive: 0,
+    syncReqSeq: 0,
     syncDirty: false,
     promptTurnId: 0,
-    promptUserAnchor: "",
     followStick: true,
     inputEl: {
       value: "",
@@ -447,9 +471,9 @@ async function makeComboCtx(realDraft = false) {
     sending: false,
     flowEpoch: 0,
     promptTurnId: 0,
-    promptUserAnchor: "",
     fpEpoch: 0,
     forceSyncActive: 0,
+    syncReqSeq: 0,
     syncDirty: false,
     pendingSelectId: null,
     sessionSelectSeq: 0,
@@ -554,8 +578,10 @@ async function makeComboCtx(realDraft = false) {
     wrap.className = "msg " + role;
     const bubble = doc.createElement("div");
     bubble.className = role === "assistant" ? "bubble md" : "bubble";
-    if (role === "assistant") bubble._rawText = text || "";
-    if (text) bubble.textContent = text;
+    if (role === "assistant") {
+      bubble._rawText = text || "";
+      if (text) bubble.textContent = text;
+    }
     for (const src of images || []) {
       const img = doc.createElement("img");
       img.className = "chat-image";
@@ -565,10 +591,18 @@ async function makeComboCtx(realDraft = false) {
     for (const f of files || []) {
       const card = doc.createElement("div");
       card.className = "chat-file";
-      card.textContent = f.name || "";
+      const name = doc.createElement("span");
+      name.className = "chat-file-name";
+      name.textContent = f.name || "";
+      card.appendChild(name);
       if (f.url) card.dataset.url = f.url;
       if (f.stored) card.dataset.stored = f.stored;
       bubble.appendChild(card);
+    }
+    if (role !== "assistant" && text) {
+      const line = doc.createElement("div");
+      line.textContent = text;
+      bubble.appendChild(line);
     }
     wrap.appendChild(bubble);
     if (role === "assistant") {
@@ -2053,7 +2087,9 @@ test("P3 调试提示词块锚定本轮 Web 用户消息，不跟到后续 IM �
   assert.equal(calls[1].url, "/api/sessions/s1");
   const promptNode = state.messagesEl.querySelectorAll(".prompt-block")[0];
   assert.ok(promptNode, "SSE prompt 事件应创建提示词块");
-  assert.equal(promptNode.dataset.userSeq, "0", "提示词块保存本轮用户消息锚点");
+  const liveKids = state.messagesEl.children;
+  const liveUserIdx = liveKids.findIndex((n) => n.classList && n.classList.contains("user"));
+  assert.equal(liveKids.indexOf(promptNode), liveUserIdx + 1, "提示词块实时紧跟本轮用户气泡");
   calls[1].deferred.resolve(okJson({ messages: historyMsgs, updated_at: "read-4" }));
   await sendP;
 
@@ -2151,6 +2187,360 @@ test("P3 调试提示词块锚定本轮 Web 用户消息，不跟到后续 IM �
     orphanPrompts[0],
     "无用户消息兜底挂到末尾",
   );
+});
+
+test("P3 命令气泡不污染锚点：强制重绘后提示词块仍紧跟本轮 Web 用户消息", async () => {
+  const { state, calls, run } = await makeComboCtx();
+  state.currentSession = "s1";
+  state.sessionEpoch = 2;
+  state.renderedFp = "2|old";
+  state.filters.prompt = true;
+  run('renderHistory([{ role: "user", content: "old-q", ts: "t1" }, { role: "assistant", content: "old-a", ts: "t2" }])');
+  // 本地命令（如 /status）也会在消息区留下一个没有服务端历史来源的用户气泡。
+  state.addBubble("user", "/status");
+  assert.equal(state.messagesEl.querySelectorAll(".msg.user").length, 2);
+
+  state.inputEl.value = "web-question";
+  state.sseQueue.push([
+    { type: "prompt", prompt: { messages: [{ role: "user", content: "web-question" }] } },
+    { type: "delta", content: "web-answer" },
+    { type: "done" },
+  ]);
+  const sendP = run('sendMessageNow("s1")');
+  assert.equal(calls.length, 1);
+  await run("syncCurrentSession()");
+  assert.equal(state.syncDirty, true);
+  calls[0].deferred.resolve(okJson({ messages: [] }));
+  await until(() => calls.length >= 2);
+  assert.equal(calls[1].url, "/api/sessions/s1");
+  const promptNode = state.messagesEl.querySelectorAll(".prompt-block")[0];
+  assert.ok(promptNode, "SSE prompt 事件应创建提示词块");
+
+  calls[1].deferred.resolve(okJson({
+    messages: [
+      { role: "user", content: "old-q", ts: "t1" },
+      { role: "assistant", content: "old-a", ts: "t2" },
+      { role: "user", content: "web-question", ts: "t3" },
+      { role: "assistant", content: "web-answer", ts: "t4" },
+      { role: "user", content: "im-question", ts: "t5" },
+      { role: "assistant", content: "im-answer", ts: "t6" },
+    ],
+    updated_at: "read-6",
+  }));
+  await sendP;
+  assert.equal(state.messagesEl.querySelectorAll(".msg.user").length, 3, "命令气泡随历史重绘清掉");
+  assertPromptAfterUser(state.messagesEl, "web-question", [promptNode], "web-answer");
+  const kids = state.messagesEl.children;
+  const imIdx = kids.findIndex(
+    (n) => n.classList && n.classList.contains("user") && domText(n).includes("im-question"),
+  );
+  assert.equal(kids.indexOf(promptNode) < imIdx, true, "不得挂到后续 IM 用户消息下");
+});
+
+test("P3 发送后 IM 先落盘：强制重绘后提示词块仍锚定本轮 Web 用户消息且多块有序", async () => {
+  const { state, calls, run } = await makeComboCtx();
+  const historyMsgs = [
+    { role: "user", content: "old-q", ts: "t1" },
+    { role: "user", content: "im-q", ts: "t2" },
+    { role: "user", content: "web-q", ts: "t3" },
+    { role: "assistant", content: "web-a", ts: "t4" },
+  ];
+  state.currentSession = "s1";
+  state.sessionEpoch = 2;
+  state.renderedFp = "2|old";
+  state.filters.prompt = true;
+  run('renderHistory([{ role: "user", content: "old-q", ts: "t1" }, { role: "assistant", content: "old-a", ts: "t2" }])');
+  state.inputEl.value = "web-q";
+  state.sseQueue.push([
+    { type: "prompt", prompt: { messages: [{ role: "user", content: "web-q" }], n: 1 } },
+    { type: "prompt", prompt: { messages: [{ role: "user", content: "web-q" }], n: 2 } },
+    { type: "delta", content: "web-a" },
+    { type: "done" },
+  ]);
+  const sendP = run('sendMessageNow("s1")');
+  await run("syncCurrentSession()");
+  assert.equal(state.syncDirty, true);
+  calls[0].deferred.resolve(okJson({ messages: [] }));
+  await until(() => calls.length >= 2);
+  assert.equal(calls[1].url, "/api/sessions/s1");
+  const prompts = state.messagesEl.querySelectorAll(".prompt-block");
+  assert.equal(prompts.length, 2, "同一轮多个提示词块都保留");
+
+  // 发送时历史里还没有 IM 消息；收尾强制重绘取回「IM 先于本轮 Web 消息落盘」的历史。
+  calls[1].deferred.resolve(okJson({ messages: historyMsgs, updated_at: "read-4" }));
+  await sendP;
+  assertPromptAfterUser(state.messagesEl, "web-q", prompts, "web-a");
+  const kids = state.messagesEl.children;
+  const imIdx = kids.findIndex(
+    (n) => n.classList && n.classList.contains("user") && domText(n).includes("im-q"),
+  );
+  assert.equal(kids.indexOf(prompts[0]) > imIdx, true, "提示词块不得挂到先落盘的 IM 用户消息下");
+
+  // 再次强制重绘仍锚定同一条用户消息并保持多块顺序。
+  const again = run("syncCurrentSession(true)");
+  assert.equal(calls.length, 3);
+  calls[2].deferred.resolve(okJson({ messages: historyMsgs, updated_at: "read-4" }));
+  await again;
+  assert.equal(state.messagesEl.querySelectorAll(".prompt-block").length, 2);
+  assertPromptAfterUser(state.messagesEl, "web-q", prompts, "web-a");
+});
+
+test("P3 未落盘重试复用旧气泡时，提示词块仍锚定本轮 Web 用户消息", async () => {
+  const { state, calls, run } = await makeComboCtx();
+  state.currentSession = "s1";
+  state.sessionEpoch = 2;
+  state.renderedFp = "2|old";
+  state.filters.prompt = true;
+  run('renderHistory([{ role: "user", content: "old-q", ts: "t1" }, { role: "assistant", content: "old-a", ts: "t2" }])');
+  state.inputEl.value = "web-q";
+  state.sseQueue.push([
+    { type: "prompt", prompt: { messages: [{ role: "user", content: "web-q" }] } },
+    { type: "error", retryable: true, error: "boom-h2", retry_of: "" },
+  ]);
+
+  const first = run('sendMessageNow("s1")');
+  assert.equal(calls.length, 1);
+  calls[0].deferred.resolve(okJson({ messages: [] }));
+  await until(() => calls.length >= 2);
+  // 失败收尾走 refreshFp：期间 IM 已把一条用户消息落盘，但界面不重画。
+  assert.equal(calls[1].url, "/api/sessions/s1");
+  calls[1].deferred.resolve(okJson({
+    messages: [
+      { role: "user", content: "old-q", ts: "t1" },
+      { role: "assistant", content: "old-a", ts: "t2" },
+      { role: "user", content: "im-q", ts: "t3" },
+    ],
+    updated_at: "read-im",
+  }));
+  await first;
+  await flush();
+  let users = state.messagesEl.querySelectorAll(".msg.user");
+  assert.equal(users.length, 2, "旧历史用户 + 未落盘乐观用户气泡");
+  const webBubble = users[users.length - 1];
+  assert.equal(domText(webBubble).includes("web-q"), true);
+  assert.equal(state.messagesEl.querySelectorAll(".msg-retry").length, 1);
+
+  // 点击重试：复用旧气泡并按原内容重发（retry_of 为空）。
+  state.sseQueue.push([
+    { type: "prompt", prompt: { messages: [{ role: "user", content: "web-q" }], n: 2 } },
+    { type: "delta", content: "web-a" },
+    { type: "done" },
+  ]);
+  state.runSendPromises = [];
+  const sendMessageNow = run("sendMessageNow");
+  state.__testRunSend = async (target, retry, waitPending) => {
+    state.runSendCalls.push({ target, retry, waitPending });
+    state.sending = true;
+    state.activeSendSession = target || (retry && retry.sessionId) || "";
+    const p = (async () => {
+      try {
+        await sendMessageNow(target, retry);
+      } finally {
+        state.activeSendSession = "";
+        state.sending = false;
+      }
+    })();
+    state.runSendPromises.push(p);
+    return p;
+  };
+  run("runSend = __testRunSend");
+
+  state.messagesEl.querySelectorAll(".msg-retry")[0].click();
+  assert.equal(calls.length, 3);
+  assert.equal(calls[2].url, "/api/chat");
+  users = state.messagesEl.querySelectorAll(".msg.user");
+  assert.equal(users.length, 2, "重试复用原乐观气泡，不重复插");
+  assert.equal(users[users.length - 1], webBubble, "复用同一个用户气泡节点");
+
+  // 重试期间轮询被跳过，成功后触发收尾强制重绘。
+  await run("syncCurrentSession()");
+  assert.equal(state.syncDirty, true);
+  calls[2].deferred.resolve(okJson({ messages: [] }));
+  await until(() => calls.length >= 4);
+  assert.equal(calls[3].url, "/api/sessions/s1");
+  const beforeForce = state.messagesEl.querySelectorAll(".prompt-block");
+  const retryPrompt = beforeForce[beforeForce.length - 1];
+  assert.ok(retryPrompt, "重试 SSE 的提示词块已创建");
+
+  calls[3].deferred.resolve(okJson({
+    messages: [
+      { role: "user", content: "old-q", ts: "t1" },
+      { role: "user", content: "im-q", ts: "t2" },
+      { role: "user", content: "web-q", ts: "t3" },
+      { role: "assistant", content: "web-a", ts: "t4" },
+    ],
+    updated_at: "read-4",
+  }));
+  await state.runSendPromises[0];
+  const afterPrompts = state.messagesEl.querySelectorAll(".prompt-block");
+  assert.equal(afterPrompts.length, 1, "重绘后只保留本轮提示词块");
+  assert.equal(afterPrompts[0], retryPrompt, "保留的是重试轮的同一块");
+  assertPromptAfterUser(state.messagesEl, "web-q", [retryPrompt], "web-a");
+  const kids = state.messagesEl.children;
+  const imIdx = kids.findIndex(
+    (n) => n.classList && n.classList.contains("user") && domText(n).includes("im-q"),
+  );
+  assert.equal(kids.indexOf(retryPrompt) > imIdx, true, "不得挂到先落盘的 IM 用户消息下");
+});
+
+test("P2 两个强制同步重叠时，迟到的旧响应不得回退新渲染、指纹、已读与域", async () => {
+  {
+    const { state, calls, run } = await makeSessionCtx();
+    const oldMsgs = [
+      { role: "user", content: "一", ts: "t1", tag: "old-domain" },
+      { role: "assistant", content: "二", ts: "t2", tag: "old-domain" },
+      { role: "user", content: "三", ts: "t3", tag: "old-domain" },
+    ];
+    const newMsgs = oldMsgs.concat([
+      { role: "user", content: "后台新消息", ts: "t4", tag: "new-domain" },
+    ]);
+    state.currentSession = "s1";
+    state.sessionEpoch = 2;
+    state.renderedFp = "3|t3";
+    state.currentDomain = "old-domain";
+
+    // 1) 旧普通轮询 Q 先发出。
+    const oldPoll = run("syncCurrentSession()");
+    assert.equal(calls.length, 1);
+    // 2) 发送期间轮询被跳过留下 dirty，收尾 resync 发起慢的强制同步 F1。
+    run("setSending(true)");
+    await run("syncCurrentSession()");
+    assert.equal(state.syncDirty, true);
+    run("setSending(false)");
+    const resync = run("resyncIfDirty()");
+    assert.equal(calls.length, 2);
+    assert.equal(state.syncDirty, false, "resync 先清 dirty 再发起强制同步");
+    assert.equal(calls[1].url, "/api/sessions/s1");
+
+    // 3) Q 晚到：flowEpoch 已变被丢弃，但必须留下 dirty。
+    calls[0].deferred.resolve(okJson({ messages: oldMsgs, updated_at: "read-3" }));
+    await oldPoll;
+    assert.equal(state.syncDirty, true);
+    assert.equal(state.renderCount, 0);
+
+    // 4) 下一次轮询消费 dirty 发起 F2，F2 先返回 4 条新消息。
+    const poll = run("syncCurrentSession()");
+    assert.equal(calls.length, 3);
+    calls[2].deferred.resolve(okJson({ messages: newMsgs, updated_at: "read-4" }));
+    await poll;
+    assert.equal(state.syncDirty, false);
+    assert.equal(state.renderCount, 1);
+    assert.equal(state.rendered.length, 4);
+    assert.equal(state.renderedFp, "4|t4");
+    assert.equal(state.currentDomain, "new-domain");
+    assert.equal(state.markReadCalls.length, 1);
+    assert.equal(state.markReadCalls[0].mark, "read-4");
+
+    // 5) F1 迟到返回旧快照（3 条）：不得回退 F2 的渲染/指纹/已读/域。
+    calls[1].deferred.resolve(okJson({ messages: oldMsgs, updated_at: "read-3" }));
+    await resync;
+    await flush();
+    assert.equal(state.renderCount, 1, "迟到旧强制同步不得重画");
+    assert.equal(state.rendered.length, 4);
+    assert.equal(state.renderedFp, "4|t4");
+    assert.equal(state.currentDomain, "new-domain");
+    assert.equal(state.markReadCalls.length, 1, "迟到旧强制同步不得写已读");
+    assert.equal(state.markReadCalls.some((c) => c.mark === "read-3"), false);
+    assert.equal(state.syncDirty, false);
+
+    // 6) 下一次普通轮询按完整历史对齐，不重复重画也不回退已读。
+    const next = run("syncCurrentSession()");
+    assert.equal(calls.length, 4);
+    calls[3].deferred.resolve(okJson({ messages: newMsgs, updated_at: "read-4" }));
+    await next;
+    assert.equal(state.renderCount, 1, "指纹相同不重复重画");
+    assert.equal(state.renderedFp, "4|t4");
+    assert.equal(state.currentDomain, "new-domain");
+    assert.equal(state.markReadCalls[state.markReadCalls.length - 1].mark, "read-4");
+    assert.equal(state.markReadCalls.some((c) => c.mark === "read-3"), false);
+  }
+
+  // 反向顺序：较早发起的旧强制同步先返回，也不得取代后发起的强制同步。
+  {
+    const { state, calls, run } = await makeSessionCtx();
+    const oldMsgs = [
+      { role: "user", content: "一", ts: "t1", tag: "old-domain" },
+      { role: "assistant", content: "二", ts: "t2", tag: "old-domain" },
+    ];
+    const newMsgs = oldMsgs.concat([
+      { role: "user", content: "后台新消息", ts: "t4", tag: "new-domain" },
+    ]);
+    state.currentSession = "s1";
+    state.sessionEpoch = 2;
+    state.renderedFp = "2|t2";
+    state.currentDomain = "old-domain";
+
+    const f1 = run("syncCurrentSession(true)");
+    const f2 = run("syncCurrentSession(true)");
+    assert.equal(calls.length, 2);
+    calls[0].deferred.resolve(okJson({ messages: oldMsgs, updated_at: "read-2" }));
+    await f1;
+    assert.equal(state.renderCount, 0, "旧强制同步先返回也被后发起的强制同步取代");
+    assert.equal(state.markReadCalls.length, 0);
+    calls[1].deferred.resolve(okJson({ messages: newMsgs, updated_at: "read-4" }));
+    await f2;
+    assert.equal(state.renderCount, 1);
+    assert.equal(state.rendered.length, 3);
+    assert.equal(state.renderedFp, "3|t4");
+    assert.equal(state.currentDomain, "new-domain");
+    assert.equal(state.markReadCalls.length, 1);
+    assert.equal(state.markReadCalls[0].mark, "read-4");
+  }
+});
+
+test("P3 本轮用户消息尚未落盘时提示词块不挂到其他用户下，落盘后重绘重新锚定", async () => {
+  const { state, calls, run } = await makeComboCtx();
+  state.currentSession = "s1";
+  state.sessionEpoch = 2;
+  state.renderedFp = "2|old";
+  state.filters.prompt = true;
+  run('renderHistory([{ role: "user", content: "old-q", ts: "t1" }, { role: "assistant", content: "old-a", ts: "t2" }])');
+  state.inputEl.value = "web-late";
+  state.sseQueue.push([
+    { type: "prompt", prompt: { messages: [{ role: "user", content: "web-late" }] } },
+    { type: "delta", content: "web-a" },
+    { type: "done" },
+  ]);
+  const sendP = run('sendMessageNow("s1")');
+  await run("syncCurrentSession()");
+  assert.equal(state.syncDirty, true);
+  calls[0].deferred.resolve(okJson({ messages: [] }));
+  await until(() => calls.length >= 2);
+  assert.equal(calls[1].url, "/api/sessions/s1");
+  const promptNode = state.messagesEl.querySelectorAll(".prompt-block")[0];
+  assert.ok(promptNode);
+
+  // 第一次强制重绘：本轮 Web 用户消息尚未落盘，历史里只有旧消息。
+  calls[1].deferred.resolve(okJson({
+    messages: [
+      { role: "user", content: "old-q", ts: "t1" },
+      { role: "assistant", content: "old-a", ts: "t2" },
+    ],
+    updated_at: "read-2",
+  }));
+  await sendP;
+  let kids = state.messagesEl.children;
+  const oldIdx = kids.findIndex(
+    (n) => n.classList && n.classList.contains("user") && domText(n).includes("old-q"),
+  );
+  assert.equal(kids.indexOf(promptNode) === oldIdx + 1, false, "未落盘时不得盲目挂到旧用户消息下");
+  assert.equal(kids[kids.length - 1], promptNode, "找不到匹配时兜底放到末尾");
+
+  // 本轮用户消息随后落盘：下一次强制重绘按首次记录的签名重新匹配，不沿用兜底位置。
+  const again = run("syncCurrentSession(true)");
+  assert.equal(calls.length, 3);
+  calls[2].deferred.resolve(okJson({
+    messages: [
+      { role: "user", content: "old-q", ts: "t1" },
+      { role: "assistant", content: "old-a", ts: "t2" },
+      { role: "user", content: "web-late", ts: "t3" },
+      { role: "assistant", content: "web-a", ts: "t4" },
+    ],
+    updated_at: "read-4",
+  }));
+  await again;
+  assert.equal(state.messagesEl.querySelectorAll(".prompt-block").length, 1);
+  assertPromptAfterUser(state.messagesEl, "web-late", [promptNode], "web-a");
 });
 
 let failed = 0;
