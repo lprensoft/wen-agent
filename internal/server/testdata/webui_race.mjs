@@ -3512,6 +3512,137 @@ test("P3 切会话后旧会话在途请求返回不得作废新会话 refreshFp�
   assert.equal(state.markReadCalls.some((c) => c.mark === "read-old"), false);
 });
 
+test("P3 旧会话挂起的强制同步不得阻断新会话 refreshFp，迟到返回不写回也不推进 fpEpoch", async () => {
+  const { state, calls, run } = await makeSessionCtx();
+  const s1Msgs = [
+    { role: "user", content: "old", ts: "o1", tag: "old-domain" },
+    { role: "assistant", content: "old-a", ts: "o2", tag: "old-domain" },
+  ];
+  const s2Msgs = [
+    { role: "user", content: "hi", ts: "t1", tag: "s2-domain" },
+    { role: "assistant", content: "reply", ts: "t2", tag: "s2-domain" },
+  ];
+  state.currentSession = "s1";
+  state.sessionEpoch = 2;
+  state.renderedFp = "2|o2";
+  state.currentDomain = "old-domain";
+
+  // 旧会话 s1 发出强制同步并一直挂起（forceSyncActive=1）。
+  const oldForce = run("syncCurrentSession(true)");
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].url, "/api/sessions/s1");
+  assert.equal(state.forceSyncActive, 1);
+  assert.equal(state.renderedFp, "");
+
+  // 切到新会话 s2（selectSession 提交后的状态）。
+  state.currentSession = "s2";
+  state.sessionEpoch = 3;
+  state.renderedFp = "0|";
+  state.currentDomain = "";
+  state.syncDirty = false;
+  state.syncQueued = false;
+  state.redrawPending = false;
+
+  // 新会话发送收尾走 refreshFp，且它在旧会话强制请求仍挂起时就先返回：
+  // 不能被陈旧请求的 forceSyncActive 阻断，否则指纹/已读停在旧值。
+  const refresh = run("refreshFp()");
+  assert.equal(calls.length, 2);
+  assert.equal(calls[1].url, "/api/sessions/s2");
+  calls[1].deferred.resolve(okJson({ messages: s2Msgs, updated_at: "read-s2" }));
+  await refresh;
+  await flush();
+  assert.equal(state.renderedFp, "2|t2", "陈旧强制请求不得阻断新会话 refreshFp 校准指纹");
+  assert.equal(state.currentDomain, "s2-domain");
+  assert.equal(state.markReadCalls.length, 1);
+  assert.equal(state.markReadCalls[0].mark, "read-s2");
+  assert.equal(state.renderCount, 0, "refreshFp 轻量校准不得触发整区重绘");
+
+  // 旧会话强制请求这时才迟到返回：不得写回新会话状态，也不得推进 fpEpoch。
+  const epochAfterRefresh = state.fpEpoch;
+  calls[0].deferred.resolve(okJson({ messages: s1Msgs, updated_at: "read-old" }));
+  await oldForce;
+  await flush();
+  assert.equal(state.forceSyncActive, 0);
+  assert.equal(state.fpEpoch, epochAfterRefresh, "迟到旧会话请求不得推进 fpEpoch");
+  assert.equal(state.renderedFp, "2|t2");
+  assert.equal(state.currentDomain, "s2-domain");
+  assert.equal(state.markReadCalls.length, 1);
+  assert.equal(state.markReadCalls.some((c) => c.mark === "read-old"), false);
+  assert.equal(state.renderCount, 0);
+  assert.equal(state.syncDirty, false);
+  assert.equal(state.redrawPending, false);
+});
+
+test("P3 被取代的旧强制请求迟到完成不得推进 fpEpoch 作废 refreshFp 或触发额外重绘", async () => {
+  const { state, calls, run } = await makeSessionCtx();
+  const oldMsgs = [
+    { role: "user", content: "一", ts: "t1", tag: "old-domain" },
+    { role: "assistant", content: "二", ts: "t2", tag: "old-domain" },
+  ];
+  const newMsgs = oldMsgs.concat([
+    { role: "assistant", content: "后台 t3", ts: "t3", tag: "new-domain" },
+  ]);
+  const calMsgs = newMsgs.concat([
+    { role: "assistant", content: "后台 t4", ts: "t4", tag: "cal-domain" },
+  ]);
+  state.currentSession = "s1";
+  state.sessionEpoch = 2;
+  state.renderedFp = "2|t2";
+  state.currentDomain = "old-domain";
+
+  // 同会话 F1、F2 均为强制同步，F2 较新且先成功渲染。
+  const f1 = run("syncCurrentSession(true)");
+  const f2 = run("syncCurrentSession(true)");
+  assert.equal(calls.length, 2);
+  assert.equal(calls[0].url, "/api/sessions/s1");
+  assert.equal(calls[1].url, "/api/sessions/s1");
+  calls[1].deferred.resolve(okJson({ messages: newMsgs, updated_at: "read-3" }));
+  await f2;
+  assert.equal(state.renderCount, 1);
+  assert.equal(state.renderedFp, "3|t3");
+  assert.equal(state.currentDomain, "new-domain");
+  assert.equal(state.markReadCalls.length, 1);
+  assert.equal(state.markReadCalls[0].mark, "read-3");
+
+  // 随后启动 refreshFp；它在 F1 迟到完成之后才返回。
+  const refresh = run("refreshFp()");
+  assert.equal(calls.length, 3);
+  assert.equal(calls[2].url, "/api/sessions/s1");
+  const epochBeforeF1 = state.fpEpoch;
+
+  // F1 迟到完成：reqGen 已被 F2 取代，不得推进 fpEpoch 作废在途的 refreshFp。
+  calls[0].deferred.resolve(okJson({ messages: oldMsgs, updated_at: "read-2" }));
+  await f1;
+  await flush();
+  assert.equal(state.fpEpoch, epochBeforeF1, "被取代的旧请求不得推进 fpEpoch");
+  assert.equal(state.renderCount, 1, "迟到旧请求不得重画");
+  assert.equal(state.renderedFp, "3|t3");
+  assert.equal(state.currentDomain, "new-domain");
+  assert.equal(state.markReadCalls.length, 1);
+  assert.equal(state.redrawPending, false);
+  assert.equal(state.syncDirty, false);
+
+  // refreshFp 此时返回：必须正常完成指纹/已读/域校准。
+  calls[2].deferred.resolve(okJson({ messages: calMsgs, updated_at: "read-cal" }));
+  await refresh;
+  await flush();
+  assert.equal(state.renderedFp, "4|t4", "refreshFp 必须正常校准指纹");
+  assert.equal(state.currentDomain, "cal-domain", "refreshFp 必须正常更新域");
+  assert.equal(state.markReadCalls.length, 2);
+  assert.equal(state.markReadCalls[1].mark, "read-cal");
+  assert.equal(state.renderCount, 1, "refreshFp 不得触发整区重绘");
+
+  // 下一次普通轮询指纹一致：不得因被作废的旧请求触发额外整区重绘。
+  const next = run("syncCurrentSession()");
+  assert.equal(calls.length, 4);
+  assert.equal(calls[3].url, "/api/sessions/s1");
+  calls[3].deferred.resolve(okJson({ messages: calMsgs, updated_at: "read-cal" }));
+  await next;
+  assert.equal(state.renderCount, 1, "指纹一致不得触发额外整区重绘");
+  assert.equal(state.renderedFp, "4|t4");
+  assert.equal(state.syncDirty, false);
+});
+
 let failed = 0;
 for (const t of tests) {
   try {
