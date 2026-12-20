@@ -1281,6 +1281,7 @@ function clearCommittedSession() {
   currentDomain = "";
   syncDirty = false;
   redrawPending = false;
+  syncQueued = false;
   sessionEpoch++;
   clearMessages();
   loadPinnedState();
@@ -1333,6 +1334,7 @@ async function newSession() {
   currentSession = meta.id;
   currentDomain = "";
   syncDirty = false;
+  syncQueued = false;
   sessionEpoch++;
   clearMessages();
   loadPinnedState();
@@ -1412,6 +1414,7 @@ async function selectSession(id, internal = false) {
     currentSession = id;
     currentDomain = domainOf(data.messages);
     syncDirty = false;
+    syncQueued = false;
     sessionEpoch++;
     pendingSelectId = null;
     renderHistory(data.messages);
@@ -1449,6 +1452,12 @@ let syncDirty = false;
 // 与 syncDirty 分开，是因为 resyncIfDirty 会先清 dirty，而重画意图在请求失败、
 // 被更新请求作废或 refreshFp 竞态时都必须保留到真正渲染为止。
 let redrawPending = false;
+// 在途的后台同步请求：reqGen -> { sid, epoch, flow }。普通轮询遵循「单请求在途 +
+// 合并后续刷新」：在途期间到达的普通轮询只记一次待刷新，不新开请求、不推进
+// syncReqSeq，慢请求因此不会被 5 秒轮询反复作废而永远无法渲染；显式强制同步
+// （force=true）仍可并发作废旧请求，保持「最新胜出」。
+let activeSyncReqs = new Map();
+let syncQueued = false; // 在途期间被合并的普通刷新：在途请求结束后补发一次
 
 // domainOf 取会话里最后一条带标签的消息所属的域。状态页据此把其它人格
 // 折叠起来；没有标签（共享域）时返回空串。
@@ -1476,6 +1485,16 @@ function noteSyncDiscarded(sid, epoch, flow) {
   if (currentSession === sid && sessionEpoch === epoch && (busy || flowEpoch !== flow)) {
     syncDirty = true;
   }
+}
+
+// hasValidSyncInFlight 判断当前会话/代际/流程下是否还有在途的后台同步。
+// 旧会话、旧代际或发送/压缩前的陈旧请求不算：它们本就会被丢弃，不能拿来
+// 阻断发送收尾的 refreshFp，也不能让新会话的同步无限等待。
+function hasValidSyncInFlight() {
+  for (const v of activeSyncReqs.values()) {
+    if (v.sid === currentSession && v.epoch === sessionEpoch && v.flow === flowEpoch) return true;
+  }
+  return false;
 }
 
 // normalizeAnchorText 统一空白，避免 DOM 文本与历史消息的换行/缩进差异导致签名对不上。
@@ -1667,6 +1686,13 @@ async function syncCurrentSession(force = false) {
     syncDirty = true;
     return;
   }
+  // 普通轮询不新开请求：已有当前会话/代际/流程的同步在途时合并到它结束后的一次
+  // 补发刷新，避免慢请求被 5 秒轮询反复作废而永远无法渲染。显式强制同步（force）
+  // 仍可并发发起并作废在途请求，收尾/切换语言等路径保持优先。
+  if (!force && hasValidSyncInFlight()) {
+    syncQueued = true;
+    return;
+  }
   // 迟到的脏标记由下一次普通轮询消费：按强制重画处理，否则指纹相同会被
   // 当成「已经显示过」，后台新消息永久漏显。先记下本次是否消费了脏标记，
   // 请求失败且仍停在原会话/代际时恢复它，不能开始一次就永久丢掉。
@@ -1684,10 +1710,13 @@ async function syncCurrentSession(force = false) {
   // 本次同步的请求代际：后发起的同步胜出。收尾强制同步很慢时，发送期间补发的
   // 轮询（消费 dirty）可能先完成并渲染更新历史；旧请求迟到不得再写回旧状态。
   const reqGen = ++syncReqSeq;
-  // 强制重绘开始即推进指纹代际并让指纹失效：更早发起的 refreshFp 不能再用旧
-  // 响应把 renderedFp 校准回完整历史，否则这次失败后后台消息会被当成已展示。
+  // 新请求取代此前合并等待的普通刷新：它的内容比刚补发的那次请求更新。
+  syncQueued = false;
+  activeSyncReqs.set(reqGen, { sid, epoch, flow });
+  // 任何后台同步开始都推进指纹代际：更早发起或与之重叠的 refreshFp 不能在这份
+  // 历史渲染进 DOM 之前抢先校准指纹、已读与域（普通同步同样会真实渲染）。
+  fpEpoch++;
   if (force) {
-    fpEpoch++;
     forceSyncActive++;
     renderedFp = "";
     redrawPending = true;
@@ -1762,10 +1791,16 @@ async function syncCurrentSession(force = false) {
       syncDirty = true;
     }
   } finally {
-    if (force) {
-      // 强制重绘结束再推进一次代际：期间发起或返回的 refreshFp 也一并作废。
-      forceSyncActive = Math.max(0, forceSyncActive - 1);
-      fpEpoch++;
+    activeSyncReqs.delete(reqGen);
+    if (force) forceSyncActive = Math.max(0, forceSyncActive - 1);
+    // 同步结束同样推进代际：期间发起或返回的 refreshFp 也一并作废。
+    fpEpoch++;
+    // 在途期间合并的普通刷新：等最后一个有效请求结束后补发一次。当前会话或
+    // 代际已变时不补发，避免把刷新意图带到切换后的会话。
+    if (syncQueued && currentSession === sid && sessionEpoch === epoch
+        && !hasValidSyncInFlight()) {
+      syncQueued = false;
+      syncCurrentSession();
     }
   }
 }
@@ -1789,7 +1824,7 @@ async function refreshFp() {
     }
     // 已有强制重绘开始/完成：这份迟到的指纹校准过期了，静默丢弃，
     // 不再写 renderedFp/已读/域，也不追加脏标记（待同步由强制重绘路径负责）。
-    if (fpGen !== fpEpoch || forceSyncActive > 0) return;
+    if (fpGen !== fpEpoch || forceSyncActive > 0 || hasValidSyncInFlight()) return;
     // 消息区还没有对齐到当前历史（强制重绘失败/被更新请求作废/语言切换）：
     // 这份快照不能当成「已显示」去校准指纹与已读，否则后台消息会被永久漏掉。
     // 保留待重画意图，交给下一次同步强制渲染完整历史。
@@ -1803,7 +1838,7 @@ async function refreshFp() {
       noteSyncDiscarded(sid, epoch, flow);
       return;
     }
-    if (fpGen !== fpEpoch || forceSyncActive > 0) return;
+    if (fpGen !== fpEpoch || forceSyncActive > 0 || hasValidSyncInFlight()) return;
     if (redrawPending || renderedFp === "") {
       redrawPending = true;
       syncDirty = true;
@@ -3134,6 +3169,16 @@ async function sendMessageNow(targetSession, retry = null) {
         }
       }
     } else {
+      // 落盘确认：本轮用户气泡现在在服务端历史里有对应条目，补上历史来源标记。
+      // 否则连续两轮发送相同文本时，第一轮乐观气泡（只走 refreshFp 未重绘）不会
+      // 计入下一轮强制重绘的 beforeSame，提示词块会因条数不匹配退化到末尾。
+      // 可重试失败且 retry_of 为空说明用户消息未落盘，绝不能打标；retry_of 非空
+      // 说明服务端已收下用户消息，可以标记。
+      const userPersisted = !retryError || !!retryError.retryOf;
+      if (userPersisted && userBubble && userBubble.parentNode === messagesEl
+          && userBubble.dataset) {
+        userBubble.dataset.fromHistory = "1";
+      }
       // 本轮内容已在流式过程中上屏：没有丢弃过轮询才只校准指纹；
       // 发送期间被跳过/丢弃的轮询必须按完整历史重画，否则后台消息会永久漏显。
       await syncAfterTurn();
