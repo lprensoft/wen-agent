@@ -44,6 +44,7 @@ const CHUNKS = {
   confirmBlock: slice("// addConfirmBlock 渲染一次操作确认请求。", "// ---------- 会话注记去重 ----------"),
   emptyHint: slice("function fillEmptyHint(hint) {", "function clearMessages() {"),
   tabTitle: slice("// updateTabTitle 把未读会话数写进标签页标题", "function renderSessions() {"),
+  unread: slice("// computeUnread 用同一份已读记录一次性算出未读情况", "// readMarkOf 取这次拉回来的快照应该把已读推到哪。"),
 };
 
 // makeVmTimers 为每个测试上下文提供确定性定时器：不依赖真实时钟，超时由测试
@@ -6306,14 +6307,13 @@ test("P2 锁定期间小幅上翻按方向解除锁定不被 nearBottom 容差�
   }
 });
 
-test("空态引导：三个建议开场白可直接发送，角色设定入口调用直达流程", async () => {
+test("空态引导：建议开场白保护已有草稿与附件，空输入时直接发送", async () => {
   const { state, run } = await makeComboCtx();
   run(CHUNKS.emptyHint);
-  state.autoGrow = () => {};
+  state.focusCount = 0;
+  state.inputEl.focus = () => { state.focusCount += 1; };
   state.sendCalls = 0;
   state.sendMessage = () => { state.sendCalls += 1; };
-  state.personaOpens = 0;
-  state.openCharacterSettings = () => { state.personaOpens += 1; };
   const hint = state.document.createElement("div");
   hint.className = "empty-hint";
   hint.id = "empty-hint";
@@ -6326,36 +6326,182 @@ test("空态引导：三个建议开场白可直接发送，角色设定入口�
   const suggestions = hint.querySelectorAll(".empty-suggestion");
   assert.equal(suggestions.length, 3, "提供三个建议开场白");
   assert.equal(domText(suggestions[1]), "chat.suggestion2");
+
+  // 已有输入草稿：不覆盖输入框、不发送，只把焦点交回输入框。
+  state.inputEl.value = "正在写的草稿";
+  suggestions[0].click();
+  assert.equal(state.inputEl.value, "正在写的草稿", "已有草稿不得被建议开场白覆盖");
+  assert.equal(state.sendCalls, 0, "已有草稿时点击建议不得发送");
+  assert.equal(state.focusCount, 1, "已有草稿时把焦点交回输入框");
+
+  // 输入框为空但有待发送图片：不代发、不带附件发送。
+  state.inputEl.value = "";
+  state.pendingImages = [{ name: "a.png" }];
+  suggestions[1].click();
+  assert.equal(state.inputEl.value, "", "有待发送图片时不得填入建议");
+  assert.equal(state.sendCalls, 0, "有待发送图片时不得发送");
+  assert.equal(state.pendingImages.length, 1, "待发送图片保持不动");
+  assert.equal(state.focusCount, 2);
+
+  // 输入框为空但有待发送文件：同样保护。
+  state.pendingImages = [];
+  state.pendingFiles = [{ name: "b.txt" }];
+  suggestions[2].click();
+  assert.equal(state.inputEl.value, "", "有待发送文件时不得填入建议");
+  assert.equal(state.sendCalls, 0, "有待发送文件时不得发送");
+  assert.equal(state.pendingFiles.length, 1, "待发送文件保持不动");
+  assert.equal(state.focusCount, 3);
+
+  // 正在发送时不代发。
+  state.pendingFiles = [];
+  state.busy = true;
+  suggestions[0].click();
+  assert.equal(state.inputEl.value, "");
+  assert.equal(state.sendCalls, 0, "忙碌时点击建议不得发送");
+  state.busy = false;
+
+  // 草稿与附件都清空后，建议开场白恢复一键填入并发送。
   suggestions[1].click();
   assert.equal(state.inputEl.value, "chat.suggestion2", "点击建议应填入对应开场白");
-  assert.equal(state.sendCalls, 1, "点击建议应直接发送");
+  assert.equal(state.sendCalls, 1, "空输入时点击建议直接发送");
+});
+
+test("空态角色设定入口：等待设置页时退出或切换栏目不再弹配置窗", async () => {
+  const { state, run } = await makeCtx(["session"]);
+  run(CHUNKS.emptyHint);
+  state.stateJumpSeq = 0;
+  state.activeSection = "";
+  state.showSectionCalls = [];
+  state.showSettingsSection = (name) => {
+    state.showSectionCalls.push(name);
+    state.activeSection = name;
+    state.stateJumpSeq += 1;
+  };
+  state.settingsView = { classList: makeClassList(["hidden"]) };
+  state.$ = (sel) => (sel === ".settings-nav-item.active" ? { dataset: { section: state.activeSection } } : makeElement());
+  state.pluginsLoaded = true;
+  state.pluginsLoading = false;
+  state.pluginsLoadError = "";
+  state.pluginsCache = [pluginObj("roleplay")];
+  state.opened = [];
+  state.openPluginConfig = (p) => { state.opened.push(p); };
+  state.openSettingsWaiters = [];
+  state.openSettingsCalls = 0;
+  state.openSettings = () => {
+    state.openSettingsCalls += 1;
+    state.settingsView.classList.remove("hidden");
+    return new Promise((resolve) => { state.openSettingsWaiters.push(resolve); });
+  };
+  state.document.createElement = (tag) => makeRichElement(tag);
+
+  // 走真实入口：空态上的「调整角色设定」按钮触发 openCharacterSettings。
+  const hint = state.document.createElement("div");
+  state.testHint = hint;
+  run("fillEmptyHint(testHint)");
   const persona = hint.querySelector(".empty-persona-btn");
   assert.ok(persona, "提供调整角色设定的入口");
   persona.click();
-  assert.equal(state.personaOpens, 1, "角色设定入口应调用直达配置流程");
+  await flush();
+  assert.equal(state.showSectionCalls[0], "plugins", "角色设定入口先切到插件栏目");
+  assert.equal(state.openSettingsCalls, 1, "角色设定入口应打开设置页");
+
+  // 等待插件清单期间用户返回聊天：迟到的响应不得再弹配置窗。
+  state.settingsView.classList.add("hidden");
+  state.stateJumpSeq += 1;
+  state.openSettingsWaiters.shift()();
+  await flush();
+  assert.equal(state.opened.length, 0, "退出设置后迟到的响应不得弹出配置窗");
+
+  // 仅设置页被隐藏（序号未变）也不得弹出。
+  state.settingsView.classList.remove("hidden");
+  let pending = run("openCharacterSettings()");
+  state.settingsView.classList.add("hidden");
+  state.openSettingsWaiters.shift()();
+  await pending;
+  assert.equal(state.opened.length, 0, "设置页已关闭时迟到的响应不得弹出配置窗");
+
+  // 等待期间切到别的栏目：不得在插件栏目之外弹配置窗。
+  state.settingsView.classList.remove("hidden");
+  pending = run("openCharacterSettings()");
+  state.activeSection = "state";
+  state.openSettingsWaiters.shift()();
+  await pending;
+  assert.equal(state.opened.length, 0, "切换栏目后迟到的响应不得弹出配置窗");
+
+  // 留在插件栏目且设置页可见：正常打开 roleplay 配置。
+  state.activeSection = "plugins";
+  state.settingsView.classList.remove("hidden");
+  pending = run("openCharacterSettings()");
+  assert.equal(state.settingsView.classList.contains("hidden"), false);
+  state.openSettingsWaiters.shift()();
+  await pending;
+  assert.equal(state.opened.length, 1, "留在插件栏目时应打开角色配置");
+  assert.equal(state.opened[0].name, "roleplay");
 });
 
-test("标签页标题显示未读会话数并排除当前查看与归档会话", async () => {
+test("标签页标题显示未读会话数：每次只读一次已读记录，排除当前查看与归档会话", async () => {
   const { state, run } = await makeCtx(["session"]);
+  run(CHUNKS.unread);
   run(CHUNKS.tabTitle);
   state.readBaselineReady = true;
   state.currentSession = "s1";
-  state.chatVisible = () => true;
-  state.hasUnread = (m) => m.id === "s1" || m.id === "s2" || m.id === "s3";
+  let visible = true;
+  state.chatVisible = () => visible;
+  state.parseTS = (s) => (s ? Date.parse(s) : 0);
+  let map = { s1: 0, s2: 0, s3: 0 };
+  let reads = 0;
+  let saves = 0;
+  state.readAtMap = () => {
+    reads += 1;
+    return JSON.parse(JSON.stringify(map));
+  };
+  state.saveReadAtMap = (m) => {
+    saves += 1;
+    map = m;
+  };
   state.sessionsCache = [
-    { id: "s1" },
-    { id: "s2" },
-    { id: "s3", archived_at: "2026-01-01T00:00:00Z" },
+    { id: "s1", last_message_at: "2026-01-01T00:00:01Z" },
+    { id: "s2", last_message_at: "2026-01-01T00:00:02Z" },
+    { id: "s3", last_message_at: "2026-01-01T00:00:03Z", archived_at: "2026-01-02T00:00:00Z" },
   ];
 
   run("updateTabTitle()");
+  assert.equal(reads, 1, "一次计算只读取一次已读记录");
+  assert.equal(saves, 0, "已有基线时不重复写回");
   assert.equal(state.document.title, 'app.titleUnread{"n":1}', "当前正在查看与归档的会话不计入未读标题");
-  state.chatVisible = () => false;
+  const unread = run("computeUnread()");
+  assert.equal(unread.unreadIds.has("s3"), true, "归档会话仍保留未读点");
+  assert.equal(unread.unreadIds.has("s1"), false, "当前查看的会话不算未读");
+  assert.equal(unread.count, 1, "计数不含归档会话");
+
+  visible = false;
   run("updateTabTitle()");
   assert.equal(state.document.title, 'app.titleUnread{"n":2}', "离开聊天区后当前会话也计入未读");
-  state.sessionsCache = [];
+  assert.equal(reads, 3, "每次标题更新只读取一次已读记录");
+
+  map = {
+    s1: Date.parse("2026-01-01T00:00:01Z"),
+    s2: Date.parse("2026-01-01T00:00:02Z"),
+    s3: Date.parse("2026-01-01T00:00:03Z"),
+  };
+  visible = true;
   run("updateTabTitle()");
   assert.equal(state.document.title, "Wen Agent", "全部已读后恢复基础标题");
+
+  // 首屏之后出现的新会话：会话很多时也只读一次记录、一次性写回基线，并计入未读。
+  state.sessionsCache = [
+    { id: "new", last_message_at: "2026-01-01T00:00:05Z" },
+    ...Array.from({ length: 100 }, (_, i) => ({ id: "n" + i, last_message_at: "2026-01-01T00:00:05Z" })),
+  ];
+  map = {};
+  reads = 0;
+  saves = 0;
+  run("updateTabTitle()");
+  assert.equal(reads, 1, "会话多时也只读取一次已读记录");
+  assert.equal(saves, 1, "新会话的基线一次性整份写回");
+  assert.equal(Object.keys(map).length, 101, "每个新会话都立了基线");
+  assert.equal(map.new, 0);
+  assert.equal(state.document.title, 'app.titleUnread{"n":101}', "首屏之后出现的新会话按未读计入标题");
 });
 
 let failed = 0;

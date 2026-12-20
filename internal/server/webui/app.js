@@ -762,15 +762,20 @@ function parseTS(s) {
   return ts > 0 ? ts : 0;
 }
 
-// setReadAt 直接写已读位置；0 也是有效值，用来给还没有消息的旧会话立基线。
-function setReadAt(id, ts) {
-  const m = readAtMap();
-  m[id] = ts;
+// saveReadAtMap 把整份已读记录写回 localStorage；存不下就算了。
+function saveReadAtMap(m) {
   try {
     localStorage.setItem(READ_KEY, JSON.stringify(m));
   } catch {
     // 存不下就算了：下次打开这个会话会再标一次
   }
+}
+
+// setReadAt 直接写已读位置；0 也是有效值，用来给还没有消息的旧会话立基线。
+function setReadAt(id, ts) {
+  const m = readAtMap();
+  m[id] = ts;
+  saveReadAtMap(m);
 }
 
 // markRead 把已读位置推到最后一条消息的时间戳上。只用服务端给的时间，不掺本地
@@ -789,34 +794,42 @@ function forgetRead(id) {
   const m = readAtMap();
   if (!(id in m)) return;
   delete m[id];
-  try {
-    localStorage.setItem(READ_KEY, JSON.stringify(m));
-  } catch {
-    // 同上
-  }
+  saveReadAtMap(m);
 }
 
 // 首屏加载时已经存在的会话都算「之前看过」；此后才出现的会话（心跳新建、IM 新开）
 // 不能靠基线把它们的头一条消息冲掉，否则永远差一个未读点。
 let readBaselineReady = false;
 
-// hasUnread：机器自发的一轮也算新内容。last_message_at 在轮次收尾与写注记时更新，
-// 旧会话没有这个字段，基线记 0。
-function hasUnread(meta) {
-  const at = readAtOf(meta.id);
-  const ts = parseTS(meta.last_message_at);
-  if (at === null) {
-    if (readBaselineReady) {
-      // 首屏之后才出现的会话（IM 新开、心跳新建）：基线记 0，而且这一次就按
-      // 未读返回——否则要等下一次刷新，通常是 30 秒后的轮询。
-      setReadAt(meta.id, 0);
-      return ts > 0;
+// computeUnread 用同一份已读记录一次性算出未读情况，供侧栏未读点与标签页标题
+// 共用：避免每个会话都重新读取解析一遍 localStorage（会话多时会退化成 O(n²)）。
+// 机器自发的一轮也算新内容，last_message_at 在轮次收尾与写注记时更新。
+// unreadIds 含归档会话（展开已归档时仍显示未读点），count 只统计未归档会话。
+function computeUnread() {
+  const map = readAtMap();
+  let changed = false;
+  const unreadIds = new Set();
+  let count = 0;
+  for (const m of sessionsCache) {
+    if (!m) continue;
+    let at = Object.prototype.hasOwnProperty.call(map, m.id) ? map[m.id] : null;
+    if (at === null) {
+      // 首屏之后才出现的会话（IM 新开、心跳新建）：基线记 0，而且按未读处理，
+      // 否则要等下一次刷新（通常是 30 秒后的轮询）。首屏已有的会话已由
+      // renderSessions 的基线块写入，不会走到这里。
+      map[m.id] = 0;
+      changed = true;
+      at = 0;
     }
-    // 首屏已有的会话按当前进度立基线，否则一升级满列表都是未读点。
-    setReadAt(meta.id, ts);
-    return false;
+    const viewing = m.id === currentSession && chatVisible();
+    if (viewing) continue;
+    if (parseTS(m.last_message_at) > at) {
+      unreadIds.add(m.id);
+      if (!m.archived_at) count += 1;
+    }
   }
-  return ts > at;
+  if (changed) saveReadAtMap(map);
+  return { unreadIds, count };
 }
 
 // readMarkOf 取这次拉回来的快照应该把已读推到哪。用 meta 上的 last_message_at——
@@ -1117,15 +1130,13 @@ async function loadSessions() {
 // updateTabTitle 把未读会话数写进标签页标题：口径与侧栏未读点一致，排除当前
 // 正在眼前查看的会话与归档会话；已读推进或新消息到达后立即回写，页面在后台
 // 也能从标签上看出有没有新动静。
+function renderTabTitle(count) {
+  document.title = count > 0 ? t("app.titleUnread", { n: count }) : "Wen Agent";
+}
+
 function updateTabTitle() {
   if (!readBaselineReady) return;
-  let count = 0;
-  for (const m of sessionsCache) {
-    if (!m || m.archived_at) continue;
-    const viewing = m.id === currentSession && chatVisible();
-    if (!viewing && hasUnread(m)) count += 1;
-  }
-  document.title = count > 0 ? t("app.titleUnread", { n: count }) : "Wen Agent";
+  renderTabTitle(computeUnread().count);
 }
 
 function renderSessions() {
@@ -1135,12 +1146,18 @@ function renderSessions() {
   // 记录的会话保留原进度，不能用首屏快照覆盖掉离线期间积累的未读。放到渲染
   // 之前、对全部会话做（含归档与搜索过滤掉的），这样之后取消归档不会凭空冒出未读。
   if (!readBaselineReady) {
+    const map = readAtMap();
+    let changed = false;
     for (const m of sessionsCache) {
-      if (readAtOf(m.id) === null) setReadAt(m.id, parseTS(m.last_message_at));
+      if (!m || Object.prototype.hasOwnProperty.call(map, m.id)) continue;
+      map[m.id] = parseTS(m.last_message_at);
+      changed = true;
     }
+    if (changed) saveReadAtMap(map);
     readBaselineReady = true;
   }
-  updateTabTitle();
+  const unreadState = computeUnread();
+  renderTabTitle(unreadState.count);
 
   for (const m of sessionsCache) {
     sessionTitles.set(m.id, m.title || t("session.untitled"));
@@ -1182,9 +1199,8 @@ function renderSessions() {
     if (q && !label.toLowerCase().includes(q)) continue;
     shown += 1;
 
-    // 当前会话且聊天区在眼前时不需要未读点；已读由真正把内容画出来的地方推进。
-    const viewing = m.id === currentSession && chatVisible();
-    const unread = !viewing && hasUnread(m);
+    // 未读状态由 computeUnread 统一算出（已排除当前正在查看的会话）。
+    const unread = unreadState.unreadIds.has(m.id);
     const pinned = !!m.pinned_at;
     const archived = !!m.archived_at;
     const li = document.createElement("li");
@@ -2249,6 +2265,11 @@ function fillEmptyHint(hint) {
     btn.textContent = t(key);
     btn.addEventListener("click", () => {
       if (busy || sending) return;
+      // 输入框已有草稿或待发送附件时不覆盖、不代发，保护用户正在准备的内容。
+      if (inputEl.value.trim() !== "" || pendingImages.length > 0 || pendingFiles.length > 0) {
+        inputEl.focus();
+        return;
+      }
       inputEl.value = t(key);
       autoGrow();
       sendMessage();
@@ -2270,7 +2291,13 @@ function fillEmptyHint(hint) {
 // 再打开 roleplay 的配置弹窗；清单没加载出来就停在插件页，由页面显示错误。
 async function openCharacterSettings() {
   showSettingsSection("plugins");
+  const seq = stateJumpSeq;
   await openSettings();
+  // 等待插件清单期间用户可能已返回聊天或切换栏目：迟到的响应不得再弹配置窗。
+  if (seq !== stateJumpSeq) return;
+  if (settingsView.classList.contains("hidden")) return;
+  const active = $(".settings-nav-item.active");
+  if (!active || active.dataset.section !== "plugins") return;
   if (!pluginsLoaded || pluginsLoading || pluginsLoadError) return;
   const roleplay = pluginsCache.find((p) => p && p.name === "roleplay");
   if (roleplay) openPluginConfig(roleplay);
