@@ -1283,6 +1283,7 @@ function clearCommittedSession() {
   redrawPending = false;
   syncQueued = false;
   sessionEpoch++;
+  resetShownNotices(null); // 清空/删除当前会话：注记去重集合一并释放
   clearMessages();
   loadPinnedState();
   syncSessionActiveItem();
@@ -1336,6 +1337,7 @@ async function newSession() {
   syncDirty = false;
   syncQueued = false;
   sessionEpoch++;
+  resetShownNotices(currentSession); // 新建会话：注记去重作用域切到新会话
   clearMessages();
   loadPinnedState();
   renderedFp = historyFp([]);
@@ -2473,7 +2475,7 @@ function addSummaryBlock(text, files = [], images = []) {
   return details;
 }
 
-function addThinkingBlock(text, open) {
+function addThinkingBlock(text, open, before = null) {
   hideHint();
   const details = document.createElement("details");
   details.className = "thinking-block";
@@ -2486,12 +2488,15 @@ function addThinkingBlock(text, open) {
   div.className = "thinking-content";
   div.textContent = text;
   details.appendChild(div);
-  messagesEl.appendChild(details);
+  // before 指向流式临时媒体气泡时插在它之前（思考属于这条即将生成的 assistant，
+  // 必须排在气泡之前）；不移动媒体节点本身。
+  if (before && before.parentNode === messagesEl) messagesEl.insertBefore(details, before);
+  else messagesEl.appendChild(details);
   followBottom();
   return details;
 }
 
-function addToolBlock(name, args, result) {
+function addToolBlock(name, args, result, before = null) {
   hideHint();
   const details = document.createElement("details");
   details.className = "tool-block";
@@ -2510,7 +2515,9 @@ function addToolBlock(name, args, result) {
   setToolDetail(detail, args, result);
   details.appendChild(detail);
 
-  messagesEl.appendChild(details);
+  // 流式期间工具块先于下一条 assistant 的媒体气泡：插在临时媒体气泡之前。
+  if (before && before.parentNode === messagesEl) messagesEl.insertBefore(details, before);
+  else messagesEl.appendChild(details);
   followBottom();
   return details;
 }
@@ -2538,7 +2545,7 @@ function setToolDetail(detailEl, args, result) {
 
 // addPromptBlock 展示本次调用实际提交给模型的请求体。内容可能有几十万字，
 // 因此默认折叠且延迟到展开那一刻才格式化并写进 DOM——每轮都渲染一遍会明显卡顿。
-function addPromptBlock(payload) {
+function addPromptBlock(payload, before = null) {
   hideHint();
   const details = document.createElement("details");
   details.className = "prompt-block";
@@ -2567,7 +2574,9 @@ function addPromptBlock(payload) {
     content.textContent = text;
   });
 
-  messagesEl.appendChild(details);
+  // 流式期间提示词块属于下一次调用，排在下一条 assistant 媒体气泡之前。
+  if (before && before.parentNode === messagesEl) messagesEl.insertBefore(details, before);
+  else messagesEl.appendChild(details);
   followBottom();
   return details;
 }
@@ -2838,7 +2847,7 @@ function clearSessionNotice(sessionId) {
 
 // addConfirmBlock 渲染一次操作确认请求。这一轮对话正阻塞在这里等回答，
 // 因此不设默认动作：必须显式点一个按钮，或让它超时（按拒绝处理）。
-function addConfirmBlock(ev) {
+function addConfirmBlock(ev, before = null) {
   hideHint();
   const box = document.createElement("div");
   box.className = "confirm-block";
@@ -2904,7 +2913,9 @@ function addConfirmBlock(ev) {
 
   actions.append(status, deny, allow);
   box.appendChild(actions);
-  messagesEl.appendChild(box);
+  // 确认卡片在等待回答期间先于下一条 assistant 媒体气泡（答复正文排在卡片之后）。
+  if (before && before.parentNode === messagesEl) messagesEl.insertBefore(box, before);
+  else messagesEl.appendChild(box);
   followBottom();
   return { el: box, settle };
 }
@@ -2912,30 +2923,36 @@ function addConfirmBlock(ev) {
 // ---------- 会话注记去重 ----------
 // 历史渲染与常驻 SSE 通道可能先后送达同一条已落盘注记（同一会话 + 同一时间戳）：
 // 例如 refreshFp 先强制重画显示了已落盘的注记，随后延迟的 notice 事件才到达。
-// 按会话记录已经显示过的注记 ts，两边共用这份状态；没有 ts 的旧报文无法去重，照常追加。
-const shownNoticeTs = new Map(); // sessionId -> Set(ts)
+// 去重只需要当前正在显示会话的 ts：只维护一份集合 + 所属会话，切换/清空/删除
+// 当前会话时重置，访问过的会话再多也不会累积旧条目。没有 ts 的旧报文照常追加。
+let shownNoticeSession = null;
+let shownNoticeTs = new Set();
 
-// resetShownNotices 以一次历史渲染为权威快照重置该会话已显示的注记集合：切换会话
-// 不串状态，重新渲染历史后也只认快照里真实出现过的注记（不会误压制其它 ts）。
+// resetShownNotices 以一次历史渲染为权威快照重置当前会话已显示的注记集合：切换
+// 会话不串状态，重新渲染历史后也只认快照里真实出现过的注记（不会误压制其它 ts）。
 function resetShownNotices(sessionId) {
-  if (!sessionId) return;
-  shownNoticeTs.set(sessionId, new Set());
+  shownNoticeSession = sessionId || null;
+  shownNoticeTs = new Set();
 }
 
-function noticeWasShown(sessionId, ts) {
-  if (!sessionId || !ts) return false;
-  const set = shownNoticeTs.get(sessionId);
-  return !!(set && set.has(String(ts)));
-}
-
-function rememberShownNotice(sessionId, ts) {
-  if (!sessionId || !ts) return;
-  let set = shownNoticeTs.get(sessionId);
-  if (!set) {
-    set = new Set();
-    shownNoticeTs.set(sessionId, set);
+// ensureShownNoticeScope 惰性对齐当前会话：实时 notice 在当前会话已切换但还没走
+// 历史渲染时到达，也按新会话作用域清空集合，不沿用旧会话的 ts 误压制。
+function ensureShownNoticeScope() {
+  if (shownNoticeSession !== (currentSession || null)) {
+    resetShownNotices(currentSession);
   }
-  set.add(String(ts));
+}
+
+function noticeWasShown(ts) {
+  if (!ts) return false;
+  ensureShownNoticeScope();
+  return shownNoticeTs.has(String(ts));
+}
+
+function rememberShownNotice(ts) {
+  if (!ts) return;
+  ensureShownNoticeScope();
+  shownNoticeTs.add(String(ts));
 }
 
 // handleNoticeEvent 处理一条实时 notice 事件：当前会话且未显示过的注记才追加。
@@ -2946,9 +2963,9 @@ function handleNoticeEvent(n) {
   // 不管这条注记是不是当前会话的。
   loadSessions();
   if (n.session_id !== currentSession) return;
-  if (!noticeWasShown(n.session_id, n.ts)) {
+  if (!noticeWasShown(n.ts)) {
     addSysBlock(n.content, "notice", n.ts);
-    rememberShownNotice(n.session_id, n.ts);
+    rememberShownNotice(n.ts);
   }
   if (chatVisible()) markRead(n.session_id, parseTS(n.ts));
 }
@@ -2974,7 +2991,7 @@ function renderHistory(messages) {
       // 会话注记：只给人看的一行，模型从来看不到它
       addSysBlock(m.content, "notice", m.ts);
       // 记下已显示的注记 ts：延迟到达的同一条实时 notice 事件不再重复追加。
-      rememberShownNotice(currentSession, m.ts);
+      rememberShownNotice(m.ts);
     } else if (m.role === "user" && (m.kind === "ephemeral" || m.origin === "heartbeat")) {
       // 机器注入的一次性输入：不渲染成用户气泡，只留一行来源提示。
       // origin=heartbeat 的兜底覆盖标记机制上线前落盘的旧心跳。
@@ -3372,15 +3389,13 @@ async function sendMessageNow(targetSession, retry = null) {
     if (wrap && typeof wrap.remove === "function") wrap.remove();
     pendingMediaBubble = null;
   };
-  // keepPendingMediaAtEnd 把临时媒体气泡移到消息区末尾：它属于工具调用之后的
-  // 下一条 assistant，工具块先落出时图片气泡必须排在工具之后。
-  const keepPendingMediaAtEnd = () => {
-    if (!pendingMediaBubble) return;
+  // pendingMediaBefore 返回流式临时媒体气泡的外层节点：语义上应先于该气泡的块
+  // （思考、工具、提示词、确认卡片、压缩进度）直接插在它之前，而不是移动媒体
+  // 气泡本身，图片节点因此不会脱离/重挂，焦点与键盘可达性保持不变。
+  const pendingMediaBefore = () => {
+    if (!pendingMediaBubble) return null;
     const wrap = pendingMediaBubble.parentElement;
-    if (wrap && wrap.parentNode === messagesEl) {
-      messagesEl.removeChild(wrap);
-      messagesEl.appendChild(wrap);
-    }
+    return wrap && wrap.parentNode === messagesEl ? wrap : null;
   };
   const finishThinking = () => {
     if (thinkingBlock) thinkingBlock.open = false;
@@ -3441,9 +3456,9 @@ async function sendMessageNow(targetSession, retry = null) {
       if (ev.type === "prompt") {
         finishBubble();   // 属于下一次调用，先给上一段文本定稿
         finishThinking();
-        addPromptBlock(ev.prompt);
+        addPromptBlock(ev.prompt, pendingMediaBefore());
       } else if (ev.type === "thinking") {
-        if (!thinkingBlock) thinkingBlock = addThinkingBlock("", true);
+        if (!thinkingBlock) thinkingBlock = addThinkingBlock("", true, pendingMediaBefore());
         thinkingBlock.querySelector(".thinking-content").textContent += ev.content || "";
         followBottom();
       } else if (ev.type === "delta") {
@@ -3465,10 +3480,12 @@ async function sendMessageNow(targetSession, retry = null) {
       } else if (ev.type === "tool_start") {
         finishBubble();   // 工具前的文本气泡定稿
         finishThinking(); // 本轮思考结束，下一轮会新建
-        // 媒体临时气泡保持在下一条 assistant 的位置：工具块落出后把它挪到工具
-        // 之后，避免同一 assistant 连续/并行工具调用之间夹着图片气泡。
-        toolBlocks[ev.tool_call_id] = { el: addToolBlock(ev.tool_name, ev.tool_args), args: ev.tool_args };
-        keepPendingMediaAtEnd();
+        // 工具块属于下一条 assistant 之前的步骤：已有临时媒体气泡时直接插在它
+        // 前面，保持「助手A → 工具块 → 助手B/媒体」的最终顺序，不搬动图片节点。
+        toolBlocks[ev.tool_call_id] = {
+          el: addToolBlock(ev.tool_name, ev.tool_args, null, pendingMediaBefore()),
+          args: ev.tool_args,
+        };
       } else if (ev.type === "tool_result") {
         const tb = toolBlocks[ev.tool_call_id];
         if (tb) setToolDetail(tb.el.querySelector(".tool-detail"), tb.args, ev.tool_result);
@@ -3493,7 +3510,7 @@ async function sendMessageNow(targetSession, retry = null) {
       } else if (ev.type === "confirm_request") {
         finishBubble();   // 等待期间正文气泡先定稿
         finishThinking();
-        confirmBlocks[ev.id] = addConfirmBlock(ev);
+        confirmBlocks[ev.id] = addConfirmBlock(ev, pendingMediaBefore());
       } else if (ev.type === "confirm_done") {
         const cb = confirmBlocks[ev.id];
         if (cb) {
@@ -3514,7 +3531,9 @@ async function sendMessageNow(targetSession, retry = null) {
         const cc = document.createElement("div");
         cc.className = "thinking-content";
         compactBlock.appendChild(cc);
-        messagesEl.appendChild(compactBlock);
+        const before = pendingMediaBefore();
+        if (before) messagesEl.insertBefore(compactBlock, before);
+        else messagesEl.appendChild(compactBlock);
         followBottom();
       } else if (ev.type === "compact_delta") {
         if (compactBlock) {

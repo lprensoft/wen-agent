@@ -31,7 +31,7 @@ const CHUNKS = {
   renderHistory: slice("function renderHistory(messages) {", "// ---------- 发送消息 + SSE 流"),
   addError: slice("function addError(text, onRetry) {", "// ---------- 失败草稿（按会话保存） ----------"),
   sessionNotice: slice("// ---------- 会话级临时提示（按会话保存） ----------", "// addConfirmBlock 渲染一次操作确认请求。"),
-  promptBlock: slice("function addPromptBlock(payload) {", "function formatArgs(args) {"),
+  promptBlock: slice("function addPromptBlock(payload, before = null) {", "function formatArgs(args) {"),
   handleTurn: slice("function handleTurn(n) {", "// notifyTurn 弹一条桌面通知"),
   runCompact: slice("async function runCompact() {", "// ---------- 设置页"),
   failedDraft: slice("function renderFailedDraft() {", "// 释放草稿附件 URL 前，先把界面上仍引用它的本地文件卡片"),
@@ -541,6 +541,10 @@ function makeCtx(names) {
   for (const name of names) {
     vm.runInContext(CHUNKS[name], ctx, { filename: "app.js:" + name });
   }
+  if (names.includes("session")) {
+    // 会话新建/清空会重置注记去重作用域，补齐对应的真实函数与状态。
+    vm.runInContext(CHUNKS.noticeDedupe, ctx, { filename: "app.js:noticeDedupe" });
+  }
   vm.runInContext(CHUNKS.formatArgs, ctx, { filename: "app.js:formatArgs" });
   return {
     state,
@@ -725,7 +729,7 @@ async function makeComboCtx(realDraft = false) {
     state.messagesEl.appendChild(el);
     return el;
   };
-  state.addThinkingBlock = (text, open) => {
+  state.addThinkingBlock = (text, open, before) => {
     const el = doc.createElement("details");
     el.className = "thinking-block";
     el.dataset.kind = "thinking";
@@ -737,7 +741,8 @@ async function makeComboCtx(realDraft = false) {
     div.className = "thinking-content";
     div.textContent = text || "";
     el.appendChild(div);
-    state.messagesEl.appendChild(el);
+    if (before && before.parentNode === state.messagesEl) state.messagesEl.insertBefore(el, before);
+    else state.messagesEl.appendChild(el);
     return el;
   };
   state.setToolDetail = (detailEl, args, result) => {
@@ -760,7 +765,7 @@ async function makeComboCtx(realDraft = false) {
       detailEl.appendChild(running);
     }
   };
-  state.addToolBlock = (name, args, result) => {
+  state.addToolBlock = (name, args, result, before) => {
     const el = doc.createElement("details");
     el.className = "tool-block";
     el.dataset.kind = "tool";
@@ -775,10 +780,19 @@ async function makeComboCtx(realDraft = false) {
     detail.className = "tool-detail";
     state.setToolDetail(detail, args, result);
     el.appendChild(detail);
-    state.messagesEl.appendChild(el);
+    if (before && before.parentNode === state.messagesEl) state.messagesEl.insertBefore(el, before);
+    else state.messagesEl.appendChild(el);
     return el;
   };
-  state.addConfirmBlock = () => ({ el: doc.createElement("div"), settle() {} });
+  state.addConfirmBlock = (ev, before) => {
+    const box = doc.createElement("div");
+    box.className = "confirm-block";
+    box.textContent = (ev && ev.title) || "";
+    const settle = () => {};
+    if (before && before.parentNode === state.messagesEl) state.messagesEl.insertBefore(box, before);
+    else state.messagesEl.appendChild(box);
+    return { el: box, settle };
+  };
   state.addBubble = (role, text, images, files) => {
     state.hideHint();
     const wrap = doc.createElement("div");
@@ -894,6 +908,36 @@ async function makeComboCtx(realDraft = false) {
     calls,
     run: (code) => vm.runInContext(code, ctx),
   };
+}
+
+// installStreamMediaProbe 捕获流式媒体气泡的初始图片节点与包装节点，并记录任何
+// 含图片节点的 removeChild 与对媒体包装节点本身的 insertBefore：用于验证后续块
+// 是通过插入到媒体气泡之前来排序，而不是搬动媒体气泡（图片节点不脱离/重挂）。
+function installStreamMediaProbe(state) {
+  const probe = { img: null, wrap: null, removed: [], movedWrap: 0 };
+  const baseAddBubble = state.addBubble;
+  state.addBubble = (role, text, images, files) => {
+    const bubble = baseAddBubble(role, text, images, files);
+    if (role === "assistant" && images && images.length && !probe.img) {
+      probe.img = state.messagesEl.querySelectorAll(".chat-image")[0] || null;
+      probe.wrap = bubble.parentElement || null;
+    }
+    return bubble;
+  };
+  const baseRemoveChild = state.messagesEl.removeChild;
+  state.messagesEl.removeChild = (child) => {
+    if (child && typeof child.querySelectorAll === "function"
+        && child.querySelectorAll(".chat-image").length > 0) {
+      probe.removed.push(child);
+    }
+    return baseRemoveChild(child);
+  };
+  const baseInsertBefore = state.messagesEl.insertBefore;
+  state.messagesEl.insertBefore = (child, ref) => {
+    if (probe.wrap && child === probe.wrap) probe.movedWrap++;
+    return baseInsertBefore(child, ref);
+  };
+  return probe;
 }
 
 const tests = [];
@@ -4602,6 +4646,7 @@ test("P3 同一 assistant 多工具调用中 media 后还有 tool_start 不得�
   state.renderedFp = "0|";
   run("renderHistory([])");
   const clearsBefore = state.clearCount;
+  const probe = installStreamMediaProbe(state);
   state.inputEl.value = "发图";
   state.sseQueue.push([
     { type: "delta", content: "先看图" },
@@ -4655,6 +4700,10 @@ test("P3 同一 assistant 多工具调用中 media 后还有 tool_start 不得�
   assert.equal(assistants[0].querySelectorAll(".chat-image").length, 0);
   assert.equal(assistants[1].querySelectorAll(".chat-image").length, 1, "图片应归并到下一条含正文的助手气泡");
   assert.equal(assistants[1].querySelector(".bubble")._rawText, "给你了");
+  assert.equal(assistants[1].querySelectorAll(".chat-image")[0], probe.img, "tool_start 后图片节点仍是同一节点");
+  assert.equal(probe.removed.length, 0, "插入工具块不得搬动含图片的媒体气泡");
+  assert.equal(probe.movedWrap, 0, "媒体气泡包装节点不得被重新插入");
+  assert.equal(run(`historyMatchesDom(${JSON.stringify(history)})`), true);
 });
 
 test("P3 media 实际属于仅工具调用的中间 assistant 时收尾只收敛重画一次并对齐历史", async () => {
@@ -5312,6 +5361,211 @@ test("P3 流式 delta 只刷新正文容器，图片节点与容器跨多次增�
   assert.equal(histAssistant.querySelector(".bubble-body").textContent, "第一段第二句");
   assert.equal(histBubble.children[0].classList.contains("bubble-media"), true, "历史气泡图片容器在前");
   assert.equal(histBubble.children[1].classList.contains("bubble-body"), true, "历史气泡正文容器在后");
+});
+
+test("P3 media 后出现 thinking 块插在临时媒体气泡之前，图片节点不复挂且成功收尾轻量校准", async () => {
+  const { state, calls, run } = await makeComboCtx();
+  state.currentSession = "s1";
+  state.sessionEpoch = 2;
+  state.renderedFp = "0|";
+  run("renderHistory([])");
+  const clearsBefore = state.clearCount;
+  const probe = installStreamMediaProbe(state);
+  state.inputEl.value = "看图想";
+  state.sseQueue.push([
+    { type: "media", media: [{ name: "think.png" }] },
+    { type: "thinking", content: "先想一想" },
+    { type: "delta", content: "想清楚了" },
+    { type: "done" },
+  ]);
+  const sendP = run('sendMessageNow("s1")');
+  assert.equal(calls.length, 1);
+  calls[0].deferred.resolve(okJson({ messages: [] }));
+  await until(() => calls.length >= 2);
+  assert.equal(calls[1].url, "/api/sessions/s1", "发送收尾走 refreshFp");
+  const history = [
+    { role: "user", content: "看图想", ts: "t1" },
+    {
+      role: "assistant",
+      content: "想清楚了",
+      reasoning_content: "先想一想",
+      media: [{ name: "think.png" }],
+      ts: "t2",
+    },
+  ];
+  calls[1].deferred.resolve(okJson({ messages: history, updated_at: "read-2" }));
+  await sendP;
+  await flush();
+  assert.equal(calls.length, 2, "thinking 排在媒体气泡之前应轻量校准，不得追加强制同步");
+  assert.equal(state.clearCount, clearsBefore, "不得触发整区重画");
+  assert.equal(state.renderedFp, "2|t2");
+  assert.equal(state.markReadCalls.length, 1);
+  assert.equal(state.markReadCalls[0].mark, "read-2");
+  const thinkEl = state.messagesEl.querySelector(".thinking-block");
+  const assistants = state.messagesEl.querySelectorAll(".msg.assistant");
+  assert.ok(thinkEl, "思考块已挂出");
+  assert.equal(assistants.length, 1);
+  const kids = state.messagesEl.children;
+  assert.equal(kids.indexOf(thinkEl) < kids.indexOf(assistants[0]), true, "最终顺序必须为 thinking → 媒体+正文助手气泡");
+  assert.equal(probe.img, state.messagesEl.querySelectorAll(".chat-image")[0], "图片节点跨 thinking 与 delta 保持同一节点");
+  assert.equal(assistants[0].querySelectorAll(".chat-image")[0], probe.img);
+  assert.equal(probe.removed.length, 0, "插入思考块不得搬动含图片的媒体气泡");
+  assert.equal(probe.movedWrap, 0, "媒体气泡包装节点不得被重新插入");
+  assert.equal(probe.wrap.parentNode, state.messagesEl);
+  assert.equal(assistants[0].querySelector(".bubble")._rawText, "想清楚了");
+  assert.equal(run(`historyMatchesDom(${JSON.stringify(history)})`), true, "最终 DOM 必须与历史顺序与签名一致");
+});
+
+test("P3 media 后出现 prompt-block 插在临时媒体气泡之前，图片节点不复挂且成功收尾轻量校准", async () => {
+  const { state, calls, run } = await makeComboCtx();
+  state.currentSession = "s1";
+  state.sessionEpoch = 2;
+  state.renderedFp = "0|";
+  run("renderHistory([])");
+  const clearsBefore = state.clearCount;
+  const probe = installStreamMediaProbe(state);
+  state.inputEl.value = "看图提示词";
+  state.sseQueue.push([
+    { type: "media", media: [{ name: "prompt.png" }] },
+    { type: "prompt", prompt: { messages: [{ role: "user", content: "看图提示词" }] } },
+    { type: "delta", content: "看到提示词了" },
+    { type: "done" },
+  ]);
+  const sendP = run('sendMessageNow("s1")');
+  assert.equal(calls.length, 1);
+  calls[0].deferred.resolve(okJson({ messages: [] }));
+  await until(() => calls.length >= 2);
+  assert.equal(calls[1].url, "/api/sessions/s1", "发送收尾走 refreshFp");
+  const history = [
+    { role: "user", content: "看图提示词", ts: "t1" },
+    { role: "assistant", content: "看到提示词了", media: [{ name: "prompt.png" }], ts: "t2" },
+  ];
+  calls[1].deferred.resolve(okJson({ messages: history, updated_at: "read-2" }));
+  await sendP;
+  await flush();
+  assert.equal(calls.length, 2, "prompt-block 排在媒体气泡之前应轻量校准，不得追加强制同步");
+  assert.equal(state.clearCount, clearsBefore, "不得触发整区重画");
+  assert.equal(state.renderedFp, "2|t2");
+  assert.equal(state.markReadCalls.length, 1);
+  assert.equal(state.markReadCalls[0].mark, "read-2");
+  const promptEl = state.messagesEl.querySelector(".prompt-block");
+  const assistants = state.messagesEl.querySelectorAll(".msg.assistant");
+  assert.ok(promptEl, "提示词块已挂出");
+  assert.equal(assistants.length, 1);
+  const kids = state.messagesEl.children;
+  assert.equal(kids.indexOf(promptEl) < kids.indexOf(assistants[0]), true, "最终顺序必须为 prompt-block → 媒体+正文助手气泡");
+  assert.equal(probe.img, state.messagesEl.querySelectorAll(".chat-image")[0], "图片节点跨 prompt 与 delta 保持同一节点");
+  assert.equal(assistants[0].querySelectorAll(".chat-image")[0], probe.img);
+  assert.equal(probe.removed.length, 0, "插入提示词块不得搬动含图片的媒体气泡");
+  assert.equal(probe.movedWrap, 0, "媒体气泡包装节点不得被重新插入");
+  assert.equal(assistants[0].querySelector(".bubble")._rawText, "看到提示词了");
+  assert.equal(run(`historyMatchesDom(${JSON.stringify(history)})`), true, "最终 DOM 必须与历史顺序与签名一致");
+});
+
+test("P3 media 后 confirm_request/confirm_done 卡片插在临时媒体气泡之前，图片节点不复挂且成功收尾轻量校准", async () => {
+  const { state, calls, run } = await makeComboCtx();
+  state.currentSession = "s1";
+  state.sessionEpoch = 2;
+  state.renderedFp = "0|";
+  run("renderHistory([])");
+  const clearsBefore = state.clearCount;
+  const probe = installStreamMediaProbe(state);
+  state.inputEl.value = "看图确认";
+  state.sseQueue.push([
+    { type: "media", media: [{ name: "confirm.png" }] },
+    { type: "confirm_request", id: "c1", title: "确认" },
+    { type: "confirm_done", id: "c1", approved: true },
+    { type: "delta", content: "确认完成了" },
+    { type: "done" },
+  ]);
+  const sendP = run('sendMessageNow("s1")');
+  assert.equal(calls.length, 1);
+  calls[0].deferred.resolve(okJson({ messages: [] }));
+  await until(() => calls.length >= 2);
+  assert.equal(calls[1].url, "/api/sessions/s1", "发送收尾走 refreshFp");
+  const history = [
+    { role: "user", content: "看图确认", ts: "t1" },
+    { role: "assistant", content: "确认完成了", media: [{ name: "confirm.png" }], ts: "t2" },
+  ];
+  calls[1].deferred.resolve(okJson({ messages: history, updated_at: "read-2" }));
+  await sendP;
+  await flush();
+  assert.equal(calls.length, 2, "confirm-block 排在媒体气泡之前应轻量校准，不得追加强制同步");
+  assert.equal(state.clearCount, clearsBefore, "不得触发整区重画");
+  assert.equal(state.renderedFp, "2|t2");
+  assert.equal(state.markReadCalls.length, 1);
+  assert.equal(state.markReadCalls[0].mark, "read-2");
+  const confirmEl = state.messagesEl.querySelector(".confirm-block");
+  const assistants = state.messagesEl.querySelectorAll(".msg.assistant");
+  assert.ok(confirmEl, "确认卡片已挂出");
+  assert.equal(assistants.length, 1);
+  const kids = state.messagesEl.children;
+  assert.equal(kids.indexOf(confirmEl) < kids.indexOf(assistants[0]), true, "最终顺序必须为 confirm-block → 媒体+正文助手气泡");
+  assert.equal(probe.img, state.messagesEl.querySelectorAll(".chat-image")[0], "图片节点跨 confirm 与 delta 保持同一节点");
+  assert.equal(assistants[0].querySelectorAll(".chat-image")[0], probe.img);
+  assert.equal(probe.removed.length, 0, "插入确认卡片不得搬动含图片的媒体气泡");
+  assert.equal(probe.movedWrap, 0, "媒体气泡包装节点不得被重新插入");
+  assert.equal(assistants[0].querySelector(".bubble")._rawText, "确认完成了");
+  assert.equal(run(`historyMatchesDom(${JSON.stringify(history)})`), true, "最终 DOM 必须与历史顺序与签名一致");
+});
+
+test("P2 注记去重只维护当前会话的 ts 集合，切换多个会话不累积旧条目", async () => {
+  const { state, run } = await makeComboCtx();
+  let lastTs = "";
+  for (let i = 0; i < 100; i++) {
+    state.currentSession = "s" + i;
+    state.sessionEpoch++;
+    const ts = "2026-12-20T10:00:" + String(i % 60).padStart(2, "0") + ".000Z";
+    lastTs = ts;
+    run(`renderHistory(${JSON.stringify([
+      { kind: "notice", role: "system", content: "注记" + i, ts },
+    ])})`);
+    assert.equal(run("shownNoticeSession"), "s" + i, "去重作用域只属于当前会话");
+    assert.equal(run("shownNoticeTs.size"), 1, "只保留当前会话的 ts（第 " + i + " 个会话）");
+    run(`handleNoticeEvent(${JSON.stringify({ session_id: "s" + i, content: "注记" + i, ts })})`);
+    assert.equal(state.messagesEl.querySelectorAll(".sys-block").length, 1, "同会话同 ts 实时事件仍被抑制");
+    assert.equal(run("shownNoticeTs.size"), 1);
+  }
+  // 停留在最后一个会话：旧会话的延迟事件不影响当前会话，也不累积旧条目。
+  run(`handleNoticeEvent(${JSON.stringify({ session_id: "s0", content: "旧会话注记", ts: "2026-12-20T10:00:00.000Z" })})`);
+  assert.equal(run("shownNoticeSession"), "s99");
+  assert.equal(run("shownNoticeTs.size"), 1, "旧会话延迟事件不得让集合增长");
+  assert.equal(state.messagesEl.querySelectorAll(".sys-block").length, 1);
+  run(`handleNoticeEvent(${JSON.stringify({ session_id: "s99", content: "重复", ts: lastTs })})`);
+  assert.equal(state.messagesEl.querySelectorAll(".sys-block").length, 1);
+  assert.equal(run("shownNoticeTs.size"), 1);
+  // currentSession 已切换但尚未 renderHistory 时 live notice 到达：惰性重置到新会话，
+  // 不沿用旧会话集合把相同 ts 误判成已显示。
+  state.currentSession = "s-lazy";
+  run(`handleNoticeEvent(${JSON.stringify({ session_id: "s-lazy", content: "懒切换注记", ts: lastTs })})`);
+  assert.equal(run("shownNoticeSession"), "s-lazy");
+  assert.equal(run("shownNoticeTs.size"), 1, "旧会话集合被释放，只保留新会话 ts");
+  assert.equal(state.messagesEl.querySelectorAll(".sys-block").length, 2, "新会话同 ts 注记不得被旧集合误压制");
+});
+
+test("P2 清空与新建当前会话时释放注记去重集合", async () => {
+  const { state, calls, run } = await makeSessionCtx();
+  state.currentSession = "s-old";
+  run("resetShownNotices(currentSession)");
+  run("rememberShownNotice('t1')");
+  assert.equal(run("shownNoticeSession"), "s-old");
+  assert.equal(run("shownNoticeTs.size"), 1);
+  run("clearCommittedSession()");
+  assert.equal(state.currentSession, null);
+  assert.equal(run("shownNoticeSession"), null);
+  assert.equal(run("shownNoticeTs.size"), 0, "清空当前会话释放注记去重集合");
+  // 新建会话成功提交时作用域切到新会话并清空。
+  state.currentSession = "s-old2";
+  run("resetShownNotices(currentSession)");
+  run("rememberShownNotice('t2')");
+  assert.equal(run("shownNoticeTs.size"), 1);
+  const created = run("newSession()");
+  assert.equal(calls.length, 1);
+  calls[0].deferred.resolve(okJson({ id: "s-new" }));
+  const id = await created;
+  assert.equal(id, "s-new");
+  assert.equal(run("shownNoticeSession"), "s-new");
+  assert.equal(run("shownNoticeTs.size"), 0, "新建会话重置注记去重集合");
 });
 
 let failed = 0;
