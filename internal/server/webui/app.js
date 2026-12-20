@@ -1681,91 +1681,258 @@ function restorePromptBlocks(entries) {
   if (inserted > 0) hideHint();
 }
 
-// bubbleSigFromNode 从一条 .msg 气泡提取可与历史消息比对的签名：角色、原始文本
-// （助手用 _rawText，避免 Markdown 渲染格式差异；用户用子树归一化文本）、图片
-// 数量与附件名。思考/工具/提示词/系统/确认块不是 .msg 气泡，不参与比对。
+// makeBlockSig 生成消息区可见历史块的统一签名：按 renderHistory 的渲染顺序逐块
+// 与 DOM 比对，覆盖气泡、摘要、注记、一次性/心跳来源行、思考块与工具调用块。
+function makeBlockSig(kind, text, images, files) {
+  return {
+    kind,
+    text: normalizeAnchorText(text),
+    images: images || 0,
+    files: files || [],
+    toolName: "",
+    toolArgs: "",
+    toolResult: null,
+  };
+}
+
+// normalizeFileNames 与 renderHistory 一致：过滤无名字的附件、用界面兜底名并按名字
+// 排序，避免同一组附件因字段顺序不同被误判成不一致。
+function normalizeFileNames(files) {
+  const out = [];
+  for (const f of files || []) {
+    if (!f || !(f.name || f.stored)) continue;
+    const name = normalizeAnchorText(f.name || t("chat.fileFallback"));
+    if (name) out.push(name);
+  }
+  out.sort();
+  return out;
+}
+
+// nodeChildren 统一真实 DOM（childNodes，含文本节点）与测试桩（children）的子节点读取。
+function nodeChildren(n) {
+  if (!n) return [];
+  if (n.childNodes && n.childNodes.length) return n.childNodes;
+  return n.children || [];
+}
+
+// contentSig 提取一个容器的可见文本、图片数与附件名（跳过附件卡片自带的文件名/大小
+// 文本），用于摘要与思考等非气泡块与历史字段对齐。
+function contentSig(container) {
+  let text = "";
+  let images = 0;
+  const files = [];
+  const walk = (n) => {
+    if (!n) return;
+    if (n.nodeType === 3 || n.tagName === "#TEXT") {
+      text += n.textContent || n._textContent || "";
+      return;
+    }
+    const cls = n.classList;
+    if (cls && cls.contains("chat-image")) {
+      images++;
+      return;
+    }
+    if (cls && cls.contains("chat-file")) {
+      const nameEl = typeof n.querySelector === "function" ? n.querySelector(".chat-file-name") : null;
+      const name = normalizeAnchorText((nameEl && nameEl.textContent) || n.textContent);
+      if (name) files.push(name);
+      return;
+    }
+    // 测试桩把 textContent 直接存在元素上；真实 DOM 的文本在 childNodes 文本节点里。
+    if (typeof n._textContent === "string" && n._textContent) text += n._textContent;
+    for (const c of nodeChildren(n)) walk(c);
+  };
+  walk(container);
+  files.sort();
+  return { text: normalizeAnchorText(text), images, files };
+}
+
+// bubbleSigFromNode 从一条 .msg 气泡提取可比对签名：角色、原始文本（助手用
+// _rawText，避免 Markdown 渲染格式差异；用户用子树归一化文本）、图片数量与附件名。
 function bubbleSigFromNode(node) {
   const user = !!(node.classList && node.classList.contains("user"));
   const sig = userAnchorSig(node);
   if (user) {
-    return { role: "user", text: sig.text, images: sig.images, files: sig.files };
+    return makeBlockSig("user", sig.text, sig.images, sig.files);
   }
   const bubble = (typeof node.querySelector === "function" ? node.querySelector(".bubble") : null) || node;
   let text = sig.text;
   if (bubble && typeof bubble._rawText === "string") text = normalizeAnchorText(bubble._rawText);
-  return { role: "assistant", text, images: sig.images, files: [] };
+  return makeBlockSig("assistant", text, sig.images, []);
 }
 
-// domBubbleSigs 收集当前消息区里已经上屏、能与历史对应的气泡序列：
-//   - 助手气泡全部参与（流式中创建，没有历史来源标记）；
-//   - 用户气泡只计入历史渲染或落盘确认后打过 fromHistory 标记的：命令气泡与
-//     未落盘的乐观气泡没有对应历史条目，不参与比对，避免误触发整区重画。
+// toolSigFromNode 从工具块提取名字、参数与结果：运行中（只有运行中标签）的结果记
+// 为 null，与历史里还没有对应 tool 结果消息的调用对齐。
+function toolSigFromNode(node) {
+  const nameEl = typeof node.querySelector === "function" ? node.querySelector(".tool-name") : null;
+  const detail = typeof node.querySelector === "function" ? node.querySelector(".tool-detail") : null;
+  let args = "";
+  let result = null;
+  let running = false;
+  if (detail) {
+    let mode = "";
+    const scan = (n) => {
+      for (const c of nodeChildren(n)) {
+        if (!c) continue;
+        if (c.nodeType === 3 || c.tagName === "#TEXT") {
+          const txt = c.textContent || c._textContent || "";
+          if (mode === "args") args += txt;
+          else if (mode === "result") result = (result === null ? "" : result) + txt;
+          continue;
+        }
+        const cls = c.classList;
+        if (cls && cls.contains("label")) {
+          const label = normalizeAnchorText(c.textContent);
+          if (label === t("block.toolArgs")) mode = "args";
+          else if (label === t("block.toolResult")) { mode = "result"; result = ""; }
+          else if (label === t("block.toolRunning")) { mode = ""; running = true; }
+          continue;
+        }
+        scan(c);
+      }
+    };
+    scan(detail);
+  }
+  const sig = makeBlockSig("tool", "", 0, []);
+  sig.toolName = normalizeAnchorText(nameEl ? nameEl.textContent : "");
+  sig.toolArgs = normalizeAnchorText(args);
+  sig.toolResult = running ? null : (result === null ? null : normalizeAnchorText(result));
+  return sig;
+}
+
+// domHistorySigs 按 DOM 顺序收集当前消息区里所有「来自历史的可见块」：
+//   - 气泡：助手气泡全部参与；用户气泡只计入历史渲染或落盘确认后打过 fromHistory
+//     标记的，命令气泡与未落盘乐观气泡不参与；
+//   - 非气泡块：摘要、注记、一次性输入/心跳来源行、思考块、工具块及其结果；
+//   - 纯 UI 节点（调试提示词块、错误/失败草稿、会话临时提示、空态提示、确认块、
+//     流内压缩进度块等）忽略。
 // 消息区不可检查时返回 null 表示无法确认（按不一致处理，走重画）。
-function domBubbleSigs() {
+function domHistorySigs() {
   const kids = messagesEl && messagesEl.children;
   if (!kids || typeof kids.length !== "number") return null;
   const out = [];
   for (let i = 0; i < kids.length; i++) {
     const node = kids[i];
     const cls = node && node.classList;
-    if (!cls || !cls.contains("msg")) continue;
-    if (cls.contains("user")) {
-      if (!isHistoryUserBubble(node)) continue;
-      out.push(bubbleSigFromNode(node));
-    } else if (cls.contains("assistant")) {
-      out.push(bubbleSigFromNode(node));
+    if (!cls) continue;
+    if (cls.contains("prompt-block") || cls.contains("msg-error")
+        || cls.contains("session-notice") || cls.contains("empty-hint")
+        || cls.contains("confirm-block")) continue;
+    if (cls.contains("msg")) {
+      if (cls.contains("user")) {
+        if (!isHistoryUserBubble(node)) continue;
+        out.push(bubbleSigFromNode(node));
+      } else if (cls.contains("assistant")) {
+        out.push(bubbleSigFromNode(node));
+      }
+      continue;
+    }
+    if (cls.contains("sys-block")) {
+      const kind = node.dataset && node.dataset.kind;
+      if (kind === "notice") {
+        out.push(makeBlockSig("notice", node.textContent, 0, []));
+      } else if (kind === "heartbeat" || kind === "ephemeral") {
+        out.push(makeBlockSig(kind, node.textContent, 0, []));
+      }
+      // 其它无来源标记的 sys-block（已停止、已自动压缩、图片提示等）是纯 UI 提示。
+      continue;
+    }
+    if (cls.contains("thinking-block")) {
+      const kind = node.dataset && node.dataset.kind;
+      const content = typeof node.querySelector === "function" ? node.querySelector(".thinking-content") : null;
+      if (kind === "thinking") {
+        const sig = contentSig(content || node);
+        out.push(makeBlockSig("thinking", sig.text, 0, []));
+      } else if (!kind) {
+        const sig = contentSig(content || node);
+        out.push(makeBlockSig("summary", sig.text, sig.images, sig.files));
+      }
+      // data-kind 为其它值（如流内自动压缩进度块）的是纯 UI 节点。
+      continue;
+    }
+    if (cls.contains("tool-block")) {
+      out.push(toolSigFromNode(node));
     }
   }
   return out;
 }
 
-// historyBubbleSigs 按 renderHistory 的同一判定提取实际会渲染成 user/assistant
-// 气泡的历史消息签名（跳过摘要、注记、一次性输入/心跳与纯工具/思考消息）。
-function historyBubbleSigs(messages) {
+// historyBlockSigs 按 renderHistory 的同一判定与顺序提取服务端历史实际会渲染的
+// 全部可见块签名（摘要、注记、一次性/心跳来源行、用户气泡、思考块、助手气泡、
+// 工具调用块及结果）。与 renderHistory 一样，工具结果按 tool_call_id 原地更新。
+function historyBlockSigs(messages) {
   const out = [];
+  const toolByCall = new Map();
   for (const m of messages || []) {
     if (!m) continue;
-    if (m.kind === "summary" || m.kind === "notice") continue;
-    if (m.role === "user" && (m.kind === "ephemeral" || m.origin === "heartbeat")) continue;
-    if (m.role === "user") {
-      const files = (m.files || [])
-        .filter((f) => f && (f.name || f.stored))
-        .map((f) => normalizeAnchorText(f.name || t("chat.fileFallback")))
-        .filter(Boolean);
-      files.sort();
-      out.push({
-        role: "user",
-        text: normalizeAnchorText(m.content),
-        images: (m.images || []).filter((img) => img && img.name).length,
-        files,
-      });
+    if (m.kind === "summary") {
+      const images = (m.media || []).filter((img) => img && img.name).length;
+      out.push(makeBlockSig("summary", m.content, images, normalizeFileNames(m.files)));
+    } else if (m.kind === "notice") {
+      out.push(makeBlockSig("notice", m.content, 0, []));
+    } else if (m.role === "user" && (m.kind === "ephemeral" || m.origin === "heartbeat")) {
+      const text = m.origin === "heartbeat"
+        ? t("block.heartbeat")
+        : t("block.backgroundWake", { origin: m.origin || t("block.backgroundWakeSystem") });
+      out.push(makeBlockSig(m.origin === "heartbeat" ? "heartbeat" : "ephemeral", text, 0, []));
+    } else if (m.role === "user") {
+      const images = (m.images || []).filter((img) => img && img.name).length;
+      out.push(makeBlockSig("user", m.content, images, normalizeFileNames(m.files)));
     } else if (m.role === "assistant") {
+      if (m.reasoning_content) {
+        out.push(makeBlockSig("thinking", m.reasoning_content, 0, []));
+      }
       const images = (m.media || []).filter((img) => img && img.name).length;
       if (m.content || images) {
-        out.push({ role: "assistant", text: normalizeAnchorText(m.content), images, files: [] });
+        out.push(makeBlockSig("assistant", m.content, images, []));
+      }
+      for (const tc of m.tool_calls || []) {
+        const sig = makeBlockSig("tool", "", 0, []);
+        sig.toolName = normalizeAnchorText(tc && tc.name);
+        sig.toolArgs = normalizeAnchorText(formatArgs(tc && tc.arguments));
+        out.push(sig);
+        if (tc && tc.id) toolByCall.set(tc.id, sig);
+      }
+    } else if (m.role === "tool") {
+      const sig = toolByCall.get(m.tool_call_id);
+      if (sig && m.content !== undefined && m.content !== null) {
+        sig.toolResult = normalizeAnchorText(m.content);
       }
     }
   }
   return out;
 }
 
-function sameBubbleSig(a, b) {
-  if (!a || !b) return false;
-  if (a.role !== b.role || a.text !== b.text || a.images !== b.images) return false;
-  if (a.files.length !== b.files.length) return false;
-  for (let i = 0; i < a.files.length; i++) {
-    if (a.files[i] !== b.files[i]) return false;
+function sameStringList(a, b) {
+  const x = a || [];
+  const y = b || [];
+  if (x.length !== y.length) return false;
+  for (let i = 0; i < x.length; i++) {
+    if (x[i] !== y[i]) return false;
   }
   return true;
 }
 
-// historyMatchesDom 判断服务端历史里所有会渲染成气泡的消息是否已经按顺序上屏。
-// refreshFp 只在一致时才能校准指纹与已读；不一致说明还有后台消息没显示，交由
-// 强制重画补齐，绝不能把未展示内容提前标成已读。
+// sameBubbleSig 逐字段比较两块签名：块类型、文本、图片数、附件名（含顺序）、
+// 工具名/参数/结果（null 表示尚未返回）。
+function sameBubbleSig(a, b) {
+  if (!a || !b) return false;
+  if (a.kind !== b.kind || a.text !== b.text || a.images !== b.images) return false;
+  if ((a.toolName || "") !== (b.toolName || "")) return false;
+  if ((a.toolArgs || "") !== (b.toolArgs || "")) return false;
+  const ra = a.toolResult === undefined ? null : a.toolResult;
+  const rb = b.toolResult === undefined ? null : b.toolResult;
+  if (ra !== rb) return false;
+  return sameStringList(a.files, b.files);
+}
+
+// historyMatchesDom 判断服务端历史里所有会渲染出来的可见块是否已经按顺序上屏。
+// refreshFp 只在一致时才能校准指纹与已读；不一致说明还有后台消息/注记/摘要/思考/
+// 工具变化没显示，交由强制重画补齐，绝不能把未展示内容提前标成已读。
 function historyMatchesDom(messages) {
-  const dom = domBubbleSigs();
+  const dom = domHistorySigs();
   if (!dom) return false;
-  const want = historyBubbleSigs(messages);
+  const want = historyBlockSigs(messages);
   if (dom.length !== want.length) return false;
   for (let i = 0; i < want.length; i++) {
     if (!sameBubbleSig(want[i], dom[i])) return false;
@@ -2731,7 +2898,7 @@ function renderHistory(messages) {
         m.origin === "heartbeat"
           ? t("block.heartbeat")
           : t("block.backgroundWake", { origin: m.origin || t("block.backgroundWakeSystem") }),
-        m.origin === "heartbeat" ? "heartbeat" : "");
+        m.origin === "heartbeat" ? "heartbeat" : "ephemeral");
     } else if (m.role === "user") {
       const images = (m.images || [])
         .filter((img) => img.name)
@@ -3085,6 +3252,10 @@ async function sendMessageNow(targetSession, retry = null) {
 
   let assistantBubble = null; // 惰性创建，收到第一个 delta 才建
   let assistantRaw = "";      // 当前气泡的原始 Markdown 文本
+  // 媒体事件属于下一条 assistant 消息（核心把它挂在下一条落盘的 assistant 上，
+  // 与后续正文同属一个气泡）：先暂存，等正文增量或工具调用/收尾时落到同一条
+  // 助手气泡里，保持「先图后话」且与 renderHistory 的重绘结果一致。
+  let streamMedia = [];
   let sawText = false;        // 本轮是否出现过任何正文增量
   let sawMedia = false;       // 本轮是否发过图片（只发图时不该提示「没有回复」）
   let sawError = false;       // 本轮是否报过错（报过就不再提示空回复）
@@ -3097,6 +3268,14 @@ async function sendMessageNow(targetSession, retry = null) {
     if (assistantBubble) assistantBubble.classList.remove("streaming");
     assistantBubble = null;
     assistantRaw = "";
+  };
+  // flushStreamMedia 把暂存的图片落成一条独立助手气泡：没有后续正文可挂时
+  // （媒体之后直接走到工具调用或 done）也要与历史重绘出的单条气泡对齐。
+  const flushStreamMedia = () => {
+    if (streamMedia.length === 0) return null;
+    const images = streamMedia.slice();
+    streamMedia = [];
+    return addBubble("assistant", "", images);
   };
   const finishThinking = () => {
     if (thinkingBlock) thinkingBlock.open = false;
@@ -3166,7 +3345,11 @@ async function sendMessageNow(targetSession, retry = null) {
         sawText = true;
         if (thinkingBlock) thinkingBlock.open = false; // 正文开始，折叠思考
         if (!assistantBubble) {
-          assistantBubble = addBubble("assistant", "");
+          // 同一条 assistant 消息里先发出的媒体图挂在正文气泡上，只渲染一个气泡。
+          const pending = streamMedia.slice();
+          streamMedia = [];
+          assistantBubble = addBubble("assistant", "", pending);
+          assistantBubble._mediaSrcs = pending;
           assistantBubble.classList.add("streaming");
         }
         assistantRaw += ev.content || "";
@@ -3174,22 +3357,31 @@ async function sendMessageNow(targetSession, retry = null) {
         const acts = assistantBubble.parentElement && assistantBubble.parentElement.querySelector(".msg-actions");
         if (acts) acts.classList.remove("hidden");
         renderMarkdown(assistantBubble, assistantRaw);
+        // renderMarkdown 会重建气泡内容：把同一条 assistant 消息的图片插回正文
+        // 之前，流式显示与历史重绘（先图后话）保持同一结构。
+        if (assistantBubble._mediaSrcs && assistantBubble._mediaSrcs.length) {
+          addImages(assistantBubble, assistantBubble._mediaSrcs, assistantBubble.firstChild);
+        }
         followBottom();
       } else if (ev.type === "tool_start") {
         finishBubble();   // 工具前的文本气泡定稿
         finishThinking(); // 本轮思考结束，下一轮会新建
+        // 这条 assistant 消息只有媒体没有正文却已进入工具调用：图片气泡必须排在
+        // 工具块之前，才能与历史重绘顺序一致。
+        flushStreamMedia();
         toolBlocks[ev.tool_call_id] = { el: addToolBlock(ev.tool_name, ev.tool_args), args: ev.tool_args };
       } else if (ev.type === "tool_result") {
         const tb = toolBlocks[ev.tool_call_id];
         if (tb) setToolDetail(tb.el.querySelector(".tool-detail"), tb.args, ev.tool_result);
       } else if (ev.type === "media") {
-        // 她在这一轮里发出了一张图片：先把正在流的正文定稿，再单出一张图。
+        // 她在这一轮里发出了一张图片：先把正在流的正文/思考定稿，图片暂存到
+        // streamMedia，由后续正文增量、工具调用或收尾归并进同一条助手气泡（先图后话）。
         finishBubble();
         finishThinking();
         const images = (ev.media || []).filter((img) => img.name).map((img) => imageSrc(img.name));
         if (images.length) {
           sawMedia = true;
-          addBubble("assistant", "", images);
+          for (const src of images) streamMedia.push(src);
         }
       } else if (ev.type === "confirm_request") {
         finishBubble();   // 等待期间正文气泡先定稿
@@ -3207,6 +3399,7 @@ async function sendMessageNow(targetSession, retry = null) {
         finishThinking();
         compactBlock = document.createElement("details");
         compactBlock.className = "thinking-block";
+        compactBlock.dataset.kind = "compacting"; // 纯 UI 进度块，不参与历史一致性比对
         compactBlock.open = true;
         const cs = document.createElement("summary");
         cs.textContent = t("chat.compacting");
@@ -3245,6 +3438,8 @@ async function sendMessageNow(targetSession, retry = null) {
         }
       } else if (ev.type === "done") {
         sawTerminal = true;
+        // 媒体之后没有正文时也要把图片气泡落出来，与历史重绘的单条气泡对齐。
+        flushStreamMedia();
         finishBubble();
         finishThinking();
         // 一次没有任何正文的成功轮次：不提示的话界面完全静默，像什么都没发生。

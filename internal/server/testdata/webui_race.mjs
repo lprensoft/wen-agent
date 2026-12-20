@@ -36,29 +36,42 @@ const CHUNKS = {
   runCompact: slice("async function runCompact() {", "// ---------- 设置页"),
   failedDraft: slice("function renderFailedDraft() {", "// 释放草稿附件 URL 前，先把界面上仍引用它的本地文件卡片"),
   releaseFailedDraftFn: slice("function releaseFailedDraft(sessionId) {", "// 等待当前排队的附件读取全部落地"),
+  formatArgs: slice("function formatArgs(args) {", "function addError(text, onRetry) {"),
+  addImages: slice("function addImages(container, images, before = null) {", "// openImageViewer 打开一张原图"),
 };
 
-// VM 上下文的定时器包装：返回带 no-op unref 的句柄，让测试里等待超时的
-// 顶层 await 不会被提前判定为无活跃句柄；clearTimeout 按句柄 id 清理宿主定时器。
-const vmTimerHandles = new Map();
-let vmTimerSeq = 0;
-function vmSetTimeout(fn, ms) {
-  const id = ++vmTimerSeq;
-  const handle = setTimeout(() => {
-    vmTimerHandles.delete(id);
-    fn();
-  }, ms);
-  vmTimerHandles.set(id, handle);
-  return { id, unref() {} };
-}
-function vmClearTimeout(t) {
-  if (!t) return;
-  const id = typeof t === "object" ? t.id : t;
-  const handle = vmTimerHandles.get(id);
-  if (handle !== undefined) {
-    clearTimeout(handle);
-    vmTimerHandles.delete(id);
-  }
+// makeVmTimers 为每个测试上下文提供确定性定时器：不依赖真实时钟，超时由测试
+// 调用 vmTimers.fire() 手工触发，避免 CI 慢机抖动；句柄带 no-op unref，防止
+// 顶层 await 被 Node 判定为无活跃句柄而提前退出。clearTimeout 按 id 清理登记。
+function makeVmTimers() {
+  const pending = new Map();
+  let seq = 0;
+  return {
+    pending,
+    setTimeout(fn, ms) {
+      const id = ++seq;
+      pending.set(id, { fn, ms });
+      return { id, unref() {} };
+    },
+    clearTimeout(t) {
+      if (!t) return;
+      const id = typeof t === "object" ? t.id : t;
+      pending.delete(id);
+    },
+    fire(id) {
+      let key = id;
+      if (key === undefined) {
+        const first = pending.keys().next();
+        if (first.done) return false;
+        key = first.value;
+      }
+      const entry = pending.get(key);
+      if (!entry) return false;
+      pending.delete(key);
+      entry.fn();
+      return true;
+    },
+  };
 }
 
 function makeClassList(initial) {
@@ -192,6 +205,11 @@ function makeRichElement(tag) {
   };
   el.appendChild = (child) => {
     if (!child) return child;
+    if (child.tagName === "#FRAGMENT") {
+      for (const c of [...child.children]) el.appendChild(c);
+      child.children = [];
+      return child;
+    }
     if (el.children.includes(child)) return child;
     if (child.parentNode) child.parentNode.removeChild(child);
     el.children.push(child);
@@ -200,10 +218,24 @@ function makeRichElement(tag) {
     return child;
   };
   el.append = (...cs) => {
-    for (const c of cs) el.appendChild(c);
+    for (const c of cs) {
+      if (typeof c === "string") {
+        // 与真实 DOM 一致：append 字符串时创建文本节点
+        const t = makeRichElement("#TEXT");
+        t._textContent = c;
+        el.appendChild(t);
+      } else {
+        el.appendChild(c);
+      }
+    }
   };
   el.insertBefore = (child, ref) => {
     if (!child) return child;
+    if (child.tagName === "#FRAGMENT") {
+      for (const c of [...child.children]) el.insertBefore(c, ref);
+      child.children = [];
+      return child;
+    }
     if (child.parentNode) child.parentNode.removeChild(child);
     const idx = ref ? el.children.indexOf(ref) : -1;
     if (idx >= 0) el.children.splice(idx, 0, child);
@@ -358,8 +390,20 @@ function okJson(data) {
   return { ok: true, status: 200, json: async () => data };
 }
 
+// formatArgsLikeApp 与 app.js 的 formatArgs 保持一致，供组合上下文里的 setToolDetail
+// 桩使用（桩定义在测试侧宿主作用域，拿不到 VM 里的同名函数）。
+function formatArgsLikeApp(args) {
+  if (args == null) return "{}";
+  try {
+    return JSON.stringify(typeof args === "string" ? JSON.parse(args) : args);
+  } catch {
+    return String(args);
+  }
+}
+
 function makeCtx(names) {
   const calls = [];
+  const timers = makeVmTimers();
   const state = {
     // 会话与后台同步状态
     currentSession: null,
@@ -380,8 +424,10 @@ function makeCtx(names) {
     activeSyncReqs: new Map(),
     syncQueued: false,
     syncTimeoutMs: 25000,
-    setTimeout: vmSetTimeout,
-    clearTimeout: vmClearTimeout,
+    setTimeout: timers.setTimeout,
+    clearTimeout: timers.clearTimeout,
+    vmTimers: timers,
+    abortControllers: [],
     promptTurnId: 0,
     followStick: true,
     inputEl: {
@@ -477,11 +523,23 @@ function makeCtx(names) {
     calls.push({ url, opts: opts || {}, deferred: d });
     return d.promise;
   };
+  state.AbortController = class {
+    constructor() {
+      this.signal = { aborted: false };
+      this.abortCount = 0;
+      state.abortControllers.push(this);
+    }
+    abort() {
+      this.abortCount++;
+      this.signal.aborted = true;
+    }
+  };
 
   const ctx = vm.createContext(state);
   for (const name of names) {
     vm.runInContext(CHUNKS[name], ctx, { filename: "app.js:" + name });
   }
+  vm.runInContext(CHUNKS.formatArgs, ctx, { filename: "app.js:formatArgs" });
   return {
     state,
     calls,
@@ -512,6 +570,7 @@ function pluginObj(name) {
 // releaseFailedDraft，用于验证失败草稿与空态提示的 DOM 顺序和恢复。
 async function makeComboCtx(realDraft = false) {
   const calls = [];
+  const timers = makeVmTimers();
   const doc = {
     hidden: false,
     hasFocus: () => true,
@@ -531,6 +590,9 @@ async function makeComboCtx(realDraft = false) {
       el._textContent = String(text);
       return el;
     },
+    createDocumentFragment() {
+      return makeRichElement("#fragment");
+    },
   };
   const state = {
     currentSession: null,
@@ -548,8 +610,10 @@ async function makeComboCtx(realDraft = false) {
     activeSyncReqs: new Map(),
     syncQueued: false,
     syncTimeoutMs: 25000,
-    setTimeout: vmSetTimeout,
-    clearTimeout: vmClearTimeout,
+    setTimeout: timers.setTimeout,
+    clearTimeout: timers.clearTimeout,
+    vmTimers: timers,
+    abortControllers: [],
     pendingSelectId: null,
     sessionSelectSeq: 0,
     deletedSessions: new Set(),
@@ -617,10 +681,31 @@ async function makeComboCtx(realDraft = false) {
   };
   if (!realDraft) state.renderFailedDraft = () => {};
   state.imageSrc = (name) => "/img/" + encodeURIComponent(name);
-  state.addSummaryBlock = (text) => {
+  state.addSummaryBlock = (text, files, images) => {
     const el = doc.createElement("details");
     el.className = "thinking-block";
-    el.textContent = text;
+    const summary = doc.createElement("summary");
+    summary.textContent = state.t("block.summary");
+    el.appendChild(summary);
+    const div = doc.createElement("div");
+    div.className = "thinking-content";
+    div.textContent = text || "";
+    for (const src of images || []) {
+      const img = doc.createElement("img");
+      img.className = "chat-image";
+      img.src = src;
+      div.appendChild(img);
+    }
+    for (const f of files || []) {
+      const card = doc.createElement("div");
+      card.className = "chat-file";
+      const name = doc.createElement("span");
+      name.className = "chat-file-name";
+      name.textContent = f.name || state.t("chat.fileFallback");
+      card.appendChild(name);
+      div.appendChild(card);
+    }
+    el.appendChild(div);
     state.messagesEl.appendChild(el);
     return el;
   };
@@ -632,20 +717,59 @@ async function makeComboCtx(realDraft = false) {
     state.messagesEl.appendChild(el);
     return el;
   };
-  state.addThinkingBlock = (text) => {
+  state.addThinkingBlock = (text, open) => {
     const el = doc.createElement("details");
     el.className = "thinking-block";
-    el.textContent = text;
+    el.dataset.kind = "thinking";
+    if (open) el.open = true;
+    const summary = doc.createElement("summary");
+    summary.textContent = state.t("block.thinking");
+    el.appendChild(summary);
+    const div = doc.createElement("div");
+    div.className = "thinking-content";
+    div.textContent = text || "";
+    el.appendChild(div);
     state.messagesEl.appendChild(el);
     return el;
   };
-  state.addToolBlock = () => {
+  state.setToolDetail = (detailEl, args, result) => {
+    detailEl.textContent = "";
+    const argsLabel = doc.createElement("span");
+    argsLabel.className = "label";
+    argsLabel.textContent = state.t("block.toolArgs");
+    detailEl.appendChild(argsLabel);
+    detailEl.appendChild(doc.createTextNode(formatArgsLikeApp(args) + "\n"));
+    if (result !== undefined && result !== null) {
+      const resLabel = doc.createElement("span");
+      resLabel.className = "label";
+      resLabel.textContent = state.t("block.toolResult");
+      detailEl.appendChild(resLabel);
+      detailEl.appendChild(doc.createTextNode(result));
+    } else {
+      const running = doc.createElement("span");
+      running.className = "label";
+      running.textContent = state.t("block.toolRunning");
+      detailEl.appendChild(running);
+    }
+  };
+  state.addToolBlock = (name, args, result) => {
     const el = doc.createElement("details");
     el.className = "tool-block";
+    el.dataset.kind = "tool";
+    const summary = doc.createElement("summary");
+    summary.append(state.t("block.tool") + " ");
+    const toolName = doc.createElement("span");
+    toolName.className = "tool-name";
+    toolName.textContent = name || "";
+    summary.appendChild(toolName);
+    el.appendChild(summary);
+    const detail = doc.createElement("div");
+    detail.className = "tool-detail";
+    state.setToolDetail(detail, args, result);
+    el.appendChild(detail);
     state.messagesEl.appendChild(el);
     return el;
   };
-  state.setToolDetail = () => {};
   state.addConfirmBlock = () => ({ el: doc.createElement("div"), settle() {} });
   state.addBubble = (role, text, images, files) => {
     state.hideHint();
@@ -717,8 +841,11 @@ async function makeComboCtx(realDraft = false) {
   state.AbortController = class {
     constructor() {
       this.signal = { aborted: false };
+      this.abortCount = 0;
+      state.abortControllers.push(this);
     }
     abort() {
+      this.abortCount++;
       this.signal.aborted = true;
     }
   };
@@ -733,7 +860,7 @@ async function makeComboCtx(realDraft = false) {
     return d.promise;
   };
   const ctx = vm.createContext(state);
-  const names = ["sync", "sending", "sendNow", "renderHistory", "addError", "sessionNotice", "promptBlock", "handleTurn", "runCompact"];
+  const names = ["sync", "sending", "sendNow", "renderHistory", "addError", "sessionNotice", "promptBlock", "handleTurn", "runCompact", "formatArgs", "addImages"];
   if (realDraft) names.push("failedDraft", "releaseFailedDraftFn");
   for (const name of names) {
     vm.runInContext(CHUNKS[name], ctx, { filename: "app.js:" + name });
@@ -3795,7 +3922,7 @@ test("P2 后台消息先落盘时 refreshFp 不得把未上屏历史校准为已
   assert.equal(state.renderedFp, "4|t4");
 });
 
-test("P2 refreshFp 气泡一致性比对忽略非气泡块并按顺序对齐多段助手气泡", async () => {
+test("P2 refreshFp 可见块一致性比对按顺序对齐多段助手气泡并忽略纯 UI 节点", async () => {
   const { state, calls, run } = await makeComboCtx();
   state.currentSession = "s1";
   state.sessionEpoch = 2;
@@ -3806,6 +3933,7 @@ test("P2 refreshFp 气泡一致性比对忽略非气泡块并按顺序对齐多�
   state.inputEl.value = "ask";
   state.sseQueue.push([
     { type: "prompt", prompt: { messages: [{ role: "user", content: "ask" }] } },
+    { type: "thinking", content: "想一想" },
     { type: "delta", content: "第一段" },
     { type: "tool_start", tool_call_id: "t1", tool_name: "read_file", tool_args: {} },
     { type: "tool_result", tool_call_id: "t1", tool_result: "ok" },
@@ -3822,11 +3950,7 @@ test("P2 refreshFp 气泡一致性比对忽略非气泡块并按顺序对齐多�
   assert.equal(calls.length, 2);
 
   const historyMsgs = [
-    { kind: "summary", content: "摘要", ts: "t0" },
     { role: "user", content: "ask", ts: "t1" },
-    { kind: "notice", content: "注记", ts: "t1a" },
-    { kind: "ephemeral", role: "user", content: "后台唤醒", ts: "t1b" },
-    { role: "user", content: "心跳", origin: "heartbeat", ts: "t1c" },
     {
       role: "assistant",
       content: "第一段",
@@ -3838,15 +3962,326 @@ test("P2 refreshFp 气泡一致性比对忽略非气泡块并按顺序对齐多�
     { role: "assistant", content: "第二段", ts: "t3" },
   ];
   calls[1].deferred.resolve(okJson({ messages: historyMsgs, updated_at: "read-3" }));
-  await until(() => state.renderedFp === "8|t3");
-  assert.equal(state.clearCount, clearsBefore, "非气泡块与多段助手气泡不应误判为不一致");
+  await until(() => state.renderedFp === "4|t3");
+  assert.equal(state.clearCount, clearsBefore, "可见块按顺序一致且纯 UI 提示词块被忽略，不应误判为不一致");
   assert.equal(state.markReadCalls.length, 1);
   assert.equal(state.markReadCalls[0].mark, "read-3");
   assert.equal(state.messagesEl.querySelectorAll(".prompt-block").length, 1, "提示词块保留");
+  assert.equal(state.messagesEl.querySelectorAll(".msg.assistant").length, 2, "多段助手气泡按顺序保留");
   assert.equal(calls.length, 2, "不得触发额外强制重画");
 });
 
-test("P2 同步响应体挂起时超时释放在途并补发排队刷新，不永久停止轮询", async () => {
+test("P2 sameBubbleSig 逐字段区分块类型、文本、图片数、附件名与顺序及工具字段", async () => {
+  const { run } = await makeSessionCtx();
+  const same = (a, b) => run(`sameBubbleSig(${JSON.stringify(a)}, ${JSON.stringify(b)})`);
+  const base = {
+    kind: "user",
+    text: "x",
+    images: 1,
+    files: ["a.txt", "b.txt"],
+    toolName: "",
+    toolArgs: "",
+    toolResult: null,
+  };
+  assert.equal(same(base, { ...base }), true, "完全一致应判相同");
+  assert.equal(same(base, { ...base, kind: "assistant" }), false, "块类型不同");
+  assert.equal(same(base, { ...base, text: "y" }), false, "文本不同");
+  assert.equal(same(base, { ...base, images: 2 }), false, "图片数不同");
+  assert.equal(same(base, { ...base, files: ["a.txt", "c.txt"] }), false, "附件名不同");
+  assert.equal(same(base, { ...base, files: ["b.txt", "a.txt"] }), false, "附件顺序不同");
+  assert.equal(same(base, { ...base, files: ["a.txt"] }), false, "附件数量不同");
+  const tool = {
+    kind: "tool",
+    text: "",
+    images: 0,
+    files: [],
+    toolName: "read_file",
+    toolArgs: "{\"a\":1}",
+    toolResult: "ok",
+  };
+  assert.equal(same(tool, { ...tool }), true);
+  assert.equal(same(tool, { ...tool, toolName: "write_file" }), false, "工具名不同");
+  assert.equal(same(tool, { ...tool, toolArgs: "{\"a\":2}" }), false, "工具参数不同");
+  assert.equal(same(tool, { ...tool, toolResult: "fail" }), false, "工具结果不同");
+  assert.equal(same(tool, { ...tool, toolResult: null }), false, "运行中与已返回必须区分");
+  assert.equal(same(tool, { ...tool, toolResult: "" }), false, "空结果与运行中必须区分");
+});
+
+test("P2 historyMatchesDom 对可见块数量相同但文本、图片、附件或顺序不同判不一致", async () => {
+  const { state, run } = await makeComboCtx();
+  state.currentSession = "s1";
+  const base = [
+    {
+      role: "user",
+      content: "问",
+      images: [{ name: "u1.png" }],
+      files: [{ name: "a.txt" }, { name: "b.txt" }],
+      ts: "t1",
+    },
+    { role: "assistant", content: "一", ts: "t2" },
+    { role: "assistant", content: "二", ts: "t3" },
+  ];
+  run(`renderHistory(${JSON.stringify(base)})`);
+  assert.equal(run(`historyMatchesDom(${JSON.stringify(base)})`), true, "同内容同顺序应判一致");
+  // 逐项构造同数量的变体：必须靠字段/顺序比较识别，而不是只看长度。
+  const textDiff = JSON.parse(JSON.stringify(base));
+  textDiff[1].content = "改";
+  assert.equal(run(`historyMatchesDom(${JSON.stringify(textDiff)})`), false, "气泡文本不同");
+  const imgDiff = JSON.parse(JSON.stringify(base));
+  imgDiff[1].media = [{ name: "m.png" }];
+  assert.equal(run(`historyMatchesDom(${JSON.stringify(imgDiff)})`), false, "助手图片数不同");
+  const userImgDiff = JSON.parse(JSON.stringify(base));
+  userImgDiff[0].images = [];
+  assert.equal(run(`historyMatchesDom(${JSON.stringify(userImgDiff)})`), false, "用户图片数不同");
+  const fileDiff = JSON.parse(JSON.stringify(base));
+  fileDiff[0].files = [{ name: "a.txt" }, { name: "c.txt" }];
+  assert.equal(run(`historyMatchesDom(${JSON.stringify(fileDiff)})`), false, "附件名不同");
+  const orderDiff = [base[0], base[2], base[1]];
+  assert.equal(run(`historyMatchesDom(${JSON.stringify(orderDiff)})`), false, "气泡顺序不同");
+});
+
+test("P2 非气泡可见历史块变化触发强制重画，完全一致时轻量校准", async () => {
+  const baseline = [
+    { kind: "summary", content: "摘要", media: [{ name: "sum.png" }], files: [{ name: "sum.txt" }], ts: "t0" },
+    { kind: "notice", role: "system", content: "注记", ts: "t0a" },
+    { kind: "ephemeral", role: "user", content: "后台唤醒", origin: "cron", ts: "t0b" },
+    { role: "user", content: "心跳", origin: "heartbeat", ts: "t0c" },
+    {
+      role: "user",
+      content: "问",
+      images: [{ name: "u.png" }],
+      files: [{ name: "a.txt" }, { name: "b.txt" }],
+      ts: "t1",
+    },
+    {
+      role: "assistant",
+      content: "答",
+      reasoning_content: "想",
+      media: [{ name: "m.png" }],
+      tool_calls: [{ id: "c1", name: "read_file", arguments: "{\"a\":1}" }],
+      ts: "t2",
+    },
+    { role: "tool", tool_call_id: "c1", content: "ok", ts: "t2a" },
+    { role: "assistant", content: "后续", ts: "t3" },
+  ];
+  const fp = "8|t3";
+  const make = async (mutate) => {
+    const { state, calls, run } = await makeComboCtx();
+    state.currentSession = "s1";
+    state.sessionEpoch = 2;
+    state.currentDomain = "old-domain";
+    run(`renderHistory(${JSON.stringify(baseline)})`);
+    assert.equal(run(`historyMatchesDom(${JSON.stringify(baseline)})`), true, "基准历史应与重绘出的 DOM 逐块一致");
+    state.renderedFp = fp;
+    state.redrawPending = false;
+    const clearsBefore = state.clearCount;
+    const p = run("refreshFp()");
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0].url, "/api/sessions/s1");
+    const next = mutate ? mutate(baseline) : baseline;
+    calls[0].deferred.resolve(okJson({ messages: next, updated_at: "read-8" }));
+    await p;
+    await flush();
+    return { state, calls, run, clearsBefore, next };
+  };
+
+  // 完全一致：只校准指纹/已读/域，不重画。
+  {
+    const { state, calls, clearsBefore } = await make(null);
+    assert.equal(calls.length, 1, "一致时不得追加强制同步请求");
+    assert.equal(state.clearCount, clearsBefore, "一致时不得整区重画");
+    assert.equal(state.renderedFp, fp);
+    assert.equal(state.redrawPending, false);
+    assert.equal(state.markReadCalls.length, 1);
+    assert.equal(state.markReadCalls[0].mark, "read-8");
+    assert.equal(state.currentDomain, "");
+  }
+
+  const cases = [
+    ["摘要内容", (msgs) => msgs.map((m, i) => (i === 0 ? { ...m, content: "新摘要" } : m))],
+    ["摘要图片", (msgs) => msgs.map((m, i) => (i === 0 ? { ...m, media: [] } : m))],
+    ["摘要附件", (msgs) => msgs.map((m, i) => (i === 0 ? { ...m, files: [{ name: "x.txt" }] } : m))],
+    ["notice 文本", (msgs) => msgs.map((m, i) => (i === 1 ? { ...m, content: "新注记" } : m))],
+    ["ephemeral 来源行", (msgs) => msgs.map((m, i) => (i === 2 ? { ...m, origin: "other" } : m))],
+    ["heartbeat 来源行", (msgs) => msgs.filter((m, i) => i !== 3)],
+    ["思考块", (msgs) => msgs.map((m, i) => (i === 5 ? { ...m, reasoning_content: "新想法" } : m))],
+    ["助手图片", (msgs) => msgs.map((m, i) => (i === 5 ? { ...m, media: [] } : m))],
+    ["工具参数", (msgs) => msgs.map((m, i) => (i === 5
+      ? { ...m, tool_calls: [{ id: "c1", name: "read_file", arguments: "{\"a\":2}" }] } : m))],
+    ["工具结果", (msgs) => msgs.map((m, i) => (i === 6 ? { ...m, content: "fail" } : m))],
+    ["用户附件", (msgs) => msgs.map((m, i) => (i === 4 ? { ...m, files: [{ name: "a.txt" }, { name: "c.txt" }] } : m))],
+    ["末尾追加 notice", (msgs) => msgs.concat([{ kind: "notice", role: "system", content: "追加", ts: "t4" }])],
+  ];
+  for (const [name, mutate] of cases) {
+    const { state, calls, clearsBefore, next, run } = await make(mutate);
+    assert.equal(state.markReadCalls.length, 0, name + ": 未上屏变化不得提前标成已读");
+    assert.notEqual(state.renderedFp, fp, name + ": 不得校准成已显示指纹");
+    assert.equal(calls.length, 2, name + ": 必须触发强制重画");
+    assert.equal(calls[1].url, "/api/sessions/s1");
+    assert.equal(state.redrawPending, true, name + ": 保留重画意图");
+    assert.equal(state.renderedFp, "", name + ": 强制同步使指纹失效");
+    assert.equal(state.currentDomain, "old-domain", name + ": 不一致不得提前写回域");
+    assert.equal(state.clearCount, clearsBefore, name + ": 响应前不得重画");
+    // 补齐强制重画：变化真正上屏后才推进已读与指纹。
+    calls[1].deferred.resolve(okJson({ messages: next, updated_at: "read-8" }));
+    await until(() => state.redrawPending === false && state.renderedFp !== "");
+    assert.equal(state.clearCount, clearsBefore + 1, name + ": 强制重画一次");
+    assert.equal(state.markReadCalls.length, 1, name + ": 渲染后才推进已读");
+    assert.equal(state.markReadCalls[0].mark, "read-8");
+    assert.equal(run(`historyMatchesDom(${JSON.stringify(next)})`), true, name + ": 重画后 DOM 应与历史一致");
+  }
+});
+
+test("P2 发送收尾 refreshFp 遇历史末尾新增 notice 不得推进指纹与已读，必须强制重画补齐", async () => {
+  const { state, calls, run } = await makeComboCtx();
+  state.currentSession = "s1";
+  state.sessionEpoch = 2;
+  state.currentDomain = "old-domain";
+  state.renderedFp = "0|";
+  run("renderHistory([])");
+  const clearsBefore = state.clearCount;
+  state.inputEl.value = "hi";
+  state.sseQueue.push([{ type: "delta", content: "回复" }, { type: "done" }]);
+  const sendP = run('sendMessageNow("s1")');
+  assert.equal(calls.length, 1);
+  calls[0].deferred.resolve(okJson({ messages: [] }));
+  await until(() => calls.length >= 2);
+  assert.equal(calls[1].url, "/api/sessions/s1", "发送收尾走 refreshFp");
+  await sendP;
+  await flush();
+  assert.equal(state.messagesEl.querySelectorAll(".msg").length, 2);
+
+  const history = [
+    { role: "user", content: "hi", ts: "t1" },
+    { role: "assistant", content: "回复", ts: "t2" },
+    { kind: "notice", role: "system", content: "后台注记", ts: "t3" },
+  ];
+  calls[1].deferred.resolve(okJson({ messages: history, updated_at: "read-3" }));
+  await flush();
+  assert.equal(state.markReadCalls.length, 0, "未上屏的 notice 不得提前标成已读");
+  assert.notEqual(state.renderedFp, "3|t3", "不得把未展示快照当成已显示指纹");
+  assert.equal(calls.length, 3, "存在未上屏可见块必须立刻触发强制重画");
+  assert.equal(calls[2].url, "/api/sessions/s1");
+  assert.equal(state.redrawPending, true);
+  assert.equal(state.renderedFp, "");
+  assert.equal(state.currentDomain, "old-domain", "不一致不得提前写回域");
+  assert.equal(state.clearCount, clearsBefore, "响应返回前不得先整区重画");
+  assert.equal(state.messagesEl.querySelectorAll(".msg").length, 2, "此时 DOM 尚未出现注记");
+
+  calls[2].deferred.resolve(okJson({ messages: history, updated_at: "read-3" }));
+  await until(() => state.renderedFp === "3|t3");
+  assert.equal(state.redrawPending, false);
+  assert.equal(state.clearCount, clearsBefore + 1, "强制重画一次补齐注记");
+  const sys = state.messagesEl.querySelectorAll(".sys-block");
+  assert.equal(sys.length, 1);
+  assert.equal(sys[0].dataset.kind, "notice");
+  assert.equal(domText(sys[0]).includes("后台注记"), true, "后台注记必须显示在 DOM");
+  assert.equal(state.markReadCalls.length, 1);
+  assert.equal(state.markReadCalls[0].mark, "read-3");
+
+  // 后续普通轮询指纹一致不得重画，注记仍在。
+  const poll = run("syncCurrentSession()");
+  assert.equal(calls.length, 4);
+  calls[3].deferred.resolve(okJson({ messages: history, updated_at: "read-3" }));
+  await poll;
+  assert.equal(state.clearCount, clearsBefore + 1);
+  assert.equal(domText(state.messagesEl).includes("后台注记"), true);
+});
+
+test("P3 流式媒体与后续正文归并为一个助手气泡，成功收尾走轻量 refreshFp 不整区重画", async () => {
+  const { state, calls, run } = await makeComboCtx();
+  state.currentSession = "s1";
+  state.sessionEpoch = 2;
+  state.renderedFp = "0|";
+  run("renderHistory([])");
+  const clearsBefore = state.clearCount;
+  state.inputEl.value = "发张图";
+  state.sseQueue.push([
+    { type: "delta", content: "这就发" },
+    { type: "tool_start", tool_call_id: "t1", tool_name: "media_send", tool_args: {} },
+    { type: "tool_result", tool_call_id: "t1", tool_result: "sent" },
+    { type: "media", media: [{ name: "pic.png" }] },
+    { type: "delta", content: "给你了" },
+    { type: "done" },
+  ]);
+  const sendP = run('sendMessageNow("s1")');
+  assert.equal(calls.length, 1);
+  calls[0].deferred.resolve(okJson({ messages: [] }));
+  await until(() => calls.length >= 2);
+  assert.equal(calls[1].url, "/api/sessions/s1", "发送收尾走 refreshFp");
+  const history = [
+    { role: "user", content: "发张图", ts: "t1" },
+    {
+      role: "assistant",
+      content: "这就发",
+      tool_calls: [{ id: "t1", name: "media_send", arguments: "{}" }],
+      ts: "t2",
+    },
+    { role: "tool", tool_call_id: "t1", content: "sent", ts: "t2a" },
+    { role: "assistant", content: "给你了", media: [{ name: "pic.png" }], ts: "t3" },
+  ];
+  calls[1].deferred.resolve(okJson({ messages: history, updated_at: "read-3" }));
+  await sendP;
+  await flush();
+  assert.equal(calls.length, 2, "媒体+正文成功轮次不得追加强制同步请求");
+  assert.equal(state.clearCount, clearsBefore, "媒体+正文成功轮次不得触发整区重画");
+  assert.equal(state.renderedFp, "4|t3");
+  assert.equal(state.markReadCalls.length, 1);
+  assert.equal(state.markReadCalls[0].mark, "read-3");
+  const assistants = state.messagesEl.querySelectorAll(".msg.assistant");
+  assert.equal(assistants.length, 2, "前段文本一条 + 媒体正文归并一条，不得拆成三条气泡");
+  assert.equal(assistants[0].querySelectorAll(".chat-image").length, 0);
+  assert.equal(assistants[1].querySelectorAll(".chat-image").length, 1, "媒体图与后续正文在同一气泡");
+  assert.equal(assistants[1].querySelector(".bubble")._rawText, "给你了");
+  assert.equal(domText(assistants[1]).includes("给你了"), true);
+});
+
+test("P3 流式仅媒体轮次收尾落出图片气泡并轻量校准，不整区重画", async () => {
+  const { state, calls, run } = await makeComboCtx();
+  state.currentSession = "s1";
+  state.sessionEpoch = 2;
+  state.renderedFp = "0|";
+  run("renderHistory([])");
+  const clearsBefore = state.clearCount;
+  state.inputEl.value = "画图";
+  state.sseQueue.push([
+    { type: "delta", content: "这就画" },
+    { type: "tool_start", tool_call_id: "t1", tool_name: "media_send", tool_args: {} },
+    { type: "tool_result", tool_call_id: "t1", tool_result: "sent" },
+    { type: "media", media: [{ name: "only.png" }] },
+    { type: "done" },
+  ]);
+  const sendP = run('sendMessageNow("s1")');
+  assert.equal(calls.length, 1);
+  calls[0].deferred.resolve(okJson({ messages: [] }));
+  await until(() => calls.length >= 2);
+  assert.equal(calls[1].url, "/api/sessions/s1", "发送收尾走 refreshFp");
+  const history = [
+    { role: "user", content: "画图", ts: "t1" },
+    {
+      role: "assistant",
+      content: "这就画",
+      tool_calls: [{ id: "t1", name: "media_send", arguments: "{}" }],
+      ts: "t2",
+    },
+    { role: "tool", tool_call_id: "t1", content: "sent", ts: "t2a" },
+    { role: "assistant", content: "", media: [{ name: "only.png" }], ts: "t3" },
+  ];
+  calls[1].deferred.resolve(okJson({ messages: history, updated_at: "read-3" }));
+  await sendP;
+  await flush();
+  assert.equal(calls.length, 2, "仅媒体成功轮次不得追加强制同步请求");
+  assert.equal(state.clearCount, clearsBefore, "仅媒体成功轮次不得触发整区重画");
+  assert.equal(state.renderedFp, "4|t3");
+  assert.equal(state.markReadCalls.length, 1);
+  assert.equal(state.markReadCalls[0].mark, "read-3");
+  const assistants = state.messagesEl.querySelectorAll(".msg.assistant");
+  assert.equal(assistants.length, 2);
+  assert.equal(assistants[1].querySelectorAll(".chat-image").length, 1);
+  assert.equal(assistants[1].querySelector(".bubble")._rawText, "");
+});
+
+test("P2 同步响应体挂起时超时中止请求、释放在途并补发排队刷新，不永久停止轮询", async () => {
   const { state, calls, run } = await makeSessionCtx();
   state.syncTimeoutMs = 50;
   state.currentSession = "s1";
@@ -3861,6 +4296,11 @@ test("P2 同步响应体挂起时超时释放在途并补发排队刷新，不�
   ];
   const slow = run("syncCurrentSession()");
   assert.equal(calls.length, 1);
+  const ctrl = state.abortControllers[state.abortControllers.length - 1];
+  assert.equal(calls[0].opts.signal, ctrl.signal, "同步请求必须携带可中止 signal");
+  assert.equal(ctrl.signal.aborted, false);
+  assert.equal(ctrl.abortCount, 0);
+  assert.equal(state.vmTimers.pending.size, 1, "请求头阶段登记超时定时器");
   assert.equal(state.syncDirty, false);
   assert.equal(state.redrawPending, true);
   assert.equal(state.forceSyncActive, 1);
@@ -3872,11 +4312,20 @@ test("P2 同步响应体挂起时超时释放在途并补发排队刷新，不�
 
   // 响应头到达但响应体永不返回：超时必须覆盖 res.json() 阶段。
   calls[0].deferred.resolve({ ok: true, status: 200, json: () => new Promise(() => {}) });
+  await flush();
+  assert.equal(state.vmTimers.pending.size, 1, "响应头阶段定时器结束后为响应体阶段登记新定时器");
+  assert.equal(state.vmTimers.fire(), true, "手工触发超时回调");
   await slow;
+  assert.equal(ctrl.signal.aborted, true, "超时必须中止底层请求");
+  assert.equal(ctrl.abortCount, 1);
   assert.equal(state.syncReqSeq, 2, "超时后自动补发一次合并的刷新");
   assert.equal(state.syncQueued, false);
   assert.equal(state.forceSyncActive, 1, "在途计数只属于补发的新请求");
   assert.equal(state.activeSyncReqs.size, 1, "挂起请求的在途登记必须释放");
+  assert.equal(state.vmTimers.pending.size, 1, "补发请求登记自己的超时定时器");
+  const ctrl2 = state.abortControllers[state.abortControllers.length - 1];
+  assert.notEqual(ctrl2, ctrl);
+  assert.equal(calls[1].opts.signal, ctrl2.signal);
   assert.equal(state.redrawPending, true, "失败后重画意图保留");
   assert.equal(state.syncDirty, false, "恢复的待同步已被补发请求消费");
   assert.equal(calls.length, 2, "只补发一次，不产生请求风暴");
@@ -3889,12 +4338,13 @@ test("P2 同步响应体挂起时超时释放在途并补发排队刷新，不�
   assert.equal(state.redrawPending, false);
   assert.equal(state.syncDirty, false);
   assert.equal(state.forceSyncActive, 0);
+  assert.equal(state.vmTimers.pending.size, 0, "渲染完成后定时器全部清理");
   assert.equal(state.markReadCalls.length, 1);
   assert.equal(state.markReadCalls[0].mark, "read-3");
   assert.equal(calls.length, 2, "渲染后不再续发请求");
 });
 
-test("P2 同步请求头挂起时超时释放在途，后续普通轮询可继续刷新", async () => {
+test("P2 同步请求头挂起时超时中止请求并释放在途，后续普通轮询可继续刷新", async () => {
   const { state, calls, run } = await makeSessionCtx();
   state.syncTimeoutMs = 50;
   state.currentSession = "s1";
@@ -3904,8 +4354,16 @@ test("P2 同步请求头挂起时超时释放在途，后续普通轮询可继�
 
   const slow = run("syncCurrentSession()");
   assert.equal(calls.length, 1);
-  // fetch 本身一直不返回：超时后必须按失败收束并释放在途登记。
+  const ctrl = state.abortControllers[state.abortControllers.length - 1];
+  assert.equal(calls[0].opts.signal, ctrl.signal, "同步请求必须携带可中止 signal");
+  assert.equal(ctrl.signal.aborted, false);
+  assert.equal(state.vmTimers.pending.size, 1);
+  assert.equal(state.vmTimers.fire(), true);
+  // fetch 本身一直不返回：超时后必须按失败收束并释放登记。
   await slow;
+  assert.equal(ctrl.signal.aborted, true, "超时必须中止底层请求");
+  assert.equal(ctrl.abortCount, 1);
+  assert.equal(state.vmTimers.pending.size, 0, "超时定时器已清理");
   assert.equal(state.forceSyncActive, 0);
   assert.equal(state.redrawPending, false);
   assert.equal(state.syncDirty, false);
@@ -3916,6 +4374,9 @@ test("P2 同步请求头挂起时超时释放在途，后续普通轮询可继�
   const next = run("syncCurrentSession()");
   assert.equal(calls.length, 2, "后续普通轮询必须发新请求");
   assert.equal(state.syncQueued, false);
+  const ctrl2 = state.abortControllers[state.abortControllers.length - 1];
+  assert.notEqual(ctrl2, ctrl);
+  assert.equal(calls[1].opts.signal, ctrl2.signal);
   const msgs = [
     { role: "user", content: "一", ts: "t1", tag: "old-domain" },
     { role: "assistant", content: "二", ts: "t2", tag: "old-domain" },
@@ -3927,10 +4388,65 @@ test("P2 同步请求头挂起时超时释放在途，后续普通轮询可继�
   assert.equal(state.rendered.length, 3);
   assert.equal(state.renderedFp, "3|t3");
   assert.equal(state.currentDomain, "new-domain");
+  assert.equal(state.vmTimers.pending.size, 0);
   assert.equal(state.markReadCalls.length, 1);
   assert.equal(state.markReadCalls[0].mark, "read-3");
   assert.equal(calls.length, 2, "不产生重复请求风暴");
 });
+
+test("P2 refreshFp 请求头与响应体挂起时超时均中止请求并保持指纹、已读、域不变", async () => {
+  const { state, calls, run } = await makeSessionCtx();
+  state.syncTimeoutMs = 50;
+  state.currentSession = "s1";
+  state.sessionEpoch = 2;
+  state.renderedFp = "2|t2";
+  state.currentDomain = "old-domain";
+
+  // 阶段一：等待响应头超时。
+  const r1 = run("refreshFp()");
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].url, "/api/sessions/s1");
+  const ctrl1 = state.abortControllers[state.abortControllers.length - 1];
+  assert.equal(calls[0].opts.signal, ctrl1.signal, "refreshFp 必须携带可中止 signal");
+  assert.equal(ctrl1.signal.aborted, false);
+  assert.equal(state.vmTimers.pending.size, 1, "refreshFp 登记响应头超时定时器");
+  assert.equal(state.vmTimers.fire(), true, "手工触发超时回调");
+  await r1;
+  await flush();
+  assert.equal(ctrl1.signal.aborted, true, "响应头超时必须中止请求");
+  assert.equal(ctrl1.abortCount, 1);
+  assert.equal(state.vmTimers.pending.size, 0, "超时后定时器清理且不残留");
+  assert.equal(state.activeSyncReqs.size, 0);
+  assert.equal(state.renderedFp, "2|t2", "超时不得推进指纹");
+  assert.equal(state.currentDomain, "old-domain", "超时不得写回域");
+  assert.equal(state.markReadCalls.length, 0, "超时不得推进已读");
+  assert.equal(state.redrawPending, false);
+  assert.equal(state.syncDirty, false);
+
+  // 阶段二：响应体挂起超时。
+  const r2 = run("refreshFp()");
+  assert.equal(calls.length, 2);
+  assert.equal(calls[1].url, "/api/sessions/s1");
+  const ctrl2 = state.abortControllers[state.abortControllers.length - 1];
+  assert.notEqual(ctrl2, ctrl1);
+  assert.equal(calls[1].opts.signal, ctrl2.signal, "响应体阶段沿用同一 signal");
+  calls[1].deferred.resolve({ ok: true, status: 200, json: () => new Promise(() => {}) });
+  await flush();
+  assert.equal(state.vmTimers.pending.size, 1, "响应头结束后为响应体阶段登记新定时器");
+  assert.equal(state.vmTimers.fire(), true, "手工触发超时回调");
+  await r2;
+  await flush();
+  assert.equal(ctrl2.signal.aborted, true, "响应体超时必须中止请求");
+  assert.equal(ctrl2.abortCount, 1);
+  assert.equal(state.vmTimers.pending.size, 0);
+  assert.equal(state.activeSyncReqs.size, 0);
+  assert.equal(state.renderedFp, "2|t2");
+  assert.equal(state.currentDomain, "old-domain");
+  assert.equal(state.markReadCalls.length, 0);
+  assert.equal(state.redrawPending, false);
+  assert.equal(state.syncDirty, false);
+});
+
 
 test("P3 普通轮询重绘（refreshFp 被代际作废）仍保留本轮提示词块并清掉旧轮次块", async () => {
   const { state, calls, run } = await makeComboCtx();
