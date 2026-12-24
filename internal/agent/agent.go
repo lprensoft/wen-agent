@@ -5,6 +5,8 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"reflect"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -86,11 +88,13 @@ type ModelTarget struct {
 }
 
 type Agent struct {
-	mu      sync.RWMutex // 保护 targets 与 opts（模型可运行时切换）
-	targets []ModelTarget
-	plugins *plugin.Manager
-	store   *session.Store
-	opts    Options
+	mu           sync.RWMutex // 保护模型链、可选目标与 opts（模型可运行时切换）
+	targets      []ModelTarget
+	helperTarget *ModelTarget
+	bgTarget     *ModelTarget
+	plugins      *plugin.Manager
+	store        *session.Store
+	opts         Options
 	// noticeSink 是会话注记的实时出口（见 notice.go）。同受 mu 保护：
 	// 它由 server 在启动时装一次，而注记从插件的后台 goroutine 上写出。
 	noticeSink NoticeSink
@@ -156,11 +160,46 @@ func (a *Agent) turnLock(sessionID string) *sync.Mutex {
 
 // snapshot 取一份当前模型链与配置。一轮请求全程使用同一份快照，
 // 避免长流中途被切换导致模型与上下文（尤其思考块签名）错配。
-func (a *Agent) snapshot() ([]ModelTarget, Options) {
+func (a *Agent) snapshot() ([]ModelTarget, *ModelTarget, *ModelTarget, Options) {
 	a.mu.RLock()
 	defer a.mu.RUnlock()
 	targets := append([]ModelTarget(nil), a.targets...)
-	return targets, a.opts
+	return targets, cloneTarget(a.helperTarget), cloneTarget(a.bgTarget), a.opts
+}
+
+func cloneTarget(t *ModelTarget) *ModelTarget {
+	if t == nil {
+		return nil
+	}
+	copy := *t
+	return &copy
+}
+
+// prependTarget 按实际提供商名和模型 ID 去重，保留首次出现的顺序。
+func prependTarget(role *ModelTarget, primary []ModelTarget) []ModelTarget {
+	if role == nil || role.Provider == nil {
+		return primary
+	}
+	out := make([]ModelTarget, 0, len(primary)+1)
+	out = append(out, *role)
+	for _, t := range primary {
+		if !slices.ContainsFunc(out, func(prev ModelTarget) bool { return sameTarget(prev, t) }) {
+			out = append(out, t)
+		}
+	}
+	return out
+}
+
+func sameTarget(a, b ModelTarget) bool {
+	if a.Options.Model != b.Options.Model {
+		return false
+	}
+	if a.ProviderName != "" && b.ProviderName != "" {
+		return a.ProviderName == b.ProviderName
+	}
+	// 未命名时只认可同一实例。接口的底层值可能不可比较，不能直接比较接口。
+	p := reflect.ValueOf(a.Provider)
+	return p.Kind() == reflect.Pointer && !p.IsNil() && p == reflect.ValueOf(b.Provider)
 }
 
 // SetModel 热切换单个 provider 与模型参数，下一次请求生效；进行中的请求不受影响。
@@ -170,11 +209,18 @@ func (a *Agent) SetModel(p llm.Provider, m ModelOptions) {
 
 // SetModelTargets 热切换整条模型链（第一项是主模型）。进行中的请求不受影响。
 func (a *Agent) SetModelTargets(targets []ModelTarget) {
+	a.SetModelRoles(targets, nil, nil)
+}
+
+// SetModelRoles 同时切换主链与可选模型。会话窗口始终由主模型决定。
+func (a *Agent) SetModelRoles(primary []ModelTarget, helper, bg *ModelTarget) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	a.targets = append([]ModelTarget(nil), targets...)
-	if len(targets) > 0 {
-		m := targets[0].Options
+	a.targets = append([]ModelTarget(nil), primary...)
+	a.helperTarget = cloneTarget(helper)
+	a.bgTarget = cloneTarget(bg)
+	if len(primary) > 0 {
+		m := primary[0].Options
 		a.opts.Model = m.Model
 		a.opts.Temperature = m.Temperature
 		a.opts.MaxTokens = m.MaxTokens
@@ -323,10 +369,13 @@ func (a *Agent) recordUsage(ctx context.Context, kind, provider, model string, u
 	}
 }
 
-// Complete 用当前模型做一次一问一答的辅助调用：不带工具、不启用思考、不写入任何会话。
+// Complete 按交互标记选取模型做一次一问一答的辅助调用：不带工具、不启用思考、不写入任何会话。
 // 供插件完成提炼、归类这类内部工作，与用户对话相互独立。
 func (a *Agent) Complete(ctx context.Context, prompt string) (string, error) {
-	targets, opts := a.snapshot()
+	targets, helper, _, opts := a.snapshot()
+	if !plugin.IsInteractive(ctx) {
+		targets = prependTarget(helper, targets)
+	}
 	var lastErr error
 	for i, t := range targets {
 		if t.Provider == nil {
@@ -490,7 +539,11 @@ func (a *Agent) run(ctx context.Context, sessionID, userInput string, images []l
 		}
 	}()
 
-	targets, opts := a.snapshot()
+	primary, helper, bg, opts := a.snapshot()
+	targets := primary
+	if !plugin.IsInteractive(ctx) {
+		targets = prependTarget(bg, primary)
+	}
 
 	meta, history, err := a.store.Get(sessionID)
 	if err != nil {
@@ -773,7 +826,7 @@ func (a *Agent) run(ctx context.Context, sessionID, userInput string, images []l
 
 		if len(r.toolCalls) == 0 {
 			// 无工具调用，本轮结束
-			a.maybeAutoCompact(ctx, targets, opts, sessionID, r.usage, emit)
+			a.maybeAutoCompact(ctx, primary, helper, opts, sessionID, r.usage, emit)
 			a.endTurn(ctx, plugin.TurnEndEvent{
 				SessionID:   sessionID,
 				Origin:      origin,
@@ -934,9 +987,13 @@ func targetLabel(t ModelTarget, i int) string {
 // streamOne 是单次模型调用；fallback 的选择由 stream 负责。
 func (a *Agent) streamOne(ctx context.Context, provider llm.Provider, opts Options, msgs []llm.Message, pinned []bool, emit func(Event)) (turnResult, error) {
 	var r turnResult
+	// 未声明窗口时保持原有请求，已知窗口按该候选自己的预算裁剪。
+	if opts.ContextLength > 0 {
+		msgs = trimToBudget(opts, msgs, pinned)
+	}
 	req := llm.ChatRequest{
 		Model:       opts.Model,
-		Messages:    trimToBudget(opts, msgs, pinned),
+		Messages:    msgs,
 		Tools:       a.toolSpecs(),
 		Temperature: opts.Temperature,
 		MaxTokens:   opts.MaxTokens,
@@ -1039,7 +1096,7 @@ func (a *Agent) translateFailure(ctx context.Context, sessionID, tag, origin, pa
 // 已按可见域过滤过的上下文；只看它的话，一个上下文很小的可见域会让整个会话永不触发
 // 压缩，而其它可见域的历史仍在无限增长、记忆提炼也永不发生。偏早压缩无害——压缩本来
 // 就是上下文溢出时的保底手段。
-func (a *Agent) maybeAutoCompact(ctx context.Context, targets []ModelTarget, opts Options, sessionID string, usage *llm.Usage, emit func(Event)) {
+func (a *Agent) maybeAutoCompact(ctx context.Context, primary []ModelTarget, helper *ModelTarget, opts Options, sessionID string, usage *llm.Usage, emit func(Event)) {
 	if opts.ContextLength <= 0 {
 		return
 	}
@@ -1061,7 +1118,7 @@ func (a *Agent) maybeAutoCompact(ctx context.Context, targets []ModelTarget, opt
 			emit(Event{Type: EventCompactDelta, Content: ev.Content})
 		}
 	}
-	if err := a.compact(ctx, targets, opts, sessionID, wrapped); err != nil {
+	if err := a.compact(ctx, primary, helper, opts, sessionID, wrapped); err != nil {
 		emit(Event{Type: EventCompactDone, Error: err.Error()})
 		return
 	}
@@ -1160,6 +1217,11 @@ func humanFileSize(n int) string {
 	}
 }
 
+// inputBudget 为输出和协议开销预留空间。
+func inputBudget(contextLength, maxTokens int) int {
+	return contextLength - maxTokens - 2048
+}
+
 // trimToBudget 在超出上下文预算时，从最旧的对话轮次（以 user 消息开头）开始整轮丢弃，
 // 始终保留 system 消息与最近的轮次，保证 tool_calls 与 tool 结果不会被拆散。
 //
@@ -1167,10 +1229,8 @@ func humanFileSize(n int) string {
 // 更近的轮次来丢。压缩摘要要钉住：它代表的是一大段已被物理删除的历史，丢掉它等于
 // 永久失忆，代价远高于丢一轮普通对话。pinned 可以为 nil（等同全部不钉）。
 func trimToBudget(opts Options, msgs []llm.Message, pinned []bool) []llm.Message {
-	budget := opts.ContextLength - opts.MaxTokens - 2048 // 预留输出与协议开销
-	if budget <= 0 {
-		return msgs
-	}
+	// 预留后预算不足时，所有可丢弃的旧轮次都要裁掉。
+	budget := inputBudget(opts.ContextLength, opts.MaxTokens)
 	total := 0
 	for _, m := range msgs {
 		total += estimateTokens(m)
@@ -1184,8 +1244,8 @@ func trimToBudget(opts Options, msgs []llm.Message, pinned []bool) []llm.Message
 	turns := turnStarts(msgs)
 
 	drop := make([]bool, len(msgs))
-	// 最后一轮（当前轮）不能丢
-	for ti := 0; ti+1 < len(turns) && total > budget; ti++ {
+	// 末项是哨兵，倒数第二项才是当前轮起点。
+	for ti := 0; ti+2 < len(turns) && total > budget; ti++ {
 		start, end := turns[ti], turns[ti+1]
 		skip := false
 		for i := start; i < end; i++ {

@@ -3,6 +3,7 @@
 package modelcfg
 
 import (
+	"crypto/rand"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -22,6 +23,8 @@ import (
 
 // File 是 models.json 的落盘结构。
 type File struct {
+	// Revision 随在线编辑底稿传递，提交时由客户端单独写入 base_revision，永不落盘。
+	Revision  string     `json:"-"`
 	Version   int        `json:"version"`
 	Providers []Provider `json:"providers"`
 	// Removed 是删除坠碑：config.yaml 里仍存在、但已在界面上删掉的提供商名，
@@ -29,8 +32,10 @@ type File struct {
 	Removed []string `json:"removed_providers,omitempty"`
 	// Fallbacks 是主模型不可用时按顺序尝试的备用模型。只在运行期瞬态错误
 	// （限流、服务端故障、网络问题）时切换，见 internal/agent。
-	Fallbacks []Selection `json:"fallbacks,omitempty"`
-	Current   Selection   `json:"current"`
+	Fallbacks  []Selection `json:"fallbacks,omitempty"`
+	Helper     *Selection  `json:"helper,omitempty"`
+	Background *Selection  `json:"background,omitempty"`
+	Current    Selection   `json:"current"`
 	// Embedding 是嵌入服务配置，见 embedding.go。它不属于「整档提交」的范围：
 	// Save 沿用已保存的值，只有 SetEmbedding 能改它，否则每次保存提供商都会把它抹掉。
 	Embedding *Embedding `json:"embedding,omitempty"`
@@ -113,6 +118,7 @@ type Resolved struct {
 // own 是 models.json 的内容（界面上改过的部分），对外看到的是它与 config.yaml 的合并视图。
 type Store struct {
 	mu       sync.RWMutex
+	revision string // 模型整档的写入版本，仅存内存。重启后旧页面也须重新读取。
 	path     string
 	own      File       // models.json 的内容
 	base     []Provider // config.yaml 的 providers 段（按名排序）
@@ -124,6 +130,7 @@ type Store struct {
 // 不写盘：只有界面上真的改了东西才创建文件。
 func NewStore(lang, path string, cfg *config.Config) (*Store, error) {
 	s := &Store{
+		revision: rand.Text(),
 		path:     path,
 		base:     baseProviders(cfg),
 		baseSel:  Selection{Provider: cfg.Model.Provider, Model: cfg.Model.Name},
@@ -147,13 +154,19 @@ func NewStore(lang, path string, cfg *config.Config) (*Store, error) {
 	//
 	// 载入用宽松版校验：旧文件里可能存着升级后才算重名的提供商（见 validateLoadedDoc），
 	// 在进设置页之前就失败会让用户无法改名修正。
-	if view := s.viewLocked(); len(view.Providers) > 0 {
+	s.own.Helper = normalizeRole(s.own.Helper)
+	s.own.Background = normalizeRole(s.own.Background)
+	view := s.viewLocked()
+	if len(view.Providers) > 0 {
 		if err := validateLoadedDoc(lang, view); err != nil {
 			return nil, fmt.Errorf(i18n.T(lang, "modelcfg.err.invalid", "模型配置无效: %w"), err)
 		}
 		if err := validateFallbacks(lang, view); err != nil {
 			return nil, fmt.Errorf(i18n.T(lang, "modelcfg.err.invalid", "模型配置无效: %w"), err)
 		}
+	}
+	if err := validateRoles(lang, view); err != nil {
+		return nil, fmt.Errorf(i18n.T(lang, "modelcfg.err.invalid", "模型配置无效: %w"), err)
 	}
 	return s, nil
 }
@@ -188,13 +201,39 @@ func baseProviders(cfg *config.Config) []Provider {
 // Snapshot 返回合并后的完整文档（含明文密钥，仅供内部使用）。提供商带上 Ref：
 // 它是界面往返时的原始标识，不落盘（见 Provider.Ref）。
 func (s *Store) Snapshot() File {
+	f, _ := s.SnapshotWithRevision()
+	return f
+}
+
+// Revision 只随整档保存或切换当前模型而变化，独立保存的嵌入配置不参与。
+func (s *Store) Revision() string {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.revision
+}
+
+// SnapshotWithRevision 在同一把读锁下返回模型视图及其写入版本。
+func (s *Store) SnapshotWithRevision() (File, string) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	f := s.viewLocked()
 	for i := range f.Providers {
 		f.Providers[i].Ref = providerRef(f.Providers, i)
 	}
-	return f
+	// 界面按名称精确匹配，返回实际解析到的提供商名称。
+	canonicalize := func(sel *Selection) {
+		if sel != nil {
+			if p, ok := findProvider(f.Providers, sel.Provider); ok {
+				sel.Provider = p.Name
+			}
+		}
+	}
+	for i := range f.Fallbacks {
+		canonicalize(&f.Fallbacks[i])
+	}
+	canonicalize(f.Helper)
+	canonicalize(f.Background)
+	return f, s.revision
 }
 
 // providerRef 给列表里的第 i 个提供商生成原始标识：精确名字 + 同名出现序号。
@@ -229,7 +268,33 @@ func (s *Store) Resolve(lang string) (Resolved, error) {
 func (s *Store) ResolveChain(lang string) ([]Resolved, error) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
+	return s.resolveChain(lang, s.viewLocked())
+}
+
+// ResolvedRoles 是同一份配置解析出的主链与可选模型。
+type ResolvedRoles struct {
+	Primary    []Resolved
+	Helper     *Resolved
+	Background *Resolved
+}
+
+// ResolveRoles 同时解析主链和可选模型，避免跨两次配置读取拼接路由。
+func (s *Store) ResolveRoles(lang string) (ResolvedRoles, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
 	f := s.viewLocked()
+	primary, err := s.resolveChain(lang, f)
+	if err != nil {
+		return ResolvedRoles{}, err
+	}
+	roles := ResolvedRoles{Primary: primary}
+	if err := roles.resolveOptional(lang, f, s.defaults); err != nil {
+		return ResolvedRoles{}, err
+	}
+	return roles, nil
+}
+
+func (s *Store) resolveChain(lang string, f File) ([]Resolved, error) {
 	primary, err := resolve(lang, f, s.defaults)
 	if err != nil {
 		return nil, err
@@ -262,14 +327,44 @@ func selectionKey(r Resolved) string {
 	return r.ProviderName + "\x00" + r.ModelID
 }
 
-// Status 返回 /api/status 需要的非敏感字段。
-func (s *Store) Status() (provider, model, thinking string, contextLength int) {
-	// 这里的报错被丢弃（拿不到就报空），语言无关紧要
-	r, err := s.Resolve("")
-	if err != nil {
-		return "", "", "", 0
+// ModelStatus 仅含可公开展示的模型信息。
+type ModelStatus struct {
+	Provider, Model, Thinking    string
+	ContextLength                int
+	HelperModel, BackgroundModel string
+}
+
+// StatusSnapshot 从同一份合并视图读取所有模型，避免并发切换时拼出跨版本的状态。
+func (s *Store) StatusSnapshot() ModelStatus {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	f := s.viewLocked()
+	label := func(sel *Selection) string {
+		if sel == nil {
+			return ""
+		}
+		p, ok := findProvider(f.Providers, sel.Provider)
+		if !ok {
+			return ""
+		}
+		return p.Name + " / " + sel.Model
 	}
-	return r.ProviderName, r.ModelID, r.Thinking, r.ContextLength
+	// 主模型解析失败时仍保留可用的槽位标签。
+	r, _ := resolve("", f, s.defaults)
+	return ModelStatus{
+		Provider: r.ProviderName, Model: r.ModelID, Thinking: r.Thinking, ContextLength: r.ContextLength,
+		HelperModel: label(f.Helper), BackgroundModel: label(f.Background),
+	}
+}
+
+func (s *Store) StatusRoles() (helperLabel, bgLabel string) {
+	st := s.StatusSnapshot()
+	return st.HelperModel, st.BackgroundModel
+}
+
+func (s *Store) Status() (provider, model, thinking string, contextLength int) {
+	st := s.StatusSnapshot()
+	return st.Provider, st.Model, st.Thinking, st.ContextLength
 }
 
 // resolve 也是「这套配置能不能用」的唯一判据：服务启动前据此决定要不要进首次运行
@@ -327,13 +422,36 @@ func resolveSelection(lang string, f File, def config.ModelConfig, sel Selection
 	return r, nil
 }
 
+// checkProviderRetained 在删除前的合并视图中确认当前条目身份。
+// pickCurrent 已把 Provider 解析为实际名称。带 Ref 的提交可改名，
+// 旧客户端没有 Ref 时只按精确名称认领，避免 EqualFold 命中另一家。
+func checkProviderRetained(lang string, old File, submitted []Provider) error {
+	if old.Current.Provider == "" {
+		return nil
+	}
+	for i, p := range old.Providers {
+		if p.Name != old.Current.Provider {
+			continue
+		}
+		ref := providerRef(old.Providers, i)
+		for _, next := range submitted {
+			if next.Ref == ref || (next.Ref == "" && strings.TrimSpace(next.Name) == p.Name) {
+				return nil
+			}
+		}
+		return fmt.Errorf(i18n.T(lang, "modelcfg.err.provider_in_use", "提供商 %q 正在使用中，请先切换到其他模型再删除"), p.Name)
+	}
+	return nil
+}
+
 // Save 校验并保存整份配置。api_key 为空表示沿用旧值；
 // 与 config.yaml 完全一致且从未被接管的提供商不写进 models.json，继续跟随配置文件。
 func (s *Store) Save(lang string, next File) (File, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	own, err := carryOverKeys(lang, next, s.viewLocked())
+	old := s.viewLocked()
+	own, err := carryOverKeys(lang, next, old)
 	if err != nil {
 		return File{}, err
 	}
@@ -344,12 +462,19 @@ func (s *Store) Save(lang string, next File) (File, error) {
 	if err := validateDoc(lang, own); err != nil {
 		return File{}, err
 	}
+	// normalize 会清空 own 中的 Ref，因此从原始提交读取身份。
+	if err := checkProviderRetained(lang, old, next.Providers); err != nil {
+		return File{}, err
+	}
 	own.Removed = tombstones(own.Providers, s.base, s.own.Removed)
 	own.Providers = dropUnchangedBase(own.Providers, s.base, s.own.Providers)
 
 	// 备用模型可以指向 config.yaml 里的提供商，因此要在合并后的视图上校验。
 	view := mergeWithBase(own, s.base, s.baseSel)
 	if err := validateFallbacks(lang, view); err != nil {
+		return File{}, err
+	}
+	if err := validateRoles(lang, view); err != nil {
 		return File{}, err
 	}
 
@@ -365,6 +490,7 @@ func (s *Store) Save(lang string, next File) (File, error) {
 		s.own = prev
 		return File{}, err
 	}
+	s.revision = rand.Text()
 	return s.viewLocked(), nil
 }
 
@@ -395,6 +521,7 @@ func (s *Store) SetCurrent(lang string, sel Selection) (File, error) {
 		s.own.Fallbacks = prevFallbacks
 		return File{}, err
 	}
+	s.revision = rand.Text()
 	return s.viewLocked(), nil
 }
 
@@ -602,6 +729,9 @@ func findModel(ms []Model, id string) (Model, bool) {
 
 func cloneFile(f File) File {
 	out := f
+	out.Helper = cloneSelection(f.Helper)
+	out.Background = cloneSelection(f.Background)
+	out.Fallbacks = append([]Selection(nil), f.Fallbacks...)
 	out.Providers = make([]Provider, len(f.Providers))
 	for i, p := range f.Providers {
 		p.Models = append([]Model(nil), p.Models...)

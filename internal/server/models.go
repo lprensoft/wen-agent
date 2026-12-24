@@ -2,14 +2,14 @@ package server
 
 import (
 	"encoding/json"
+	"errors"
 	"net/http"
 	"time"
 
 	"wen/internal/agent"
+	"wen/internal/i18n"
 	"wen/internal/llm"
 	"wen/internal/modelcfg"
-
-	"wen/internal/i18n"
 )
 
 // listModels 返回提供商与模型的全量配置（API Key 只给掩码）。
@@ -19,29 +19,31 @@ func (s *Server) listModels(w http.ResponseWriter, r *http.Request) {
 
 // saveModels 整档保存配置：校验通过后落盘，并让当前选中的模型立即生效。
 func (s *Server) saveModels(w http.ResponseWriter, r *http.Request) {
-	var req modelcfg.File
+	var req struct {
+		modelcfg.File
+		BaseRevision string `json:"base_revision"`
+	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid JSON body")
 		return
 	}
-	if _, err := s.models.Save(reqLang(r), req); err != nil {
-		writeError(w, http.StatusBadRequest, err.Error())
-		return
-	}
-	// 单价可能刚被改过：本月已用金额是按旧价算的，重扫一遍让预算与状态立刻
-	// 按新价算，而不是等跨月才知道上限的真实位置。
-	//
-	// 放在应用当前模型之前：新模型可能因为缺 Key 而应用失败（Save 已经成功、价格
-	// 也已经落盘），那种情况下预算更不该继续按旧价算——上限看着绰绰有余，实际
-	// 早该提醒了。
-	if s.usageBudget != nil {
-		s.usageBudget.Refresh(time.Now())
-	}
-	if err := s.applyCurrentModel(reqLang(r)); err != nil {
-		writeError(w, http.StatusBadRequest, err.Error())
-		return
-	}
-	writeJSON(w, http.StatusOK, s.modelsView(reqLang(r)))
+	lang := reqLang(r)
+	s.changeModels(w, lang, req.BaseRevision, func() error {
+		if _, err := s.models.Save(lang, req.File); err != nil {
+			return err
+		}
+		// 单价可能刚被改过：本月已用金额是按旧价算的，重扫一遍让预算与状态立刻
+		// 按新价算，而不是等跨月才知道上限的真实位置。
+		//
+		// 放在应用当前模型之前：新模型可能因为缺 Key 而应用失败（Save 已经成功、价格
+		// 也已经落盘），那种情况下预算更不该继续按旧价算——上限看着绰绰有余，实际
+		// 早该提醒了。
+		if s.usageBudget != nil {
+			s.usageBudget.Refresh(time.Now())
+		}
+
+		return nil
+	})
 }
 
 // setCurrentModel 切换当前使用的提供商与模型。
@@ -51,15 +53,36 @@ func (s *Server) setCurrentModel(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid JSON body")
 		return
 	}
-	if _, err := s.models.SetCurrent(reqLang(r), sel); err != nil {
-		writeError(w, http.StatusBadRequest, err.Error())
+	lang := reqLang(r)
+	s.changeModels(w, lang, "", func() error {
+		_, err := s.models.SetCurrent(lang, sel)
+		return err
+	})
+}
+
+// changeModels 只在锁内生成响应快照，网络写入不阻塞下一次切换。
+func (s *Server) changeModels(w http.ResponseWriter, lang, baseRevision string, persist func() error) {
+	status := http.StatusBadRequest
+	view, err := func() (map[string]any, error) {
+		s.modelsMu.Lock()
+		defer s.modelsMu.Unlock()
+		if baseRevision != "" && baseRevision != s.models.Revision() {
+			status = http.StatusConflict
+			return nil, errors.New(i18n.T(lang, "server.err.models_conflict", "模型配置已在别处修改，已刷新最新配置，请确认后重试"))
+		}
+		if err := persist(); err != nil {
+			return nil, err
+		}
+		if err := s.applyCurrentModel(lang); err != nil {
+			return nil, err
+		}
+		return s.modelsView(lang), nil
+	}()
+	if err != nil {
+		writeError(w, status, err.Error())
 		return
 	}
-	if err := s.applyCurrentModel(reqLang(r)); err != nil {
-		writeError(w, http.StatusBadRequest, err.Error())
-		return
-	}
-	writeJSON(w, http.StatusOK, s.modelsView(reqLang(r)))
+	writeJSON(w, http.StatusOK, view)
 }
 
 // testModel 用极小的一次真实请求验证 base_url / API Key / 模型 id 是否可用。
@@ -137,38 +160,65 @@ func inheritTestProtocol(reqType, savedType, requested, saved string) string {
 	return ""
 }
 
-// applyCurrentModel 按当前选中项与备用链重建 Provider，并热切换到 Agent。
+// applyCurrentModel 将整套路由一次性发布给 Agent。
 func (s *Server) applyCurrentModel(lang string) error {
-	chain, err := s.models.ResolveChain(lang)
+	roles, err := s.models.ResolveRoles(lang)
 	if err != nil {
 		return err
 	}
-	targets := make([]agent.ModelTarget, 0, len(chain))
-	for _, cur := range chain {
-		provider, err := llm.New(cur.LLMConfig(s.lang))
-		if err != nil {
-			return err
+	primary, helper, bg, err := BuildModelTargets(roles, s.lang)
+	if err != nil {
+		return err
+	}
+	s.agent.SetModelRoles(primary, helper, bg)
+	return nil
+}
+
+// BuildModelTargets 供启动和热切换共用，所有目标使用同一套参数映射。
+func BuildModelTargets(roles modelcfg.ResolvedRoles, lang string) ([]agent.ModelTarget, *agent.ModelTarget, *agent.ModelTarget, error) {
+	build := func(r *modelcfg.Resolved) (*agent.ModelTarget, error) {
+		if r == nil {
+			return nil, nil
 		}
-		targets = append(targets, agent.ModelTarget{
+		provider, err := llm.New(r.LLMConfig(lang))
+		if err != nil {
+			return nil, err
+		}
+		return &agent.ModelTarget{
 			Provider: provider,
 			Options: agent.ModelOptions{
-				Model:         cur.ModelID,
-				Temperature:   cur.Temperature,
-				MaxTokens:     cur.MaxTokens,
-				Thinking:      cur.Thinking,
-				ContextLength: cur.ContextLength,
+				Model:         r.ModelID,
+				Temperature:   r.Temperature,
+				MaxTokens:     r.MaxTokens,
+				Thinking:      r.Thinking,
+				ContextLength: r.ContextLength,
 			},
-			Label:        cur.ProviderName + " / " + cur.ModelID,
-			ProviderName: cur.ProviderName,
-		})
+			Label:        r.ProviderName + " / " + r.ModelID,
+			ProviderName: r.ProviderName,
+		}, nil
 	}
-	s.agent.SetModelTargets(targets)
-	return nil
+	primary := make([]agent.ModelTarget, 0, len(roles.Primary))
+	for i := range roles.Primary {
+		t, err := build(&roles.Primary[i])
+		if err != nil {
+			return nil, nil, nil, err
+		}
+		primary = append(primary, *t)
+	}
+	helper, err := build(roles.Helper)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	bg, err := build(roles.Background)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	return primary, helper, bg, nil
 }
 
 // modelsView 组装响应：api_key 一律不出现，只给掩码与「是否已配置」。
 func (s *Server) modelsView(lang string) map[string]any {
-	view := s.models.Snapshot()
+	view, revision := s.models.SnapshotWithRevision()
 	def := s.models.Defaults()
 
 	providers := make([]map[string]any, 0, len(view.Providers))
@@ -200,7 +250,8 @@ func (s *Server) modelsView(lang string) map[string]any {
 	if fallbacks == nil {
 		fallbacks = []modelcfg.Selection{}
 	}
-	return map[string]any{
+	doc := map[string]any{
+		"revision":  revision,
 		"providers": providers,
 		"current":   view.Current,
 		"fallbacks": fallbacks,
@@ -218,4 +269,11 @@ func (s *Server) modelsView(lang string) map[string]any {
 		},
 		"thinking_levels": []string{"off", "low", "medium", "high", "xhigh", "max"},
 	}
+	if view.Helper != nil {
+		doc["helper"] = view.Helper
+	}
+	if view.Background != nil {
+		doc["background"] = view.Background
+	}
+	return doc
 }

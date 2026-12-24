@@ -246,9 +246,11 @@ func editProvider(b backend, doc modelsDoc, p providerView, consoleURL string, i
 
 	next := doc.toFile()
 	if remove {
-		next.Providers = dropProvider(next.Providers, p.Name)
 		before := len(next.Fallbacks)
-		next.Fallbacks = dropFallbacksForProvider(next.Fallbacks, p.Name)
+		next, err := applyProviderDelete(next, p)
+		if err != nil {
+			return err
+		}
 		if err := b.saveModels(next); err != nil {
 			return err
 		}
@@ -283,13 +285,7 @@ func editProvider(b backend, doc modelsDoc, p providerView, consoleURL string, i
 // applyProviderEdit 在替换条目前解析当前选择和备用项。旧配置里两家只差大小写时，
 // 只有原本解析到被编辑条目的引用才跟着改。
 func applyProviderEdit(next modelcfg.File, p providerView, edited modelcfg.Provider) modelcfg.File {
-	at := -1
-	for i, x := range next.Providers {
-		if x.Ref == p.Ref && (p.Ref != "" || x.Name == p.Name) {
-			at = i
-			break
-		}
-	}
+	at := providerIndex(next.Providers, p)
 	if at < 0 {
 		// 对不上已有条目（页面取到之后别处改过名字）：照旧追加提交，带着的旧 ref
 		// 会让保存被拒绝并提示刷新，而不是悄悄丢掉这次编辑。
@@ -299,7 +295,7 @@ func applyProviderEdit(next modelcfg.File, p providerView, edited modelcfg.Provi
 	if selectionTarget(next.Providers, next.Current.Provider) == at {
 		next.Current.Provider = edited.Name
 	}
-	next.Fallbacks = updateEditedProviderFallbacks(next, at, edited)
+	updateEditedSelections(&next, at, edited)
 	next.Providers[at] = edited
 	return next
 }
@@ -315,45 +311,56 @@ func selectionTarget(ps []modelcfg.Provider, name string) int {
 	return -1
 }
 
-func dropFallbacksForProvider(list []modelcfg.Selection, name string) []modelcfg.Selection {
-	out := make([]modelcfg.Selection, 0, len(list))
-	for _, sel := range list {
-		if strings.EqualFold(sel.Provider, name) {
-			continue
+func providerIndex(ps []modelcfg.Provider, p providerView) int {
+	for i, x := range ps {
+		if x.Ref == p.Ref && (p.Ref != "" || x.Name == p.Name) {
+			return i
 		}
-		out = append(out, sel)
 	}
-	return out
+	return -1
 }
 
-func updateEditedProviderFallbacks(file modelcfg.File, at int, edited modelcfg.Provider) []modelcfg.Selection {
+func applyProviderDelete(next modelcfg.File, p providerView) (modelcfg.File, error) {
+	at := providerIndex(next.Providers, p)
+	if at < 0 {
+		return next, nil
+	}
+	// 删除后再按 EqualFold 查找可能意外命中旧配置里的另一家。
+	if selectionTarget(next.Providers, next.Current.Provider) == at {
+		return next, errors.New(trf("modelcfg.err.provider_in_use", "提供商 %q 正在使用中，请先切换到其他模型再删除", next.Providers[at].Name))
+	}
+	// 先用删除前的顺序解析引用。删除等价于该条目不再提供任何模型。
+	updateEditedSelections(&next, at, modelcfg.Provider{})
+	next.Providers = append(next.Providers[:at:at], next.Providers[at+1:]...)
+	return next, nil
+}
+
+func updateEditedSelections(file *modelcfg.File, at int, edited modelcfg.Provider) {
 	ids := make(map[string]bool, len(edited.Models))
 	for _, m := range edited.Models {
 		ids[m.ID] = true
 	}
+	update := func(sel *modelcfg.Selection) *modelcfg.Selection {
+		if sel == nil || selectionTarget(file.Providers, sel.Provider) != at {
+			return sel
+		}
+		if !ids[sel.Model] {
+			return nil
+		}
+		if edited.Name == file.Providers[at].Name {
+			return sel
+		}
+		return &modelcfg.Selection{Provider: edited.Name, Model: sel.Model}
+	}
+	file.Helper = update(file.Helper)
+	file.Background = update(file.Background)
 	out := make([]modelcfg.Selection, 0, len(file.Fallbacks))
 	for _, sel := range file.Fallbacks {
-		if selectionTarget(file.Providers, sel.Provider) == at {
-			if !ids[sel.Model] {
-				continue
-			}
-			if edited.Name != file.Providers[at].Name {
-				sel.Provider = edited.Name
-			}
-		}
-		out = append(out, sel)
-	}
-	return out
-}
-
-func dropProvider(list []modelcfg.Provider, name string) []modelcfg.Provider {
-	out := make([]modelcfg.Provider, 0, len(list))
-	for _, p := range list {
-		if p.Name != name {
-			out = append(out, p)
+		if next := update(&sel); next != nil {
+			out = append(out, *next)
 		}
 	}
-	return out
+	file.Fallbacks = out
 }
 
 func modelsToText(models []modelcfg.Model) string {

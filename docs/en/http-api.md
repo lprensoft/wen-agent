@@ -37,4 +37,16 @@
 | POST | `/api/auth/logout` | Signs out |
 | PUT | `/api/auth/password` | `{"current","new"}` sets or clears the access password; an empty `new` clears it (allowed only while listening on localhost alone) |
 
+## Model routing
+
+`GET /api/models` includes the optional top-level fields `helper` (non-interactive one-off calls and summaries) and `background` (unattended turns with tools). Each takes the same shape as `current`, for example `{"provider":"local","model":"small"}`. Live conversations and interactive failure translation always use the primary chain.
+
+Successful responses from `GET /api/models`, `PUT /api/models` and `PUT /api/models/current` include an opaque `revision` string. Send the revision you edited as the top-level `base_revision` in `PUT /api/models`. A stale, nonempty value returns HTTP 409 and leaves the saved configuration intact. The web UI reloads the latest settings and shows the conflict. Other clients should fetch the latest document and review their changes before retrying. Omitting `base_revision` or sending an empty string skips this check. Revisions live in memory and expire on server restart.
+
+`PUT /api/models` replaces the whole document. Send both selections back to preserve them. Omitting a field, sending `null`, or leaving both values blank clears that selection. An incomplete pair, unknown provider or model, or missing required key returns HTTP 400. Clear or revise references in the same request when removing or renaming entries. `PUT /api/models/current` preserves explicit selections.
+
+`GET /api/status` includes `helper_model` and `background_model` only for configured roles. Each is a `provider / model ID` string. The primary model supplies `context_length`.
+
+## Chat attachments
+
 A chat message carries at most 4 images, each up to 5 MB and 10 MB in total; only PNG, JPEG and GIF are accepted, and both the type and decodability are decided from the bytes rather than the declared MIME. Images live under `<session dir>/<session id>/images/`; the JSONL stores only file references, and deleting the session removes them too.

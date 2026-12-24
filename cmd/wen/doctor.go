@@ -73,17 +73,17 @@ func runDoctor(args []string) error {
 		add(tr("cli.doctor.backend", "配置后端"), doctorFail, berr.Error())
 	}
 
-	// 模型直接复用启动路径的 ResolveChain：提供商、模型、去掉空白后的密钥与备用模型
+	// 模型直接复用启动路径的 ResolveRoles：提供商、模型、去掉空白后的密钥、备用模型与可选模型
 	// 用同一套判据。只看结果，不试连——试连要花钱。
 	hasPassword := false
 	if b != nil {
-		if chain, err := b.models.ResolveChain(uiLang); err != nil {
+		if roles, err := b.models.ResolveRoles(uiLang); err != nil {
 			add(tr("cli.doctor.model", "模型"), doctorFail, err.Error())
-		} else if len(chain) == 0 {
+		} else if len(roles.Primary) == 0 {
 			add(tr("cli.doctor.model", "模型"), doctorFail,
 				tr("cli.doctor.model_none", "未配置（运行 wen onboard）"))
 		} else {
-			add(tr("cli.doctor.model", "模型"), doctorOK, chain[0].ProviderName+" / "+chain[0].ModelID)
+			add(tr("cli.doctor.model", "模型"), doctorOK, roles.Primary[0].ProviderName+" / "+roles.Primary[0].ModelID)
 		}
 
 		// 访问控制：没口令又配了对外监听时，服务启动会降级为只监听 127.0.0.1。
