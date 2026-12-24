@@ -38,6 +38,9 @@ type StateQuery struct {
 	// PinnedOnly 表示这次只要会进聊天页顶部那一行的块。插件可以据此跳过
 	// 明显不会被用到的磁盘读取；核心仍会再过滤一次，防止实现忽略它。
 	PinnedOnly bool
+	// Row 是定向查询的行标识。自行截断列表的实现可据此保留目标行，
+	// 核心仍会在收集后按完整的 StateFocus 过滤。
+	Row string
 	// queriedAt 是这次查询的时刻：同一页上的「N 小时前」都该按同一个时刻算。
 	// 用 Now() 取，不要直接读字段。
 	queriedAt time.Time
@@ -186,6 +189,7 @@ func (m *Manager) state(lang string, pinnedOnly bool, focus StateFocus) StateSna
 		}
 		var secs []StateSection
 		q := NewStateQuery(lang, pinnedOnly, time.Now())
+		q.Row = focus.RowID
 		safely(m.lang(), e.name, "State", func() { secs = e.impl.State(q) })
 		if pinnedOnly {
 			secs = pinnedSections(secs)

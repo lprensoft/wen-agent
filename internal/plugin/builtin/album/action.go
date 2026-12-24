@@ -1,0 +1,176 @@
+package album
+
+import (
+	"context"
+	"errors"
+	"maps"
+
+	"slices"
+	"strings"
+	"time"
+
+	"wen/internal/clock"
+	"wen/internal/i18n"
+	"wen/internal/plugin"
+)
+
+const (
+	inspectAlbum = "inspect_album"
+	resetSent    = "reset_sent"
+)
+
+func (p *Plugin) Actions() []plugin.ActionDef {
+	return []plugin.ActionDef{
+		{Key: inspectAlbum, Label: "看看相册", Description: "查看可发送的照片、分组和无法使用的文件。照片目录：", Detail: p.settings().root},
+		{Key: resetSent, Label: "重置已发记录", Description: "清除所有人格的照片发送记录并解除冷却，保留说明和「她的一天」。此操作不可撤销。"},
+	}
+}
+
+func (p *Plugin) ActionState(key string) (plugin.ActionState, error) {
+	if key != inspectAlbum && key != resetSent {
+		return plugin.ActionState{}, plugin.UnknownAction(p.settings().lang, key)
+	}
+	p.actMu.Lock()
+	defer p.actMu.Unlock()
+	if st, ok := p.actions[key]; ok {
+		return st, nil
+	}
+	return plugin.ActionState{Status: plugin.ActionIdle}, nil
+}
+
+func (p *Plugin) StartAction(ctx context.Context, key string) error {
+	s := p.settings()
+	if key != inspectAlbum && key != resetSent {
+		return plugin.UnknownAction(s.lang, key)
+	}
+	p.actMu.Lock()
+	if current := p.settings(); !current.active || current.generation != s.generation {
+		p.actMu.Unlock()
+		return errors.New(i18n.T(s.lang, "plugin.album.not_ready", "相册尚未就绪。"))
+	}
+	if p.actions == nil {
+		p.actions = make(map[string]plugin.ActionState)
+	}
+	p.actions[key] = plugin.ActionState{Status: plugin.ActionPending}
+	if key == resetSent {
+		// 同步重置只处理小型记录文件，Stop 后不再发布旧操作的结果。
+		actions := p.actions
+		p.actMu.Unlock()
+		result := p.resetResult(s)
+		p.actMu.Lock()
+		actions[key] = result
+		p.actMu.Unlock()
+		return nil
+	}
+	if p.cancelInspect != nil {
+		p.cancelInspect()
+	}
+	p.inspectSeq++
+	seq := p.inspectSeq
+	if p.inspectRunning == 0 {
+		p.inspectDone = make(chan struct{})
+	}
+	p.inspectRunning++
+	work, cancel := context.WithTimeout(clock.With(context.Background(), clock.From(ctx)), time.Minute)
+	p.cancelInspect = cancel
+	p.actMu.Unlock()
+	go func() {
+		defer cancel()
+		msg, err := p.inspect(work, s)
+		if err == nil {
+			err = work.Err()
+		}
+		p.finishInspect(seq, s, msg, err)
+	}()
+	return nil
+}
+
+func (p *Plugin) finishInspect(seq uint64, s settings, msg string, err error) {
+	p.actMu.Lock()
+	defer p.actMu.Unlock()
+	p.inspectRunning--
+	if p.inspectRunning == 0 {
+		close(p.inspectDone)
+		p.inspectDone = nil
+	}
+	// 超时的旧任务也可能晚于新任务退出，只认启动时的代次。
+	if seq != p.inspectSeq {
+		return
+	}
+	p.cancelInspect = nil
+	st := plugin.ActionState{Status: plugin.ActionDone, Message: msg}
+	if err != nil {
+		st = plugin.ActionState{Status: plugin.ActionError, Message: s.stateError(s.lang, err).Error()}
+	}
+	p.actions[inspectAlbum] = st
+}
+
+func (s settings) domainLabel(tag string) string {
+	if tag == "" {
+		return i18n.T(s.lang, "plugin.album.shared", "共享域")
+	}
+	return tag
+}
+
+func (p *Plugin) resetResult(s settings) plugin.ActionState {
+	failed, err := p.resetAll(s)
+	if err == nil {
+		return plugin.ActionState{Status: plugin.ActionDone, Message: i18n.T(s.lang, "plugin.album.done", "已重置所有人格的照片发送记录。说明和「她的一天」已保留。")}
+	}
+	i18n.Logf(s.lang, "log.album.reset", "重置相册发送记录失败：%v", err)
+	msg := i18n.T(s.lang, "plugin.album.enumerate", "无法列出可见域，未重置发送记录。")
+	if len(failed) > 0 {
+		for i, tag := range failed {
+			failed[i] = s.domainLabel(tag)
+		}
+		msg = i18n.Tf(s.lang, "plugin.album.failed_domains", "以下可见域未能重置发送记录：%s", strings.Join(failed, ", "))
+	}
+	return plugin.ActionState{Status: plugin.ActionError, Message: msg}
+}
+
+func (p *Plugin) inspect(ctx context.Context, s settings) (string, error) {
+	c, err := p.verify(ctx, s)
+	if err != nil {
+		return "", err
+	}
+	tags, err := p.domains(s)
+	if err != nil {
+		return "", err
+	}
+	groups := map[string]int{}
+	for _, ph := range c.photos {
+		groups[ph.folder]++
+	}
+	lines := []string{s.root, i18n.Tf(s.lang, "plugin.album.total", "相册：共 %d 张", len(c.photos))}
+	now := s.at(ctx)
+	for _, tag := range tags {
+		if err := ctx.Err(); err != nil {
+			return "", err
+		}
+		sent, err := p.readSent(s, tag)
+		if err != nil {
+			s.stateError(s.lang, err)
+			lines = append(lines, i18n.Tf(s.lang, "plugin.album.domain_error", "%s：无法读取发送记录。", s.domainLabel(tag)))
+			continue
+		}
+		cooling := 0
+		for _, ph := range c.photos {
+			if sent[ph.ID].cooling(now, s.days) {
+				cooling++
+			}
+		}
+		lines = append(lines, i18n.Tf(s.lang, "plugin.album.count", "%s：可发 %d 张，冷却中 %d 张。", s.domainLabel(tag), len(c.photos)-cooling, cooling))
+	}
+	for _, folder := range slices.Sorted(maps.Keys(groups)) {
+		label := folder
+		if label == "" {
+			label = i18n.T(s.lang, "plugin.album.root", "未分组")
+		}
+		lines = append(lines, i18n.Tf(s.lang, "plugin.album.group", "%s：%d 张", label, groups[folder]))
+	}
+	if len(c.issues) > 0 {
+		lines = append(lines, i18n.T(s.lang, "plugin.album.skipped", "已跳过的文件或目录"))
+		lines = append(lines, c.issues...)
+	}
+	return strings.Join(lines, "\n"), nil
+}

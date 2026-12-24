@@ -4918,6 +4918,7 @@ const btnDayRefresh = $("#btn-day-refresh");
 const dayWeekEl = $("#day-week");
 const dayFiltersEl = $("#day-filters");
 const DAY_SOURCE_KEYS = {
+  album: "settings.day.source.album",
   memory: "settings.day.source.memory",
   life_event: "settings.day.source.life_event",
   agenda: "settings.day.source.agenda",
