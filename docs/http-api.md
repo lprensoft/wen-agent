@@ -37,5 +37,17 @@
 | POST | `/api/auth/logout` | 退出登录 |
 | PUT | `/api/auth/password` | `{"current","new"}` 设置或清除访问口令；`new` 留空表示清除（仅在只监听本机时允许） |
 
+## 模型路由
+
+`GET /api/models` 在配置后返回顶层 `helper`（辅助调用与摘要）和 `background`（非交互工具轮次）。两项均使用与 `current` 相同的对象格式，例如 `{"provider":"local","model":"small"}`。两者可独立设置，前台对话和交互时的失败转译始终使用主链。
+
+`GET /api/models`、`PUT /api/models` 和 `PUT /api/models/current` 成功时都返回字符串 `revision`。整档保存时，请把编辑所依据的版本作为顶层 `base_revision` 传给 `PUT /api/models`。非空版本不匹配时，服务端返回 409，保留已保存的配置。Web 界面会重新读取最新配置并提示冲突。其他客户端应重新获取配置、核对改动后再提交。省略 `base_revision` 或传空串会跳过版本检查。版本仅在内存中维护，服务重启后请重新读取。
+
+`PUT /api/models` 是整档替换。要保留已有路由，请原样带回这两项。省略、传 `null` 或两个值都留空会清除对应选择。只填一项、引用不存在的提供商或模型、缺少必需密钥都返回 400。删除或改名时请在同一次请求中一并清除或修改相关引用。`PUT /api/models/current` 保留显式路由。
+
+`GET /api/status` 仅在对应项已配置时返回 `helper_model` 和 `background_model`，值为 `提供商 / 模型 ID`。`context_length` 始终是主模型的窗口。
+
+## 聊天附件
+
 聊天图片一次最多 4 张、单张不超过 5 MB、总计不超过 10 MB；只接受 PNG、JPEG 与 GIF；类型与可解码性按文件字节判断，不信任请求里声明的 MIME。图片写入 `<会话目录>/<会话 id>/images/`，JSONL 里只保存文件名引用，删除会话时一并删除。
 

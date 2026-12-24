@@ -16,6 +16,7 @@ import (
 //   - 只在 config.yaml 且已被删除（坠碑）：不出现
 func mergeWithBase(own File, base []Provider, baseSel Selection) File {
 	out := File{Version: 1, Current: own.Current, Removed: append([]string(nil), own.Removed...),
+		Helper: cloneSelection(own.Helper), Background: cloneSelection(own.Background),
 		Fallbacks: append([]Selection(nil), own.Fallbacks...)}
 
 	for _, p := range own.Providers {
@@ -190,6 +191,8 @@ func normalize(f *File) {
 	f.Current.Provider = strings.TrimSpace(f.Current.Provider)
 	f.Current.Model = strings.TrimSpace(f.Current.Model)
 
+	f.Helper = normalizeRole(f.Helper)
+	f.Background = normalizeRole(f.Background)
 	out := f.Fallbacks[:0]
 	for _, sel := range f.Fallbacks {
 		sel.Provider = strings.TrimSpace(sel.Provider)
@@ -204,6 +207,26 @@ func normalize(f *File) {
 		out = append(out, sel)
 	}
 	f.Fallbacks = out
+}
+
+func cloneSelection(sel *Selection) *Selection {
+	if sel == nil {
+		return nil
+	}
+	copy := *sel
+	return &copy
+}
+
+func normalizeRole(sel *Selection) *Selection {
+	if sel == nil {
+		return nil
+	}
+	sel.Provider = strings.TrimSpace(sel.Provider)
+	sel.Model = strings.TrimSpace(sel.Model)
+	if *sel == (Selection{}) {
+		return nil
+	}
+	return sel
 }
 
 func containsFold(list []string, s string) bool {

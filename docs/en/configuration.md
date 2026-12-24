@@ -104,6 +104,21 @@ When the chain is exhausted, the existing failure handling takes over: on intera
 
 The chain lives in `models.json` as `fallbacks` and takes effect on the next request. `wen config models` preserves it but does not edit it; add, remove and reorder in the web UI.
 
+### Model routing (optional)
+
+Open Settings → Models and look below the backup chain. Choose a provider and then a model. Each change saves automatically to `models.json`. Select **Use primary model** to clear either choice. With both choices clear, all requests use the primary model and its backups.
+
+| Setting | Field | Requests sent here first |
+|---|---|---|
+| Helper and summaries | `helper` | Non-interactive one-off calls such as memory extraction and daily timelines, plus manual and automatic session summaries |
+| Background turns | `background` | Unattended turns with tools, including heartbeats and scheduled jobs |
+
+Live web and messaging conversations and interactive failure translation always start on the primary chain. Switching the primary model preserves explicit choices, even if they match the primary model. Both fields reference existing providers, as in `"helper": {"provider":"local","model":"small"}`. Choose a background model that supports tools.
+
+A transient failure sends the request back to the primary model and then its backups, skipping duplicates. Configuration errors and failures after streaming output stop the retry sequence. The ledger attributes each reported usage record to the provider and model that handled that attempt.
+
+A smaller background window trims only the history sent with that request. The primary window still determines when to compact a session. Trimming preserves the system message, pinned summaries, and the current turn with its tool calls and results. For each summary request, Wen estimates the full input and skips any candidate whose window is too small. If every candidate appears too small, Wen still tries the primary chain.
+
 ### Adding a provider
 
 "Add provider" on the settings page opens a list of presets first: pick one and the endpoint, thinking-parameter dialect and common models are all filled in — the only thing left is an API key, and the form links you to the page that issues it. If the vendor you want is not there, the last entry is "Custom" and takes you to the manual form as before. The `wen config` terminal interface follows the same flow.

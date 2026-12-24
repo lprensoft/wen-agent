@@ -1,11 +1,15 @@
 package main
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"slices"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -237,6 +241,92 @@ func TestProviderEditKeepsFallbackTargets(t *testing.T) {
 	}
 }
 
+func TestOnlineModelsSaveUsesOriginalRevision(t *testing.T) {
+	const conflict = "models changed elsewhere"
+	var loads, writes atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/api/models" {
+			t.Errorf("unexpected path: %s", r.URL.Path)
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		switch r.Method {
+		case http.MethodGet:
+			fmt.Fprintf(w, `{"revision":"v%d","providers":[{"name":"local","models":[{"id":"m"}]}],"current":{"provider":"local","model":"m"}}`, loads.Add(1))
+		case http.MethodPut:
+			writes.Add(1)
+			var req struct {
+				BaseRevision string              `json:"base_revision"`
+				Revision     string              `json:"revision"`
+				Providers    []modelcfg.Provider `json:"providers"`
+			}
+			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+				t.Error(err)
+			}
+			if req.BaseRevision != "v1" || req.Revision != "" || len(req.Providers) != 1 || req.Providers[0].BaseURL != "http://localhost" {
+				t.Errorf("invalid save payload, base revision %q", req.BaseRevision)
+			}
+			w.WriteHeader(http.StatusConflict)
+			fmt.Fprintf(w, `{"error":%q}`, conflict)
+		default:
+			t.Errorf("unexpected method: %s", r.Method)
+		}
+	}))
+	defer server.Close()
+	b := &onlineBackend{c: &client{base: server.URL, http: server.Client()}}
+	doc, err := b.loadModels()
+	if err != nil || doc.Revision != "v1" {
+		t.Fatalf("load: revision=%q err=%v", doc.Revision, err)
+	}
+	doc.Providers[0].BaseURL = "http://localhost"
+	if later, err := b.loadModels(); err != nil || later.Revision != "v2" {
+		t.Fatal("failed to load another revision", err)
+	}
+	if err := b.saveModels(doc.toFile()); err == nil || err.Error() != conflict {
+		t.Fatalf("expected original 409 message, got %v", err)
+	}
+	if writes.Load() != 1 || loads.Load() != 2 {
+		t.Fatal("unexpected retry or refresh after conflict")
+	}
+}
+
+func TestOfflineModelRolesRoundTrip(t *testing.T) {
+	dir := t.TempDir()
+	cfg, err := config.Load(filepath.Join(dir, "config.yaml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, err := newOfflineBackend(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cur := modelcfg.Selection{Provider: "local", Model: "main"}
+	doc := modelcfg.File{
+		Current: cur, Helper: &cur, Background: &modelcfg.Selection{Provider: "local", Model: "tools"},
+		Providers: []modelcfg.Provider{{Name: "local", Type: "openai_compat", BaseURL: "http://localhost", Models: []modelcfg.Model{{ID: "main"}, {ID: "tools"}}}},
+	}
+	if err := b.saveModels(doc); err != nil {
+		t.Fatal(err)
+	}
+	view, err := b.loadModels()
+	if err != nil {
+		t.Fatal(err)
+	}
+	file := view.toFile()
+	if file.Helper == nil || *file.Helper != cur || file.Background == nil || *file.Background != *doc.Background {
+		t.Fatal("lost roles")
+	}
+	edited := file.Providers[0]
+	edited.Name = "renamed"
+	edited.Models = edited.Models[:1]
+	if err := b.saveModels(applyProviderEdit(file, view.Providers[0], edited)); err != nil {
+		t.Fatal(err)
+	}
+	if h, bg := b.models.StatusRoles(); h != "renamed / main" || bg != "" {
+		t.Fatal(h, bg)
+	}
+}
+
 // /api/models 的往返：编辑模型时只改显示名，价格必须原样留在 models.json 里。
 // Web 端 saveModel 已经改成以原模型为底，这一条盯住服务端这一侧不会把它丢掉。
 func TestModelsSaveKeepsPrice(t *testing.T) {
@@ -289,4 +379,41 @@ func TestModelsSaveKeepsPrice(t *testing.T) {
 		}
 	}
 	t.Fatal("保存后找不到 mA")
+}
+
+func TestDeleteCurrentUnicodeProviderRejected(t *testing.T) {
+	models := []modelcfg.Model{{ID: "m"}}
+	first := providerView{Name: "Ζευς", Ref: "a", Models: models}
+	second := providerView{Name: "ΖΕΥΣ", Ref: "b", Models: models}
+	doc := modelsDoc{Providers: []providerView{first, second}, Current: modelcfg.Selection{Provider: second.Name, Model: "m"}}
+	file := doc.toFile()
+	if got, err := applyProviderDelete(file, first); err == nil || len(got.Providers) != 2 || got.Current != file.Current {
+		t.Fatalf("deleting the resolved current provider should fail: %v", err)
+	}
+	if got, err := applyProviderDelete(file, second); err != nil || len(got.Providers) != 1 || got.Providers[0].Ref != first.Ref {
+		t.Fatalf("unrelated case-fold duplicate should remain removable: %v", err)
+	}
+}
+
+func TestDeleteProviderOnlyDropsResolvedReferences(t *testing.T) {
+	ps := []modelcfg.Provider{{Name: "Ζευς", Ref: "first"}, {Name: "ΖΕΥΣ", Ref: "second"}, {Name: "other", Ref: "third"}}
+	sel := modelcfg.Selection{Provider: "ΖΕΥΣ", Model: "m"}
+	keep := modelcfg.Selection{Provider: "other", Model: "x"}
+	file := modelcfg.File{Providers: ps, Helper: &sel, Background: &sel, Fallbacks: []modelcfg.Selection{sel, keep}}
+	for i := 0; i < 2; i++ {
+		got, err := applyProviderDelete(file, providerView{Name: ps[i].Name, Ref: ps[i].Ref})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(got.Providers) != 2 || got.Providers[0].Ref != ps[1-i].Ref {
+			t.Fatal(got.Providers)
+		}
+		if i == 0 {
+			if got.Helper != nil || got.Background != nil || !slices.Equal(got.Fallbacks, []modelcfg.Selection{keep}) {
+				t.Fatal("dangling references")
+			}
+		} else if got.Helper == nil || got.Background == nil || *got.Helper != sel || *got.Background != sel || !slices.Equal(got.Fallbacks, file.Fallbacks) {
+			t.Fatal("removed references to the other provider")
+		}
+	}
 }

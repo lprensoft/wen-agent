@@ -16,6 +16,30 @@ func base() plugin.StatusInfo {
 	}
 }
 
+func TestRenderWithoutModelRolesExact(t *testing.T) {
+	for lang, want := range map[string]string{
+		"zh": "📊 Wen Agent v0.1.3\n模型：deepseek / deepseek-v4-flash · 思考深度 high\n当前会话：无（上下文窗口 1,000,000 tokens）",
+		"en": "📊 Wen Agent v0.1.3\nModel: deepseek / deepseek-v4-flash · thinking high\nCurrent session: none (context window 1,000,000 tokens)",
+	} {
+		if got := Render(lang, base(), ""); got != want {
+			t.Fatalf("%s: got %q, want %q", lang, got, want)
+		}
+	}
+}
+
+func TestRenderModelRoles(t *testing.T) {
+	for _, lang := range []string{"zh", "en"} {
+		info := base()
+		lines := strings.Split(Render(lang, info, ""), "\n")
+		info.HelperModel = "p / small"
+		info.BackgroundModel = "p / tools"
+		got := strings.Split(Render(lang, info, ""), "\n")
+		if len(got) != len(lines)+2 || got[1] != lines[1] || !strings.Contains(got[2], info.HelperModel) || !strings.Contains(got[3], info.BackgroundModel) || got[4] != lines[2] {
+			t.Fatalf("%s: %q", lang, got)
+		}
+	}
+}
+
 func TestComma(t *testing.T) {
 	cases := map[int]string{131072: "131,072", 999: "999", 0: "0", 1000000: "1,000,000", -4567: "-4,567"}
 	for in, want := range cases {

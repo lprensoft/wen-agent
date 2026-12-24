@@ -50,6 +50,12 @@ The form is generated from the config fields the plugins declare themselves, the
 
 When a plugin fails to start, its switch still shows as on — that is your intent, and the next start will retry. Turn it off to cancel the retry; the reason is listed in the plugin description, matching the error on its settings-page card.
 
+### Model routing and status
+
+`wen status` lists the helper and background models below the primary model, omitting unset roles. Choose them under Model routing in the web settings or edit `helper` and `background` in [models.json](configuration.md#model-routing-optional).
+
+`wen onboard` and `wen config models` preserve these choices online and offline. Switching the primary model leaves explicit selections in place. References follow provider renames. Removing a provider or dropping a model from its list resets affected roles to the primary chain.
+
 ## wen doctor: a health check
 
 `wen doctor` answers "why won't the service start" and "why is this plugin off" one item at a time. It is read-only: it does not initialise plugins and makes no network requests. Missing directories are created so it can test a write.
@@ -60,7 +66,7 @@ What it checks:
 |---|---|
 | Config file | It can be read; a missing file is fine (all defaults) |
 | Config / session / log directories | They can be created and written |
-| Model | Uses the same `ResolveChain` as startup: the provider, model, trimmed API key and fallbacks all resolve |
+| Model | Startup and diagnostics both use `ResolveRoles` to check providers, models and required keys for the primary chain and both optional roles |
 | Access control | A password is set, or none is set and the service listens locally |
 | Listen port | The address the service would actually use (127.0.0.1 when no password is set) can be bound, or this directory's running instance already holds the same address and port |
 | Plugins | Counts enabled, disabled and "not in effect" from the persisted state; the last initialisation failure and unmet dependencies are listed with reasons |

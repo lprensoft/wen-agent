@@ -99,8 +99,8 @@ func (a *Agent) Compact(ctx context.Context, sessionID string, emit func(Event))
 	l := a.turnLock(sessionID)
 	l.Lock()
 	defer a.unlockTurn(ctx, l, sessionID)
-	targets, opts := a.snapshot()
-	if err := a.compact(ctx, targets, opts, sessionID, emit); err != nil {
+	primary, helper, _, opts := a.snapshot()
+	if err := a.compact(ctx, primary, helper, opts, sessionID, emit); err != nil {
 		emit(Event{Type: EventError, Error: err.Error()})
 		return
 	}
@@ -115,8 +115,8 @@ func (a *Agent) CompactTurn(ctx context.Context, sessionID string) error {
 		return plugin.ErrSessionBusy
 	}
 	defer a.unlockTurn(ctx, l, sessionID)
-	targets, opts := a.snapshot()
-	return a.compact(ctx, targets, opts, sessionID, func(Event) {})
+	primary, helper, _, opts := a.snapshot()
+	return a.compact(ctx, primary, helper, opts, sessionID, func(Event) {})
 }
 
 // scopeGroup 是历史中属于同一可见域的一段消息。
@@ -177,7 +177,7 @@ func scopeForTag(tag string) plugin.Scope {
 	return plugin.Scope{Write: tag, Read: []string{tag}}
 }
 
-func (a *Agent) compact(ctx context.Context, targets []ModelTarget, opts Options, sessionID string, emit func(Event)) error {
+func (a *Agent) compact(ctx context.Context, primary []ModelTarget, helper *ModelTarget, opts Options, sessionID string, emit func(Event)) error {
 	_, history, err := a.store.Get(sessionID)
 	if err != nil {
 		return fmt.Errorf("load session: %w", err)
@@ -191,6 +191,7 @@ func (a *Agent) compact(ctx context.Context, targets []ModelTarget, opts Options
 	// 自动压缩会在其后的每一轮空转重试，每次还白付一次模型调用。
 	biggest := largestGroup(groups)
 
+	summaryTargets := prependTarget(helper, primary)
 	out := make([]session.StoredMessage, 0, len(history))
 	emitted := false
 	for i, g := range groups {
@@ -205,7 +206,18 @@ func (a *Agent) compact(ctx context.Context, targets []ModelTarget, opts Options
 		}
 		// 本组的可见域进 ctx：插件据此决定归档落哪个目录、记忆写哪个库、摘要该守哪些要求
 		gctx := plugin.WithScope(ctx, scopeForTag(g.tag))
-		summary, retained, files, media, err := a.summarize(ctx, targets, opts, sessionID, g.msgs, a.plugins.CompactPrompts(gctx), emit)
+		// 每组只征询一次插件、读取一次附件。所有候选共享实际发送的消息。
+		extras := a.plugins.CompactPrompts(gctx)
+		images, labels, retained, files, media := a.summaryMedia(sessionID, opts.Lang, g.msgs)
+		promptText := buildCompactPrompt(opts.Lang, extras, serializeHistoryWithLabels(opts.Lang, g.msgs, labels))
+		if len(images) > 0 {
+			promptText += "\n\n" + prompt.T(opts.Lang, "prompt.core.compact.images",
+				"随本条消息附带的图片，按历史里图片编号的先后顺序给出。")
+		}
+
+		input := llm.Message{Role: llm.RoleUser, Content: promptText, Images: images}
+		targets := compactTargets(opts.Lang, summaryTargets, primary, helper, estimateTokens(input))
+		summary, err := a.summarize(ctx, targets, opts, input, emit)
 		if err != nil {
 			return err
 		}
@@ -248,10 +260,48 @@ func (a *Agent) compact(ctx context.Context, targets []ModelTarget, opts Options
 	return nil
 }
 
+// compactTargets 在去重之后逐项过滤，防止窗口不足的辅助模型从备用链再次入选。
+func compactTargets(lang string, candidates, primary []ModelTarget, helper *ModelTarget, promptTokens int) []ModelTarget {
+	targets := make([]ModelTarget, 0, len(candidates))
+	helperExcluded := false
+	for i, t := range candidates {
+		if t.Provider == nil {
+			continue
+		}
+		if t.Options.ContextLength > 0 {
+			budget := inputBudget(t.Options.ContextLength, t.Options.MaxTokens)
+			if budget <= 0 || promptTokens > budget {
+				if i == 0 && helper != nil && helper.Provider != nil {
+					helperExcluded = true
+					i18n.Logf(lang, "log.agent.compact_skip_helper", "agent: 辅助模型 %s 的输入预算为 %d，本组估算为 %d，改用主模型压缩", targetLabel(t, i), budget, promptTokens)
+				}
+				continue
+			}
+		}
+		targets = append(targets, t)
+	}
+	if len(targets) > 0 {
+		return targets
+	}
+	if !helperExcluded {
+		return primary
+	}
+	// 估算可能偏高，仍给主链一次机会，但不从备用项重新引入已排除的辅助模型。
+	for _, t := range primary {
+		if !sameTarget(t, *helper) {
+			targets = append(targets, t)
+		}
+	}
+	if len(targets) == 0 && len(primary) > 0 {
+		// 唯一的主模型也兼任辅助模型。
+		return primary[:1]
+	}
+	return targets
+}
+
 // summarize 让模型把一组消息压成一段摘要，过程以 delta 事件流式发布。
-// extras 是插件追加的摘要要求（见 plugin.CompactPrompter），可为空。
 // 与对话轮次相同：只有尚未输出摘要增量时才切换到备用模型。
-func (a *Agent) summarize(ctx context.Context, targets []ModelTarget, opts Options, sessionID string, msgs []session.StoredMessage, extras []string, emit func(Event)) (string, []session.StoredMessage, []llm.FilePart, []llm.ImagePart, error) {
+func (a *Agent) summarize(ctx context.Context, targets []ModelTarget, opts Options, input llm.Message, emit func(Event)) (string, error) {
 	var lastErr error
 	for i, t := range targets {
 		if t.Provider == nil {
@@ -261,19 +311,19 @@ func (a *Agent) summarize(ctx context.Context, targets []ModelTarget, opts Optio
 		// 按交互判定：skip_background 策略下不该把这次拦住。压缩没有「中途」：
 		// 被拦时这一轮什么都没做，发起方可以安全回滚。
 		if err := a.budgetBlocked(ctx, plugin.IsInteractive(ctx), false); err != nil {
-			return "", nil, nil, nil, err
+			return "", err
 		}
-		summary, retained, files, media, u, emitted, err := a.summarizeOne(ctx, t.Provider, withTargetOptions(opts, t.Options), sessionID, msgs, extras, emit)
+		summary, u, emitted, err := a.summarizeOne(ctx, t.Provider, withTargetOptions(opts, t.Options), input, emit)
 		if err == nil {
 			// 压缩也是真实花钱的调用，记在真正成功的那一项上。
 			a.recordUsage(ctx, usage.KindCompact, t.ProviderName, t.Options.Model, u)
-			return summary, retained, files, media, nil
+			return summary, nil
 		}
 		// 失败前已经拿到实测用量时也要入账：这次压缩请求同样花了钱。
 		a.recordUsage(ctx, usage.KindCompact, t.ProviderName, t.Options.Model, u)
 		lastErr = err
 		if !llm.IsTransientError(err) || ctx.Err() != nil || emitted {
-			return "", nil, nil, nil, err
+			return "", err
 		}
 		if i+1 < len(targets) {
 			i18n.Logf(opts.Lang, "log.agent.fallback", "agent: %s 调用失败，改用 %s：%v",
@@ -283,25 +333,19 @@ func (a *Agent) summarize(ctx context.Context, targets []ModelTarget, opts Optio
 	if lastErr == nil {
 		lastErr = fmt.Errorf("%s", i18n.T(opts.Lang, "agent.err.no_model_target", "没有可用的模型"))
 	}
-	return "", nil, nil, nil, lastErr
+	return "", lastErr
 }
 
-func (a *Agent) summarizeOne(ctx context.Context, provider llm.Provider, opts Options, sessionID string, msgs []session.StoredMessage, extras []string, emit func(Event)) (string, []session.StoredMessage, []llm.FilePart, []llm.ImagePart, *llm.Usage, bool, error) {
-	images, labels, retained, files, media := a.summaryMedia(sessionID, opts.Lang, msgs)
-	promptText := buildCompactPrompt(opts.Lang, extras, serializeHistoryWithLabels(opts.Lang, msgs, labels))
-	if len(images) > 0 {
-		promptText += "\n\n" + prompt.T(opts.Lang, "prompt.core.compact.images",
-			"随本条消息附带的图片，按历史里图片编号的先后顺序给出。")
-	}
+func (a *Agent) summarizeOne(ctx context.Context, provider llm.Provider, opts Options, input llm.Message, emit func(Event)) (string, *llm.Usage, bool, error) {
 	events, err := provider.ChatStream(ctx, llm.ChatRequest{
 		Model:       opts.Model,
-		Messages:    []llm.Message{{Role: llm.RoleUser, Content: promptText, Images: images}},
+		Messages:    []llm.Message{input},
 		Temperature: opts.Temperature,
 		MaxTokens:   opts.MaxTokens,
 		Thinking:    "off", // 压缩追求速度，不启用思考
 	})
 	if err != nil {
-		return "", nil, nil, nil, nil, false, err
+		return "", nil, false, err
 	}
 	var summary strings.Builder
 	var u *llm.Usage
@@ -315,16 +359,16 @@ func (a *Agent) summarizeOne(ctx context.Context, provider llm.Provider, opts Op
 		case llm.EventUsage:
 			u = ev.Usage
 		case llm.EventError:
-			return "", nil, nil, nil, u, emitted, ev.Err
+			return "", u, emitted, ev.Err
 		}
 	}
 	if err := ctx.Err(); err != nil {
-		return "", nil, nil, nil, u, emitted, err
+		return "", u, emitted, err
 	}
 	if strings.TrimSpace(summary.String()) == "" {
-		return "", nil, nil, nil, u, emitted, fmt.Errorf("%s", i18n.T(a.opts.Lang, "agent.compact.err.empty_summary", "摘要生成失败：模型返回为空"))
+		return "", u, emitted, fmt.Errorf("%s", i18n.T(opts.Lang, "agent.compact.err.empty_summary", "摘要生成失败：模型返回为空"))
 	}
-	return summary.String(), retained, files, media, u, emitted, nil
+	return summary.String(), u, emitted, nil
 }
 
 // serializeHistory 把消息序列化为可读文本，工具结果做截断避免超长。

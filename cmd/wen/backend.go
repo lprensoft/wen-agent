@@ -44,9 +44,12 @@ type backend interface {
 // modelsDoc 是模型配置的只读视图。api_key 只有掩码——两种模式都不需要明文：
 // 保存时留空即表示沿用旧值。
 type modelsDoc struct {
-	Providers []providerView       `json:"providers"`
-	Current   modelcfg.Selection   `json:"current"`
-	Fallbacks []modelcfg.Selection `json:"fallbacks"`
+	Revision   string               `json:"revision,omitempty"`
+	Providers  []providerView       `json:"providers"`
+	Current    modelcfg.Selection   `json:"current"`
+	Helper     *modelcfg.Selection  `json:"helper,omitempty"`
+	Background *modelcfg.Selection  `json:"background,omitempty"`
+	Fallbacks  []modelcfg.Selection `json:"fallbacks"`
 	// Presets 是「添加提供商」时可以直接挑的那张表，随 /api/models 一起下发。
 	// 名字已由服务端错开重名，拿来即填。
 	Presets []modelcfg.PresetView `json:"presets"`
@@ -78,7 +81,10 @@ func (d modelsDoc) toFile() modelcfg.File {
 			Dialect: p.Dialect, Protocol: p.Protocol, PromptCache: p.PromptCache, Models: p.Models,
 		})
 	}
-	return modelcfg.File{Version: 1, Providers: providers, Fallbacks: d.Fallbacks, Current: d.Current}
+	return modelcfg.File{
+		Version: 1, Revision: d.Revision, Providers: providers, Current: d.Current,
+		Fallbacks: d.Fallbacks, Helper: d.Helper, Background: d.Background,
+	}
 }
 
 type authState struct {
@@ -133,7 +139,12 @@ func (b *onlineBackend) loadModels() (modelsDoc, error) {
 }
 
 func (b *onlineBackend) saveModels(f modelcfg.File) error {
-	return b.c.do("PUT", "/api/models?lang="+url.QueryEscape(uiLang), f, nil)
+	// 版本来自这份底稿，另一次 loadModels 不会改变它。冲突直接交给调用方处理。
+	req := struct {
+		modelcfg.File
+		BaseRevision string `json:"base_revision,omitempty"`
+	}{File: f, BaseRevision: f.Revision}
+	return b.c.do("PUT", "/api/models?lang="+url.QueryEscape(uiLang), req, nil)
 }
 
 func (b *onlineBackend) setCurrentModel(sel modelcfg.Selection) error {
@@ -216,7 +227,7 @@ func (b *offlineBackend) pluginActionState(string, string) (plugin.ActionState, 
 
 func (b *offlineBackend) loadModels() (modelsDoc, error) {
 	view := b.models.Snapshot()
-	doc := modelsDoc{Current: view.Current, Fallbacks: view.Fallbacks, Presets: modelcfg.PresetOptions(uiLang, view.Providers)}
+	doc := modelsDoc{Current: view.Current, Fallbacks: view.Fallbacks, Helper: view.Helper, Background: view.Background, Presets: modelcfg.PresetOptions(uiLang, view.Providers)}
 	for _, p := range view.Providers {
 		models := p.Models
 		if models == nil {

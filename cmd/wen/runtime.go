@@ -15,6 +15,7 @@ import (
 	"wen/internal/llm"
 	"wen/internal/modelcfg"
 	"wen/internal/plugin"
+	"wen/internal/server"
 	"wen/internal/session"
 	"wen/internal/usage"
 	"wen/internal/version"
@@ -132,29 +133,14 @@ func buildRuntime(cfg *config.Config, ov runtimeOverrides) (*runtime, error) {
 	if err != nil {
 		return nil, fmt.Errorf(tr("cli.err.load_models", "加载模型配置失败: %w"), err)
 	}
-	chain, err := models.ResolveChain(uiLang)
+	roles, err := models.ResolveRoles(uiLang)
 	if err != nil {
 		return nil, fmt.Errorf(tr("cli.err.bad_models", "模型配置无效: %w"), err)
 	}
-	cur := chain[0]
-	targets := make([]agent.ModelTarget, 0, len(chain))
-	for _, r := range chain {
-		provider, err := llm.New(r.LLMConfig(uiLang))
-		if err != nil {
-			return nil, err
-		}
-		targets = append(targets, agent.ModelTarget{
-			Provider: provider,
-			Options: agent.ModelOptions{
-				Model:         r.ModelID,
-				Temperature:   r.Temperature,
-				MaxTokens:     r.MaxTokens,
-				Thinking:      r.Thinking,
-				ContextLength: r.ContextLength,
-			},
-			Label:        r.ProviderName + " / " + r.ModelID,
-			ProviderName: r.ProviderName,
-		})
+	cur := roles.Primary[0]
+	targets, helper, bg, err := server.BuildModelTargets(roles, uiLang)
+	if err != nil {
+		return nil, err
 	}
 
 	usageDir := usageDirFor(cfg, ov)
@@ -236,12 +222,13 @@ func buildRuntime(cfg *config.Config, ov runtimeOverrides) (*runtime, error) {
 			if models == nil {
 				return plugin.StatusInfo{}, fmt.Errorf("%s", tr("cli.err.no_status", "状态尚未就绪"))
 			}
-			provider, model, thinking, contextLength := models.Status()
+			st := models.StatusSnapshot()
 			info := plugin.StatusInfo{
 				Version:  version.Version,
-				Provider: provider, Model: model, Thinking: thinking,
-				ContextLength: contextLength, MeasuredTokens: -1,
-				CompactAt: int(float64(contextLength) * agent.AutoCompactThreshold),
+				Provider: st.Provider, Model: st.Model, Thinking: st.Thinking,
+				HelperModel: st.HelperModel, BackgroundModel: st.BackgroundModel,
+				ContextLength: st.ContextLength, MeasuredTokens: -1,
+				CompactAt: int(float64(st.ContextLength) * agent.AutoCompactThreshold),
 			}
 			if mgr := plugins.Load(); mgr != nil {
 				info.PluginLines = mgr.StatusLines(lang)
@@ -292,7 +279,7 @@ func buildRuntime(cfg *config.Config, ov runtimeOverrides) (*runtime, error) {
 		Thinking:      cur.Thinking,
 		ContextLength: cur.ContextLength,
 	})
-	configured.SetModelTargets(targets)
+	configured.SetModelRoles(targets, helper, bg)
 	if ledger != nil {
 		configured.SetUsageLedger(ledger)
 	}

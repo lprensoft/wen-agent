@@ -1301,6 +1301,13 @@ body {
   outline: none;
 }
 .fallback-row select:focus { border-color: var(--accent); }
+.routing-label { flex: 0 0 10rem; font-size: 12.5px; }
+.routing-row select:disabled { opacity: .6; }
+@media (max-width: 720px) {
+  .routing-row { flex-wrap: wrap; }
+  .routing-label { flex-basis: 100%; }
+  .routing-row select { flex-basis: 40%; }
+}
 .fallback-index { min-width: 18px; font-size: 11.5px; color: var(--text-dim); }
 .fallback-actions { display: flex; gap: 2px; }
 .fallback-empty { font-size: 12.5px; color: var(--text-dim); }

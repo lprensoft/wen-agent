@@ -117,6 +117,34 @@ func validateFallbacks(lang string, f File) error {
 	return nil
 }
 
+func validateRoles(lang string, view File) error {
+	var roles ResolvedRoles
+	return roles.resolveOptional(lang, view, config.ModelConfig{})
+}
+
+func (r *ResolvedRoles) resolveOptional(lang string, view File, defaults config.ModelConfig) error {
+	resolveRole := func(name string, sel *Selection) (*Resolved, error) {
+		if sel == nil {
+			return nil, nil
+		}
+		if sel.Provider == "" || sel.Model == "" {
+			return nil, fmt.Errorf(i18n.T(lang, "modelcfg.err.role_incomplete", "%s 需要同时指定提供商和模型"), name)
+		}
+		resolved, err := resolveSelection(lang, view, defaults, *sel)
+		if err != nil {
+			return nil, fmt.Errorf("%s: %w", name, err)
+		}
+		return &resolved, nil
+	}
+	var err error
+	r.Helper, err = resolveRole("helper", view.Helper)
+	if err != nil {
+		return err
+	}
+	r.Background, err = resolveRole("background", view.Background)
+	return err
+}
+
 // checkCurrent 确认当前使用的提供商与模型在保存后依然存在（删除保护）。
 func checkCurrent(lang string, ps []Provider, want Selection) error {
 	if want.Provider == "" || want.Model == "" {

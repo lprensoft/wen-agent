@@ -68,8 +68,13 @@ func runStatus(args []string) error {
 		} else {
 			fmt.Print(trf("cli.status.model", "当前模型  %s / %s\n", doc.Current.Provider, doc.Current.Model))
 		}
+		if sel := doc.Helper; sel != nil {
+			fmt.Print(trf("cli.status.helper", "辅助与摘要模型  %s / %s\n", sel.Provider, sel.Model))
+		}
+		if sel := doc.Background; sel != nil {
+			fmt.Print(trf("cli.status.background", "后台轮次模型  %s / %s\n", sel.Provider, sel.Model))
+		}
 	}
-
 	if line := statusUsageLine(cfg, time.Now()); line != "" {
 		fmt.Print(line + "\n")
 	}
