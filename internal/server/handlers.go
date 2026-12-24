@@ -442,13 +442,19 @@ func startSSE(w http.ResponseWriter) (func(agent.Event), func(string, any), bool
 
 // status 返回 Agent 配置与（可选的）当前会话上下文用量。
 func (s *Server) status(w http.ResponseWriter, r *http.Request) {
-	provider, model, thinking, contextLength := s.models.Status()
+	st := s.models.StatusSnapshot()
 	resp := map[string]any{
 		"version":        version.Version,
-		"provider":       provider,
-		"model":          model,
-		"thinking":       thinking,
-		"context_length": contextLength,
+		"provider":       st.Provider,
+		"model":          st.Model,
+		"thinking":       st.Thinking,
+		"context_length": st.ContextLength,
+	}
+	if st.HelperModel != "" {
+		resp["helper_model"] = st.HelperModel
+	}
+	if st.BackgroundModel != "" {
+		resp["background_model"] = st.BackgroundModel
 	}
 	// 插件贡献的状态行（如心跳节奏）：无插件可报时不下发该字段，界面据此不占版面
 	if lines := s.plugins.StatusLines(reqLang(r)); len(lines) > 0 {

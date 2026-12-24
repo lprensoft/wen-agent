@@ -42,6 +42,7 @@ type Server struct {
 	store    *session.Store
 	plugins  *plugin.Manager
 	models   *modelcfg.Store
+	modelsMu sync.Mutex // 串行化模型持久化、预算刷新、热发布与响应快照
 	confirms *confirmBroker
 	notices  *noticeHub
 

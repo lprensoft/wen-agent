@@ -60,8 +60,9 @@ type InitContext struct {
 	// 只想知道「该落在哪个会话上」或「会话还在不在」的插件请用 Sessions：
 	// 为一个布尔值换来全部对话的读写权限不划算。写入一律走 StateDir。
 	SessionDir string
-	// Complete 用当前模型做一次一问一答的辅助调用（不带工具、不启用思考、不写入会话），
-	// 供插件完成提炼、归类这类内部工作。为 nil 表示当前不可用，插件应据此降级而不是报错。
+	// Complete 做一次不带工具、不启用思考、不写入会话的辅助调用。
+	// 交互调用（含失败转译）走主链，非交互调用优先用辅助模型，未配置时跟随主链。
+	// 为 nil 表示当前不可用，插件应据此降级而不是报错。
 	// 注意每次调用都产生真实的模型开销，不要放在高频路径上。
 	Complete CompleteFunc
 	// RunTurn 以插件身份在指定会话上跑一轮完整对话（写入会话、带工具、注入 system 提示词）。
@@ -121,11 +122,13 @@ type InitContext struct {
 
 // StatusInfo 是当前模型配置与会话用量的快照。
 type StatusInfo struct {
-	Version       string // 程序版本号（形如 v0.1.0），远端状态输出的首行展示用
-	Provider      string
-	Model         string
-	Thinking      string
-	ContextLength int
+	Version         string // 程序版本号（形如 v0.1.0），远端状态输出的首行展示用
+	Provider        string
+	Model           string
+	HelperModel     string
+	BackgroundModel string
+	Thinking        string
+	ContextLength   int
 	// 会话部分：HasSession 为 false 时以下字段无意义（sessionID 为空或会话不存在）。
 	HasSession     bool
 	MessageCount   int

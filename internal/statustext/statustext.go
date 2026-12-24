@@ -23,8 +23,14 @@ func Render(lang string, info plugin.StatusInfo, sessionID string) string {
 	lines := []string{
 		header(lang, info.Version),
 		i18n.Tf(lang, "status.model", "模型：%s / %s · 思考深度 %s", info.Provider, info.Model, info.Thinking),
-		sessionLine(lang, info),
 	}
+	if info.HelperModel != "" {
+		lines = append(lines, i18n.Tf(lang, "status.helper", "辅助与摘要模型：%s", info.HelperModel))
+	}
+	if info.BackgroundModel != "" {
+		lines = append(lines, i18n.Tf(lang, "status.background", "后台轮次模型：%s", info.BackgroundModel))
+	}
+	lines = append(lines, sessionLine(lang, info))
 	if info.HasSession {
 		if line := CacheLine(lang, info); line != "" {
 			lines = append(lines, line)

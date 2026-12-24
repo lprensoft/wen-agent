@@ -515,32 +515,21 @@ filterChip.addEventListener("click", () => togglePopup(filterChip, filterMenu, b
 applyFilters();
 
 // ---------- 模型快捷切换 ----------
-// 与设置页的模型配置互不相干：这里只读提供商与模型清单、只写「当前选中项」，
-// 各自持有自己的一份数据，免得两个视图共用一份状态互相踩。
+// 快捷切换和设置页共享同一份模型快照与写入锁。
 
 const modelChip = $("#btn-model");
 const modelMenu = $("#model-menu");
 const modelLabel = $("#model-label");
-let switcherDoc = null; // 快捷切换用的 /api/models 副本
 let subTimer = null;
 
-async function loadModelSwitcher() {
-  try {
-    switcherDoc = await fetch("/api/models").then((r) => r.json());
-    renderModelLabel();
-  } catch {
-    modelLabel.textContent = t("chat.modelUnavailable");
-  }
-}
-
 function renderModelLabel() {
-  const cur = (switcherDoc && switcherDoc.current) || {};
+  const cur = (modelsDoc && modelsDoc.current) || {};
   if (!cur.provider) {
     modelLabel.textContent = t("chat.modelNone");
     modelChip.title = t("chat.modelTitle");
     return;
   }
-  const p = switcherDoc.providers.find((x) => x.name === cur.provider);
+  const p = modelsDoc.providers.find((x) => x.name === cur.provider);
   const m = p && (p.models || []).find((x) => x.id === cur.model);
   const text = cur.provider + " / " + ((m && m.name) || cur.model || "—");
   modelLabel.textContent = text;
@@ -549,23 +538,23 @@ function renderModelLabel() {
 
 function buildModelMenu() {
   modelMenu.textContent = "";
-  if (!switcherDoc) {
+  if (!modelsDoc) {
     const tip = document.createElement("div");
     tip.className = "popup-title";
     tip.textContent = t("chat.modelMenuLoading");
     modelMenu.appendChild(tip);
-    loadModelSwitcher().then(() => {
-      if (!modelMenu.classList.contains("hidden")) buildModelMenu();
+    loadModels().then(() => {
+      if (modelsDoc && !modelMenu.classList.contains("hidden")) buildModelMenu();
     });
     return;
   }
-  const cur = switcherDoc.current || {};
+  const cur = modelsDoc.current || {};
   const title = document.createElement("div");
   title.className = "popup-title";
   title.textContent = t("chat.modelMenuTitle");
   modelMenu.appendChild(title);
 
-  for (const p of switcherDoc.providers) {
+  for (const p of modelsDoc.providers) {
     const row = document.createElement("div");
     row.className = "menu-row";
 
@@ -639,29 +628,17 @@ function buildModelSubmenu(p, cur) {
 // 名字不能叫 switchModel：设置页的模型配置那节已经有一个同名函数，
 // 而函数声明同名时后写的会覆盖先写的，两处都会调到设置页那个版本。
 async function quickSwitchModel(provider, model) {
-  const prev = modelLabel.textContent;
+  if (modelsWriting) return;
   modelLabel.textContent = t("chat.modelSwitching");
   closePopups(null);
   try {
-    const res = await fetch("/api/models/current", {
-      method: "PUT",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ provider, model }),
-    });
-    if (!res.ok) {
-      const err = await res.json().catch(() => ({}));
-      throw new Error(err.error || "HTTP " + res.status);
-    }
-    switcherDoc = await res.json();
-    renderModelLabel();
+    await putModels({ provider, model }, "/api/models/current");
   } catch (e) {
-    modelLabel.textContent = prev;
     addError(t("chat.modelSwitchFailed", { msg: errText(e) }));
   }
 }
 
 modelChip.addEventListener("click", () => togglePopup(modelChip, modelMenu, buildModelMenu));
-loadModelSwitcher();
 
 // ---------- Markdown 渲染 ----------
 
@@ -4116,13 +4093,15 @@ function money(v) {
 async function runStatus() {
   try {
     const q = currentSession ? "?session_id=" + encodeURIComponent(currentSession) : "";
-    const st = await fetch("/api/status" + q).then((r) => r.json());
+    const st = await fetch(withLang("/api/status" + q)).then((r) => r.json());
     // 措辞与 internal/statustext 的 Render 一致，两边改动要一起动
     const pct = (used) => ((used / st.context_length) * 100).toFixed(1);
     const lines = [
       st.version ? "📊 Wen Agent " + st.version : t("status.head"),
       t("status.model", { provider: st.provider, model: st.model, thinking: st.thinking }),
     ];
+    if (st.helper_model) lines.push(t("status.helper", { model: st.helper_model }));
+    if (st.background_model) lines.push(t("status.background", { model: st.background_model }));
     if (st.session) {
       // 实测值不加标注，估算值那一条多一个「约」——区别只在这一个字上
       const measured = st.session.measured_tokens != null;
@@ -5709,7 +5688,7 @@ function closeSettings() {
   }
   if (target) target.focus({ preventScroll: true });
   // 设置页里也能改当前模型，回到聊天界面时把工具条上的显示对齐
-  loadModelSwitcher();
+  loadModels();
   // 被盖住期间到达的内容还没画出来，也就不该算已读：回聊天时先同步再刷列表。
   if (currentSession && !busy) {
     syncCurrentSession().finally(() => loadSessions());
@@ -6470,17 +6449,46 @@ const modelsEl = $("#settings-models");
 const modelsErrorEl = $("#models-error");
 const modelsCurrentEl = $("#models-current");
 
-let modelsDoc = null; // 最近一次 /api/models 的响应
+let modelsDoc = null;
+let modelsWriting = false;
+let modelsReadSeq = 0;
+let modelsSynced = false;
+
+function lockModelControls(locked) {
+  // 整个操作区包含可点击的行和表单，不能只禁用下拉框。
+  for (const el of document.querySelectorAll(
+    ".models-toolbar, #settings-models, #fallback-section, #routing-section, #btn-model, #model-menu, #btn-model-save, #btn-provider-save, #btn-provider-test"
+  )) el.inert = locked;
+}
+
+async function requestModels(url, options) {
+  const res = await fetch(withLang(url), options);
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({}));
+    throw new Error(err.error || "HTTP " + res.status);
+  }
+  return res.json();
+}
 
 async function loadModels() {
-  modelsEl.textContent = t("common.loading");
+  if (modelsWriting) return;
+  const seq = ++modelsReadSeq;
+  lockModelControls(true);
+  if (!modelsDoc) modelsEl.textContent = t("common.loading");
   try {
-    // 带上语言：这份响应里的 API 模式、思考参数方言与预置提供商的说明都是
-    // 服务端按请求语言取的，不带的话页内切了语言这几处仍留在原来那门语言上。
-    renderModels(await fetch(withLang("/api/models")).then((r) => r.json()));
+    const doc = await requestModels("/api/models");
+    if (seq === modelsReadSeq) renderModels(doc);
   } catch (e) {
-    modelsEl.textContent = t("models.loadFailed", { msg: errText(e) });
+    if (seq === modelsReadSeq) markModelsUnavailable(e);
+  } finally {
+    if (seq === modelsReadSeq) lockModelControls(!modelsSynced);
   }
+}
+
+function markModelsUnavailable(e) {
+  modelsSynced = false;
+  modelLabel.textContent = t("chat.modelUnavailable");
+  modelsEl.textContent = t("models.loadFailed", { msg: errText(e) });
 }
 
 function showModelsError(msg) {
@@ -6491,8 +6499,9 @@ function showModelsError(msg) {
 // 提交整档配置：api_key 一律留空表示不修改，需要改的由调用方填上。
 // ref 必须原样带回：旧配置里可能有只差大小写的两家提供商，改名保存时服务端靠它
 // 找到被编辑的那一条并沿用密钥；没有 ref 会退化成按名字匹配，两家的密钥可能对调。
-function payloadFromDoc() {
+function payloadFromDoc(baseRevision = modelsDoc.revision) {
   return {
+    base_revision: baseRevision || "",
     providers: modelsDoc.providers.map((p) => ({
       ref: p.ref || "",
       name: p.name,
@@ -6505,22 +6514,39 @@ function payloadFromDoc() {
       prompt_cache: typeof p.prompt_cache === "boolean" ? p.prompt_cache : null,
       models: p.models,
     })),
-    current: modelsDoc.current,
+    current: { ...modelsDoc.current },
+    helper: modelsDoc.helper,
+    background: modelsDoc.background,
     fallbacks: modelsDoc.fallbacks || [],
   };
 }
 
-async function putModels(payload) {
-  const res = await fetch("/api/models", {
-    method: "PUT",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(payload),
-  });
-  if (!res.ok) {
-    const err = await res.json().catch(() => ({}));
-    throw new Error(err.error || "HTTP " + res.status);
+async function putModels(payload, url = "/api/models") {
+  // 禁止排队重放基于旧快照组装的整档请求，包括表单回车提交。
+  if (modelsWriting || !modelsSynced) throw new Error(t("models.writeUnavailable"));
+  modelsWriting = true;
+  ++modelsReadSeq; // 写入前发出的 GET 即使晚到也不能覆盖新视图。
+  lockModelControls(true);
+  const lang = I18N.lang;
+  try {
+    const doc = await requestModels(url, {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    });
+    renderModels(lang === I18N.lang ? doc : await requestModels("/api/models"));
+  } catch (e) {
+    // 保存可能已落盘，只有热应用失败。重读完成前保持互斥，随后由调用处显示原错误。
+    try {
+      renderModels(await requestModels("/api/models"));
+    } catch (reloadError) {
+      markModelsUnavailable(reloadError);
+    }
+    throw e;
+  } finally {
+    modelsWriting = false;
+    lockModelControls(!modelsSynced);
   }
-  renderModels(await res.json());
 }
 
 function typeLabel(value) {
@@ -6530,6 +6556,8 @@ function typeLabel(value) {
 
 function renderModels(doc) {
   modelsDoc = doc;
+  modelsSynced = true;
+  renderModelLabel();
   showModelsError("");
   modelsEl.textContent = "";
 
@@ -6548,6 +6576,7 @@ function renderModels(doc) {
     modelsEl.appendChild(buildProviderCard(p));
   }
   renderFallbacks(doc);
+  renderRouting(doc);
 }
 
 // ---------- 备用模型链 ----------
@@ -6585,6 +6614,63 @@ function fillFallbackModels(providerName, select, selected) {
     select.appendChild(opt);
   }
   select.value = selected || (models[0] ? models[0].id : "");
+}
+
+const modelRoles = ["helper", "background"];
+
+function renderRouting(doc) {
+  const list = $("#routing-list");
+  list.replaceChildren();
+  const error = $("#routing-error");
+  error.classList.add("hidden");
+  for (const role of modelRoles) {
+    const sel = doc[role];
+    const row = document.createElement("div");
+    row.className = "fallback-row routing-row";
+    const label = document.createElement("label");
+    label.className = "routing-label";
+    label.textContent = t(role === "helper" ? "models.helper" : "models.background");
+    const provider = document.createElement("select");
+    const model = document.createElement("select");
+    label.htmlFor = provider.id = role + "-provider";
+    model.id = role + "-model";
+    provider.title = t("models.fallbackProvider");
+    model.title = t("models.fallbackModel");
+    model.setAttribute("aria-label", label.textContent);
+    provider.add(new Option(t("models.followPrimary"), ""));
+    for (const p of doc.providers) {
+      if (fallbackProviderUsable(p)) provider.add(new Option(p.name, p.name));
+    }
+    provider.value = sel?.provider || "";
+    fillFallbackModels(provider.value, model, sel?.model);
+    model.disabled = !provider.value;
+    const save = async () => {
+      const payload = payloadFromDoc();
+      payload[role] = provider.value ? { provider: provider.value, model: model.value } : null;
+      error.classList.add("hidden");
+      try {
+        await putModels(payload);
+      } catch (e) {
+        error.textContent = t("models.routingSaveFailed", { msg: e.message });
+        error.classList.remove("hidden");
+      }
+    };
+    provider.onchange = () => {
+      fillFallbackModels(provider.value, model, "");
+      save();
+    };
+    model.onchange = save;
+    row.append(label, provider, model);
+    list.appendChild(row);
+  }
+}
+
+// 备用链和两个可选槽位都引用同一份提供商与模型列表。
+function mapModelReferences(payload, update) {
+  payload.fallbacks = payload.fallbacks.map(update).filter(Boolean);
+  for (const role of modelRoles) {
+    if (payload[role]) payload[role] = update(payload[role]);
+  }
 }
 
 function fallbackButton(label, title, onClick, disabled) {
@@ -6707,8 +6793,6 @@ async function saveFallbacks(fallbacks) {
     await putModels(payload);
   } catch (e) {
     const msg = t("models.fallbacksSaveFailed", { msg: errText(e) });
-    // renderModels 开头会清空错误提示；先恢复界面，再把失败原因显示出来。
-    renderModels(modelsDoc);
     showModelsError(msg);
     showToast(msg, "error");
   }
@@ -6868,16 +6952,7 @@ async function switchModel(provider, model) {
   if (modelsDoc.current.provider === provider && modelsDoc.current.model === model) return;
   showModelsError("");
   try {
-    const res = await fetch("/api/models/current", {
-      method: "PUT",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ provider, model }),
-    });
-    if (!res.ok) {
-      const err = await res.json().catch(() => ({}));
-      throw new Error(err.error || "HTTP " + res.status);
-    }
-    renderModels(await res.json());
+    await putModels({ provider, model }, "/api/models/current");
   } catch (e) {
     const msg = t("models.switchFailed", { msg: errText(e) });
     showModelsError(msg);
@@ -6886,10 +6961,15 @@ async function switchModel(provider, model) {
 }
 
 async function deleteProvider(name) {
+  // 服务端已将 current.provider 解析为实际条目名，旧配置中的大小写变体是不同条目。
+  if (modelsDoc.current.provider === name) {
+    showModelsError(t("models.providerInUse", { name }));
+    return;
+  }
   if (!confirm(t("models.deleteProviderConfirm", { name }))) return;
   const payload = payloadFromDoc();
   payload.providers = payload.providers.filter((p) => p.name !== name);
-  payload.fallbacks = (payload.fallbacks || []).filter((sel) => sel.provider !== name);
+  mapModelReferences(payload, (sel) => sel.provider === name ? null : sel);
   showModelsError("");
   try {
     await putModels(payload);
@@ -6905,8 +6985,8 @@ async function deleteModel(provider, id) {
   const payload = payloadFromDoc();
   const p = payload.providers.find((x) => x.name === provider);
   p.models = (p.models || []).filter((m) => m.id !== id);
-  payload.fallbacks = (payload.fallbacks || []).filter(
-    (sel) => !(sel.provider === provider && sel.model === id),
+  mapModelReferences(payload, (sel) =>
+    sel.provider === provider && sel.model === id ? null : sel,
   );
   showModelsError("");
   try {
@@ -6927,6 +7007,9 @@ const providerTitleEl = $("#provider-modal-title");
 let providerEditing = null; // 正在编辑的提供商名，null 表示新增
 let providerEditingRef = ""; // 正在编辑的条目在当前视图里的 ref：测试连接时带回，服务端据此沿用这一条的密钥
 let providerInputs = {};
+let providerTestSeq = 0;
+// 冲突后列表会刷新，但弹窗里的字段仍来自打开时的版本。
+let providerEditorBaseRev = "";
 
 // ---------- 嵌入服务 ----------
 // 默认关闭。启用后，记忆正文与每轮的用户输入会发给所选的服务——这个决定必须看得见，
@@ -7137,6 +7220,7 @@ function customPresetRow() {
 
 // preset 非空表示这是从预置表挑来的一条：表单预填好，模型清单随保存一并写入。
 function openProviderModal(name, preset) {
+  providerEditorBaseRev = modelsDoc.revision || "";
   providerEditing = name || null;
   pendingPresetModels = preset ? preset.models || [] : null;
   providerEditingRef = "";
@@ -7232,7 +7316,14 @@ function openProviderModal(name, preset) {
   });
 }
 
+// 旧试连可能在保存之后或下一次打开弹窗时才返回。
+function invalidateProviderTest() {
+  ++providerTestSeq;
+  $("#btn-provider-test").disabled = false;
+}
+
 function closeProviderModal() {
+  invalidateProviderTest();
   providerModal.classList.add("hidden");
   providerEditing = null;
   providerEditingRef = "";
@@ -7249,6 +7340,7 @@ function showProviderError(msg, kind) {
 }
 
 async function saveProvider() {
+  invalidateProviderTest();
   const values = {
     name: providerInputs.name.value.trim(),
     type: providerInputs.type.value,
@@ -7261,12 +7353,16 @@ async function saveProvider() {
     // 因为多了一个显式取值就被 models.json 接管过来。
     prompt_cache: promptCacheValue(),
   };
-  const payload = payloadFromDoc();
+  const payload = payloadFromDoc(providerEditorBaseRev);
   if (providerEditing) {
     const p = payload.providers.find((x) => x.name === providerEditing);
+    if (!p || (providerEditingRef && p.ref !== providerEditingRef)) {
+      showProviderError(t("model.stale"));
+      return;
+    }
     Object.assign(p, values, { models: p.models });
     if (payload.current.provider === providerEditing) payload.current.provider = values.name;
-    payload.fallbacks = (payload.fallbacks || []).map((sel) =>
+    mapModelReferences(payload, (sel) =>
       sel.provider === providerEditing ? { ...sel, provider: values.name } : sel,
     );
   } else {
@@ -7283,6 +7379,8 @@ async function saveProvider() {
 }
 
 async function testProvider() {
+  if (modelsWriting) return;
+  const seq = ++providerTestSeq;
   const p = providerEditing ? modelsDoc.providers.find((x) => x.name === providerEditing) : null;
   const model = p && (p.models || [])[0];
   if (!model) {
@@ -7293,7 +7391,7 @@ async function testProvider() {
   const testBtn = $("#btn-provider-test");
   testBtn.disabled = true;
   try {
-    const res = await fetch("/api/models/test", {
+    const res = await fetch(withLang("/api/models/test"), {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
@@ -7314,11 +7412,11 @@ async function testProvider() {
       const err = await res.json().catch(() => ({}));
       throw new Error(err.error || "HTTP " + res.status);
     }
-    showProviderError(t("provider.testOk", { model: model.id }), "ok");
+    if (seq === providerTestSeq) showProviderError(t("provider.testOk", { model: model.id }), "ok");
   } catch (e) {
-    showProviderError(errText(e));
+    if (seq === providerTestSeq) showProviderError(errText(e));
   } finally {
-    testBtn.disabled = false;
+    if (seq === providerTestSeq) testBtn.disabled = false;
   }
 }
 
@@ -7330,8 +7428,10 @@ const modelErrorEl = $("#model-error");
 const modelTitleEl = $("#model-modal-title");
 let modelEditing = null; // {provider, id}，id 为 null 表示新增
 let modelInputs = {};
+let modelEditorBaseRev = "";
 
 function openModelModal(provider, id) {
+  modelEditorBaseRev = modelsDoc.revision || "";
   const p = modelsDoc.providers.find((x) => x.name === provider);
   const m = id ? (p.models || []).find((x) => x.id === id) : null;
   modelEditing = { provider, id: id || null };
@@ -7415,7 +7515,7 @@ function showModelError(msg) {
 }
 
 async function saveModel() {
-  const payload = payloadFromDoc();
+  const payload = payloadFromDoc(modelEditorBaseRev);
   // 弹窗开着的时候，别处（另一个窗口、或刚刷新过列表）可能已经删掉了这个提供商或
   // 模型。找不到就当场停下并说明：继续拼下去会把一整份缺了目标的配置写回去，
   // 而且是在用户以为只是在改一个字段的时候。
@@ -7490,7 +7590,7 @@ async function saveModel() {
     if (payload.current.provider === p.name && payload.current.model === modelEditing.id) {
       payload.current.model = entry.id;
     }
-    payload.fallbacks = (payload.fallbacks || []).map((sel) =>
+    mapModelReferences(payload, (sel) =>
       sel.provider === p.name && sel.model === modelEditing.id ? { ...sel, model: entry.id } : sel,
     );
   } else {
@@ -8285,6 +8385,7 @@ I18N.onChange(retranslate);
 
 const initialEmptyHint = $("#empty-hint");
 if (initialEmptyHint) fillEmptyHint(initialEmptyHint);
+loadModels();
 loadSessions();
 loadPinnedState();
 
