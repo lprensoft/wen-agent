@@ -29,6 +29,8 @@ function editor() {
     I18N: { lang: "en" },
     t: (key, args) => args?.msg || key,
     errText: (e) => e?.message || String(e),
+    pushModalFocus() {}, popModalFocus() {}, showToast() {}, providerCardFocusTarget() {},
+    askConfirm: async () => true,
     $: () => button,
     document: { createElement: element },
     textInput: input, numberInput: input, fieldEl: element, switchInput: () => ({}),
