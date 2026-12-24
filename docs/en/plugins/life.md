@@ -205,6 +205,34 @@ Not everything a person talks about comes from the other side of the conversatio
 | `interests` | empty | Interest keywords, separated by commas or spaces; a matching headline becomes a reason to speak |
 | `refresh_hours` | 3 | Minimum hours between checks (1-24); if she is not free when the time comes, it waits |
 
+## Local photo album (album plugin)
+
+The character can share a photo she took or saved when it fits the conversation, weather and time of day. The album is off by default and requires only `roleplay`. She can share album photos even with `media` turned off.
+
+### Add photos
+
+Put photos you are comfortable sharing in `<config dir>/plugins/album/photos/` and enable the plugin in Settings. The folder is created automatically on first use. **Inspect album** shows its path, group sizes, availability and cooldowns by domain, and reasons for skipping files. Listings check file metadata. Images are decoded when sending, resolving ambiguous names or inspecting the album in the background. Once a damaged image is detected, it stays hidden until its size or modification time changes. You can add or remove photos without restarting.
+
+- PNG, JPG, JPEG and GIF files up to 5 MB each are supported. Extensions are case insensitive. The album reads the top folder and one level of subfolders. It skips names starting with a dot, links outside the album and damaged images.
+- A file named `Rain at the window.jpg` has no group and starts with the caption “Rain at the window”. The group for `Food and coffee/Oden.png` is “Food and coffee”. Each relative path identifies one photo. Moving or renaming a file gives it a new identity.
+- **Character state** lists recently sent photos first, with up to 20 photos per persona. Long captions can reduce the number shown. The editor opens the full caption and accepts up to 200 characters. Clear it to restore the file name. All personas share photos and captions, which are stored in `captions.json`. The character uses paths and captions to choose a photo. Mentioning the scene, season and time of day can help her choose.
+
+### Choosing and sharing
+
+`[Photo Album]` explains when to share a photo. Each turn, `[Phone Album]` lists unsent photos first, then available photos in order of earliest last send, then photos on cooldown. To fit the byte limit, the list drops captions first and then entries, with counts for total and available photos. An empty album adds no list.
+
+- `list_photos` shows photos available to the current persona. Use `query` to search paths, groups or captions, `folder` to select a group and `include_cooldown` to include photos on cooldown. Pages start at 1 and hold 50 photos each.
+- For `send_photo`, set `photo` to a relative path, file name or title without the extension. If several match, choose a suggested path. An optional `note` can hold up to 60 characters. The photo goes into the web conversation first, then to the linked messaging channel. Saving it in the conversation counts as success when there is no channel. Unconfirmed delivery and failed delivery after the photo appears on the web both count toward the turn limit and start the cooldown. Neither creates a timeline entry. If the send record cannot be saved, the running process still enforces the cooldown.
+- Each visibility domain has its own `sent.json` and `history.json`. **Character state** lets you reset one photo for one persona. **Reset send records** permanently clears send counts and cooldowns across all personas. Both actions preserve captions and timeline entries. Captions remain editable if the send records are damaged. **Back up and reset** saves the damaged file, resets the selected photo and keeps recoverable records for other photos in that domain.
+- The day timeline shows the original caption and note by local date. Each domain keeps up to 600 entries from the last 90 days. A photo links back to its row in Character state while it remains in the album. Removing it leaves the timeline entry in place.
+
+| Setting | Default | Range | Description |
+|---|---|---|---|
+| `cooldown_days` | 30 | 0–365 | Days to wait before resending a photo. Set to 0 to send each photo only once |
+| `max_per_turn` | 1 | 1–2 | Maximum photos sent in a turn |
+| `max_list` | 12 | 4–30 | Maximum photos listed each turn |
+| `max_inject_bytes` | 2048 | 512–8192 | Byte limit for the album list per turn |
+
 ## Body sense (body_sense plugin)
 
 The same touch should not draw the same reaction the first time and the twentieth, but the model has no count that survives a session, so it plays every one from zero. This plugin keeps a cumulative count per body part, divides it into stages of familiarity, and injects the state together with guidance on what each stage should incline toward. **The plugin supplies the mechanism and the state; it does not write the lines** — how any of it is played is decided by the character sheet. On by default, hard-depends on `roleplay`: without a character, a body has no owner.

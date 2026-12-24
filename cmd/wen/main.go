@@ -24,6 +24,7 @@ import (
 	"wen/internal/config"
 	"wen/internal/plugin"
 	"wen/internal/plugin/builtin/agenda"
+	"wen/internal/plugin/builtin/album"
 	"wen/internal/plugin/builtin/belongings"
 	"wen/internal/plugin/builtin/bodysense"
 	"wen/internal/plugin/builtin/bookshelf"
@@ -329,7 +330,7 @@ func authSummary(auth *server.AuthStore, exposed, trustLoopback bool) string {
 //     「拿它当干活的 Agent」时才要的东西，不该是开箱默认——尤其它们能绕过可见域
 //     直接读到会话文件与记忆目录（dual_persona 正是为此把它们声明为冲突）。
 //     要用就去设置页打开，那是个看得见的选择。
-//  3. 空目录：skills 的技能目录与 bookshelf 的书架是空的，开着只多几个用不上的工具。
+//  3. 空目录：skills 的技能目录、bookshelf 的书架与 album 的相册是空的，开着只多几个用不上的工具。
 //  4. 出站：web_search 会把从对话里推出来的查询发给第三方。web_fetch 发出去的只是
 //     明摆着的地址，搜索发出去的是你们刚说的话里改写出来的词——这一步得让人自己点。
 //
@@ -351,6 +352,7 @@ var defaultOffPlugins = map[string]bool{
 	"phone":        true, // 不填订阅源就没得刷，且开箱即联网
 	"skills":       true, // 技能目录是空的，开着只会多两个用不上的工具
 	"bookshelf":    true, // 书架是空的，不放书就没有可读的
+	"album":        true, // 相册初始为空，放入照片后再开启
 
 	"qq_bot":       true, // 不填 AppID/AppSecret 没法工作
 	"wechat_bot":   true, // 不扫码绑定没法工作
@@ -439,7 +441,7 @@ func builtinPlugins(lang string, cfg *config.Config, restart selfupdate.RestartF
 		// 它的 [当下状态] 排在本轮状态块的最后，离生成位置最近；
 		// style_watch 跟在 presence 之后：它不注入任何提示词，只观察轮次结束，放在
 		// 角色演绎这组的末尾是为了设置页上与 mood、presence 同节展示
-		roleplay.New(), dualpersona.New(), growth.New(), scene.New(), weather.New(), festival.New(), belongings.New(), bodysense.New(), health.New(), mood.New(), pp, agenda.New(pp), relationship.New(), unspoken.New(), bookshelf.New(), phone.New(), lifeevent.New(), presence.New(),
+		roleplay.New(), dualpersona.New(), growth.New(), scene.New(), weather.New(), festival.New(), belongings.New(), bodysense.New(), health.New(), mood.New(), pp, agenda.New(pp), relationship.New(), unspoken.New(), bookshelf.New(), phone.New(), album.New(), lifeevent.New(), presence.New(),
 		stylewatch.New(),
 		// memory 与 session_search 排在角色演绎那组之后。它们注入的是「什么该记下来」
 		// 这类能力判据，与 scene / mood / weather 的判据同一类，挨在一起模型才会同等对待。
