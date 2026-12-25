@@ -134,8 +134,8 @@ func TestInitWithoutBaseDir(t *testing.T) {
 func TestActionsAlwaysCheap(t *testing.T) {
 	p := newAt(t, t.TempDir())
 	acts := p.Actions()
-	if len(acts) != 4 {
-		t.Fatalf("该有安装、握手、绑定与解除绑定四个操作: %+v", acts)
+	if len(acts) != 6 {
+		t.Fatalf("该有安装、上传安装、卸载、握手、绑定与解除绑定六个操作: %+v", acts)
 	}
 	if _, err := p.ActionState("nope"); err == nil {
 		t.Error("不认识的操作该报错")

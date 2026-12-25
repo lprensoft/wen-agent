@@ -22,7 +22,7 @@
 
 **依赖方向同时约束提示词：插件的提示词只能引用它所依赖的插件的块名。** roleplay 引用 `[长期记忆]`、`[想起来的事]` 是安全的（它 `Requires` memory），反过来 relationship 依赖 roleplay，roleplay 就不能引用 `[关系]`——那句话会在 relationship 被关掉时指向一段不存在的内容，而模型不会报错，只会照着一个空指代往下演。两个插件要互相划清地盘时，**把话写在依赖方那一侧，单向即可**：`relationship` 的判据里说「一次明确表达过的不愿意归记忆的『边界』类」，memory 那边不必回指。同理，需要「谁归谁管」的分工说明时，先问哪一侧的插件一定在场。
 
-给核心加东西时守住一条界线：加进核心的必须是**通用机制**而非具体功能。已有三十五处按此标准放行：
+给核心加东西时守住一条界线：加进核心的必须是**通用机制**而非具体功能。已有三十六处按此标准放行：
 
 1. `InitContext.StateDir` —— 插件专属持久化目录；
 2. `InitContext.Sessions` —— 会话的只读窄查询（最近活跃的会话、某会话是否还在）；`InitContext.SessionDir` —— 会话目录，只给要读会话**正文**的插件；
@@ -77,6 +77,8 @@
 34. **按日回看**（`DayTimelineReporter` / `DayQuery` / `DayEvent` / `DayEventRef`，`internal/plugin/daytimeline.go`）—— 插件向 Web UI 的「她的一天」贡献某一天的记录（已收束日记、生活事件、日程、心情、病程……）。`Manager.DayTimeline(lang, date)` 按注册顺序只问启用插件，单插件 80 条 / 32KiB、整页 200 条 / 128KiB，超限置 `Truncated`；`Source` 由核心填插件名。与 `StateReporter` 同契约：**只读**（不写盘、不调模型、不发网络请求）、**只给人看**（绝不进入模型上下文、不落会话、不经 IM 转发）、**自己加锁**、**不返回 error**，panic 经 `safely` 隔离。`DayQuery.Date` 是本地自然日 `YYYY-MM-DD`；无时刻条目（`At` 零值，如日记）排在最前，其余按时间升序，同一时刻保持注册顺序。`Ref{Section, Row}` 只指回角色状态页里能修改的那一行（与 `StateSection.Key` / `StateRow.ID` 对应），跳转与修改入口都由界面完成，服务端不据此写任何东西。界面默认只展开当前可见域，其余故事线折叠——与角色状态页同一规则。记忆的已收束日记与生活事件、日程归档、心情分档变化与健康状况病程已接入。
 
 35. **带图辅助模型调用**（`InitContext.CompleteImages` / `CompleteImagesFunc`）—— 与第 3 条 `Complete` 同契约：不带工具、不启用思考、不写入会话，交互标记为假时优先用 `helper` 槽位，用量记 `KindHelper` 并走同一道预算闸门；Manager 包装时同样注入发起方标记。存在的理由是看图类辅助工作（给相册照片生成画面说明）不能只靠纯文本 `Complete`，而各插件自己持有 provider 会绕过预算入账与备用链。模型选取不保证主链之外的视觉能力：若 `helper` 不支持图片而返回非瞬态错误（如 400），与 `Complete` 一样不回落主链，由插件向用户说明。涉及把图片外发给模型服务的插件必须默认关闭该功能、显式开启才调用，且 `CompleteImages` 为 nil 时降级。
+
+36. **文件操作上传与操作确认文案**（`FileActionable`、`ActionDef.Accept` / `ActionDef.Confirm`、`Manager.StartFileAction`、`POST /api/plugins/{name}/actions/{key}/file`）—— 起因是外源插件包安装要传 `.zip`（几十 MiB），走 JSON 操作参数 base64 编码既撑大体量又绕开 HTTP 体上限；核心若专为它开一条「插件包上传」路由就会把具体功能写进核心。因此做成与 `Actionable` 并列的通用文件操作可选接口：`ActionDef.Accept` 只是文件类型提示，`FileActionable.StartFileAction` 收 `io.Reader` 与文件名，核心只设统一 HTTP 体上限 `MaxFileActionBodyBytes`（70 MiB 含 multipart 开销），具体后缀、字节数与内容校验全归插件。硬约束：**必须在返回前把 `r` 读完或落到插件自己的临时文件**——返回后 HTTP 处理函数就关闭流，后台安装 goroutine 再去读原流只会读到已关闭的句柄；落临时文件的清理也归插件后台流程负责。配套给 `ActionDef` 加了可选 `Confirm`（确认弹窗说明文案），经 `Localize` 用推导键 `plugin.<name>.action.<key>.confirm` 翻译（非空时才查键，`metadataStrings` 同步登记覆盖），它只约束图形界面的确认弹窗，插件自己在 `StartAction` 里仍须核对目标与凭据。
 
 任何插件都能用，核心不知道「记忆」「检索」「召回」「人格」「场景」「现场」「持有物」「人物」「日程」「关系」「心里话」「天气」「身体」「健康」「心情」「文风」「危险命令」「心跳」「定时」「技能」「QQ」「微信」「飞书」「Lark」「Telegram」或「更新」这回事。
 

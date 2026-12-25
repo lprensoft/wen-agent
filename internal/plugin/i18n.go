@@ -41,6 +41,10 @@ func ActionDescKey(plugin, action string) string {
 	return "plugin." + plugin + ".action." + action + ".desc"
 }
 
+func ActionConfirmKey(plugin, action string) string {
+	return "plugin." + plugin + ".action." + action + ".confirm"
+}
+
 // DefaultKey 是文本类配置项**默认值**的键——这是语言包里唯一会被发给模型的
 // 内容，所以边界要画清楚：翻的是设置页上那个文本框的**预填内容**，
 // 而不是插件注入的提示词。判据不是「会不会发给模型」（默认值当然会），
@@ -149,6 +153,9 @@ func Localize(lang string, sts []Status) []Status {
 			for j, a := range st.Actions {
 				a.Label = i18n.T(lang, ActionLabelKey(kn, a.Key), a.Label)
 				a.Description = i18n.T(lang, ActionDescKey(kn, a.Key), a.Description)
+				if a.Confirm != "" {
+					a.Confirm = i18n.T(lang, ActionConfirmKey(kn, a.Key), a.Confirm)
+				}
 				// 运行时事实接在译文后面，本身不翻译——它是路径、版本号与名字
 				if a.Detail != "" {
 					if a.Description != "" {

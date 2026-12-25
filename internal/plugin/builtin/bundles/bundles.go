@@ -7,6 +7,7 @@ package bundles
 import (
 	"context"
 	"fmt"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -52,17 +53,34 @@ func (p *Plugin) Name() string     { return "bundles" }
 func (p *Plugin) Category() string { return plugin.CategoryExternal }
 
 func (p *Plugin) Description() string {
-	return "外源插件包：安装 Agent Plugins 包，绑定签名更新来源并检查新版本"
+	return "外源插件包：上传或从路径安装 Agent Plugins 包、卸载已装的包，并检查签名更新"
+}
+
+func (p *Plugin) uninstallOptions() []plugin.ConfigOption {
+	names := p.names()
+	opts := make([]plugin.ConfigOption, 0, len(names)+2)
+	opts = append(opts, plugin.ConfigOption{Value: "", Label: "请选择要卸载的插件包"})
+	for _, name := range names {
+		opts = append(opts, plugin.ConfigOption{Value: name, Label: name})
+	}
+	// 保存过但后来已被卸载的值仍留在候选里（标不可用），否则 NormalizeConfig 会把整份配置退回默认值。
+	if saved := p.savedString("uninstall_name"); saved != "" && !slices.Contains(names, saved) {
+		opts = append(opts, plugin.ConfigOption{Value: saved, Label: saved, Unavailable: true})
+	}
+	return opts
 }
 
 func (p *Plugin) ConfigFields() []plugin.ConfigField {
 	return []plugin.ConfigField{
 		{
 			Key: "source", Label: "要安装的插件包", Type: plugin.FieldString,
-			Description: "本机上的一个目录或 .zip 文件的路径。填好之后点下面的「安装」——" +
-				"这里只认服务所在机器上的路径，浏览器里的文件传不过去。卸载用命令行：wen plugins uninstall <名称>。",
+			Description: "服务所在机器上的一个目录或 .zip 文件的路径，填好点下面的「安装」。" +
+				"要直接从浏览器选 .zip 上传，用下面的「上传 ZIP 安装」。",
 			Default: "",
 		},
+		{Key: "uninstall_name", Label: "要卸载的插件包", Type: plugin.FieldSelect,
+			Description: "先选好要卸载的包，再点下面的「卸载插件包」按钮。也可用命令行 wen plugins uninstall <名称> 卸载。",
+			Default:     "", Options: p.uninstallOptions()},
 		{Key: "update_name", Label: "要绑定更新的包名", Type: plugin.FieldString,
 			Description: "一个已经安装的插件包名称；换来源或公钥时先解除绑定。", Default: ""},
 		{Key: "update_url", Label: "更新清单 URL", Type: plugin.FieldString,

@@ -20,6 +20,7 @@
 | PUT | `/api/plugins/{name}` | `{"enabled": bool}` 运行时开关插件 |
 | PUT | `/api/plugins/{name}/config` | `{"config": {...}}` 保存插件配置，校验通过后立即生效并持久化 |
 | POST | `/api/plugins/{name}/actions/{key}` | 触发插件声明的操作（如微信扫码绑定），立即返回，流程在后台跑。请求体可选：`{"config": {...}, "token": "..."}`，`config` 是配置弹窗里尚未保存的值，`token` 原样带回列表里该操作的 `token`（按钮指的是哪一个，如批准的是哪一条提议） |
+| POST | `/api/plugins/{name}/actions/{key}/file` | 触发带 `accept` 提示的文件上传操作：请求体为 `multipart/form-data`，文件字段名 `file`，可选文本字段 `token`。插件实现了 `FileActionable` 且已启用时返回 `{"status":"started"}`，否则或请求超体量上限（70 MiB）时返回 400。操作列表里 `action.accept` 非空表示用此端点，`action.confirm` 非空表示界面会先弹确认框 |
 | GET | `/api/plugins/{name}/actions/{key}` | 轮询该操作的进展：状态、说明文字与一张可选 PNG（只经内存下发，不落盘） |
 | POST | `/api/plugins/{name}/state/edit` | 状态页上的一次修正：`{"domain","section","row","op","values","originals"}`。`originals` 是表单打开时各字段的值，服务端据此只写用户真正改过的字段（旧客户端不带时按全部提交处理，个别插件在无法判断意图时会要求刷新页面）。各字段都是客户端提交的，插件只认磁盘上真有的可见域、只按自己的数据核对行，并经自己的存储接口落盘；错误按请求语言原样返回。请求体上限 64KB |
 | GET | `/api/status` | 模型配置与插件状态行；带 `session_id` 查询参数时附上该会话的用量 |

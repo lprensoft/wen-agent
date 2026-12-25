@@ -112,6 +112,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("PUT /api/plugins/{name}/config", s.setPluginConfig)
 	mux.HandleFunc("POST /api/plugins/{name}/state/edit", s.editPluginState)
 	mux.HandleFunc("POST /api/plugins/{name}/actions/{key}", s.startPluginAction)
+	mux.HandleFunc("POST /api/plugins/{name}/actions/{key}/file", s.startPluginFileAction)
 	mux.HandleFunc("GET /api/plugins/{name}/actions/{key}", s.pluginActionState)
 	mux.HandleFunc("GET /api/models", s.listModels)
 	mux.HandleFunc("PUT /api/models", s.saveModels)

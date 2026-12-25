@@ -2,8 +2,13 @@ package plugin
 
 import (
 	"context"
+	"io"
 	"strings"
 )
+
+// MaxFileActionBodyBytes 是文件操作上传请求的 HTTP 体量上限（含 multipart 边界开销）。
+// 核心只按它兜住整体体积，插件自己的文件大小上限仍需在 StartFileAction 内再校验。
+const MaxFileActionBodyBytes = 70 << 20
 
 // ActionDef 描述插件对外暴露的一个操作入口（设置页插件卡片上的按钮）。
 // Label 可随插件状态变化（如「扫码绑定」在绑定后变「重新绑定」），界面每次列表刷新取最新值。
@@ -28,6 +33,13 @@ type ActionDef struct {
 	// 插件也不能自己记「最后一次展示的是哪个」：那是全局的，任何一个客户端的刷新都会
 	// 改掉它。只有请求本身带着它看到的东西，才答得了「这个人点的是哪一个」。
 	Token string `json:"token,omitempty"`
+	// Accept 非空表示这个操作接收浏览器上传的一个文件（取值为文件类型提示，如 ".zip"），
+	// 插件须同时实现 FileActionable。界面据此先让用户选文件，再以 multipart 上传，
+	// 而不是发空 JSON。留空则是普通的 JSON 操作。
+	Accept string `json:"accept,omitempty"`
+	// Confirm 非空时界面在启动该操作前先弹一次确认框，把它作为影响说明展示给用户。
+	// 它只约束有确认弹窗的图形界面；插件自身若需强制拦截，仍要在 StartAction 里核对。
+	Confirm string `json:"confirm,omitempty"`
 }
 
 // actionTokenKey 是 ctx 中展示凭据的键。
@@ -87,6 +99,17 @@ type Actionable interface {
 	Actions() []ActionDef
 	StartAction(ctx context.Context, key string) error
 	ActionState(key string) (ActionState, error)
+}
+
+// FileActionable 由需要接收浏览器上传文件的操作的插件实现（可选）。
+// 与 Actionable 分开：不需要文件上传的插件不必多实现一个方法。对应操作的 ActionDef.Accept
+// 要填上文件类型提示，界面才会把文件送过来。
+//
+// r 属于当前 HTTP 请求，StartFileAction 必须在返回前把 r 读完或落到自己的临时文件——
+// 方法返回后调用方随即关闭流。耗时安装与握手放后台 goroutine 并自带超时，操作进展仍
+// 通过 ActionState(key) 报告。plugin.Stop 不会自动等待这些后台任务，插件自行处理生命周期。
+type FileActionable interface {
+	StartFileAction(ctx context.Context, key string, r io.Reader, filename string) error
 }
 
 // ---------- 操作的草稿配置值 ----------
