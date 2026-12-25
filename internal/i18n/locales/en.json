@@ -2806,5 +2806,6 @@
   "plugin.bundles.step.uploading": "Receiving uploaded plugin bundle …",
   "plugin.bundles.uninstall.done": "Uninstalled %s. Its data directory (PLUGIN_DATA) and on/off state are kept; it disappears from the plugin list after the service restarts.",
   "plugin.album.caption_book_bad": "The auto-caption progress file caption_auto.json is damaged or unreadable. Caption generation stopped without calling the model further. Check or remove that file and try again.",
-  "plugin.album.count_note": "Per-domain counts below cover domain-specific and shared photos. If a persona can also read other personas across domains (e.g. the inner persona reading the outer one), the actual list of shareable photos in a conversation takes precedence."
+  "plugin.album.count_note": "Per-domain counts below cover domain-specific and shared photos. If a persona can also read other personas across domains (e.g. the inner persona reading the outer one), the actual list of shareable photos in a conversation takes precedence.",
+  "plugin.album.caption_write_failed": "Writing photo captions or auto-caption progress to disk failed (disk full or permission denied). The batch stopped and entered backoff without further model calls. Fix disk space or permissions and try again."
 }

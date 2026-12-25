@@ -33,6 +33,10 @@ const (
 var (
 	errCaptionBusy     = errors.New("caption batch already running")
 	errCaptionBookRead = errors.New("caption progress file unreadable")
+	errCaptionWrite    = errors.New("caption state write failed")
+
+	// writeCaptionState 是 caption_auto.json / captions.json 写入的统一入口；声明为 var 供测试注入写失败。
+	writeCaptionState = save
 )
 
 type captionBook struct {
@@ -95,21 +99,24 @@ func (p *Plugin) markCaptionDone(s settings, id, stamp string) {
 	}
 }
 
-func (p *Plugin) saveCaptionProgress(s settings, at time.Time, cursor string) {
+func (p *Plugin) saveCaptionProgress(s settings, at time.Time, cursor string) error {
 	p.storeMu.Lock()
 	defer p.storeMu.Unlock()
 	book, err := loadCaptionBookFile(s.captionState)
 	if err != nil {
 		i18n.Logf(s.lang, "log.album.caption_save", "保存相册自动说明进度失败：%v", err)
-		return
+		return err
 	}
 	book.LastRun = at
 	if cursor != "" {
 		book.Cursor = cursor
 	}
-	if err := save(s.captionState, book); err != nil {
+	if err := writeCaptionState(s.captionState, book); err != nil {
+		err = errors.Join(errCaptionWrite, err)
 		i18n.Logf(s.lang, "log.album.caption_save", "保存相册自动说明进度失败：%v", err)
+		return err
 	}
+	return nil
 }
 
 // 内存退避只放 p.mu 保护的时间，不依赖 caption_auto.json 能否读写。
@@ -199,7 +206,8 @@ func (p *Plugin) RunBackground(ctx context.Context, now time.Time) error {
 		return nil
 	}
 	_, _, err = p.runCaptionBatch(ctx, s, now, captionBatchSize)
-	if err != nil && !errors.Is(err, plugin.ErrTurnNotStarted) && !errors.Is(err, plugin.ErrBudgetExceeded) {
+	if err != nil && !errors.Is(err, plugin.ErrTurnNotStarted) {
+		// 任何批次错误（含进度/说明写盘失败、预算拦截）都压一道内存退避，绝不靠磁盘 LastRun 赌频率。
 		p.setCaptionBackoff(now.Add(captionFailureBackoff))
 	} else if err == nil {
 		p.clearCaptionBackoff()
@@ -303,16 +311,15 @@ func (p *Plugin) saveGeneratedCaption(s settings, ph photo, caption string) (boo
 		captions = make(map[string]string)
 	}
 	captions[ph.ID] = caption
-	if err := save(s.captions, captions); err != nil {
-		// 说明没写成功绝不能标 Done，否则故障恢复后这张再也不会重试。
-		return false, err
-	}
-	if book.Done == nil {
-		book.Done = make(map[string]string)
+	if err := writeCaptionState(s.captions, captions); err != nil {
+		// 说明没写成功绝不能标 Done，错误上交停批并进内存退避。
+		return false, errors.Join(errCaptionWrite, err)
 	}
 	book.Done[ph.ID] = stampKey(ph.stamp)
-	if err := save(s.captionState, book); err != nil {
+	if err := writeCaptionState(s.captionState, book); err != nil {
+		err = errors.Join(errCaptionWrite, err)
 		i18n.Logf(s.lang, "log.album.caption_save", "保存相册自动说明进度失败：%v", err)
+		return true, err
 	}
 	return true, nil
 }
@@ -369,7 +376,9 @@ func (p *Plugin) runCaptionBatch(ctx context.Context, s settings, now time.Time,
 				return okCount, failCount, plugin.ErrTurnNotStarted
 			}
 			if errors.Is(err, plugin.ErrBudgetExceeded) {
-				p.saveCaptionProgress(s, now, ph.ID)
+				if perr := p.saveCaptionProgress(s, now, ph.ID); perr != nil {
+					return okCount, failCount, perr
+				}
 				return okCount, failCount, plugin.ErrBudgetExceeded
 			}
 			if ctx.Err() != nil {
@@ -388,14 +397,8 @@ func (p *Plugin) runCaptionBatch(ctx context.Context, s settings, now time.Time,
 		}
 		saved, saveErr := p.saveGeneratedCaption(s, ph, caption)
 		if saveErr != nil {
-			// 进度文件在批内损坏时立刻停批，不再对后面的照片发模型请求。
-			if errors.Is(saveErr, errCaptionBookRead) {
-				return okCount, failCount, saveErr
-			}
-			i18n.Logf(s.lang, "log.album.caption_save", "保存自动生成的照片说明失败：%v", saveErr)
-			lastTried = ph.ID
-			failCount++
-			continue
+			// 说明或进度写盘失败时立刻停批，不再对后面的照片白调模型；错误交上层退避。
+			return okCount, failCount + 1, saveErr
 		}
 		lastTried = ph.ID
 		if saved {
@@ -403,7 +406,10 @@ func (p *Plugin) runCaptionBatch(ctx context.Context, s settings, now time.Time,
 		}
 	}
 	if ctx.Err() == nil {
-		p.saveCaptionProgress(s, now, lastTried)
+		// LastRun 没落盘时绝不能把本批当成功返回，否则上层会清掉退避并立即重试。
+		if err := p.saveCaptionProgress(s, now, lastTried); err != nil {
+			return okCount, failCount, err
+		}
 	}
 	return okCount, failCount, nil
 }

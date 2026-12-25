@@ -243,24 +243,27 @@ func (p *Plugin) EditState(req plugin.StateEditRequest) error {
 		if captions == nil {
 			captions = make(map[string]string)
 		}
+		var clearBook captionBook
 		if caption == "" {
+			// 清空说明要往进度文件写防补回标记：先用严格读取校验 caption_auto.json，
+			// 损坏时在任何写入之前报错退出，绝不拿空进度覆盖掉别人的清空记录。
+			clearBook, err = loadCaptionBookFile(s.captionState)
+			if err != nil {
+				return s.stateError(req.Lang, err)
+			}
+		}
+		if caption == "" {
+			clearBook.Done[req.Row] = stampKey(target.stamp)
+			// 先落防补回标记再清空说明：即使第二步失败，留下的也是原说明 + 标记，不会丢说明后漏标。
+			if err = writeCaptionState(s.captionState, clearBook); err != nil {
+				return s.stateError(req.Lang, err)
+			}
 			delete(captions, req.Row)
 		} else {
 			captions[req.Row] = caption
 		}
 		if err = save(s.captions, captions); err != nil {
 			return s.stateError(req.Lang, err)
-		}
-		if caption == "" {
-			// 用户明确清空说明是想回到文件名展示，后台不要再自动补回。
-			book, _ := load[captionBook](s.captionState)
-			if book.Done == nil {
-				book.Done = make(map[string]string)
-			}
-			book.Done[req.Row] = stampKey(target.stamp)
-			if err = save(s.captionState, book); err != nil {
-				i18n.Logf(s.lang, "log.album.caption_save", "保存相册自动说明进度失败：%v", err)
-			}
 		}
 	case "remove":
 		if !target.collected || target.collectTag != req.Domain {
