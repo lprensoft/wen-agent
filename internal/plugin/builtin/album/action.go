@@ -148,6 +148,8 @@ func (p *Plugin) captionResult(lang string, okN, failN int, err error) plugin.Ac
 		return plugin.ActionState{Status: plugin.ActionError, Message: i18n.T(lang, "plugin.album.caption_not_started", "服务还没准备好，本次没有开始，请稍后再试。")}
 	case errors.Is(err, errCaptionBookRead):
 		return plugin.ActionState{Status: plugin.ActionError, Message: i18n.T(lang, "plugin.album.caption_book_bad", "自动说明进度文件 caption_auto.json 损坏或无法读取，已停止本次生成（未继续调用模型）。请检查或移除该文件后再试。")}
+	case errors.Is(err, errCaptionWrite):
+		return plugin.ActionState{Status: plugin.ActionError, Message: i18n.T(lang, "plugin.album.caption_write_failed", "照片说明或自动标注进度写入磁盘失败（磁盘已满或权限不足），已停止本批生成并进入退避，未继续调用模型。请处理磁盘或权限后再试。")}
 	case err != nil || okN == 0 && failN > 0:
 		return plugin.ActionState{Status: plugin.ActionError, Message: i18n.Tf(lang, "plugin.album.caption_failed", "没能生成照片说明（已生成 %d 张，%d 张失败）。请确认所选模型支持看图，且服务额度可用。", okN, failN)}
 	}

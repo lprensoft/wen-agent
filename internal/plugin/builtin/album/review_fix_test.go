@@ -142,8 +142,8 @@ func TestAutoCaptionSaveFailureNotMarkedDone(t *testing.T) {
 	put(t, s.root, "save.png", pngData)
 
 	okN, failN, err := env.p.runCaptionBatch(context.Background(), s, env.m.Now(), 5)
-	if err != nil || okN != 0 || failN != 1 {
-		t.Fatalf("failing save batch: ok=%d fail=%d err=%v", okN, failN, err)
+	if err == nil || okN != 0 || failN != 1 {
+		t.Fatalf("failing save batch should abort with error: ok=%d fail=%d err=%v", okN, failN, err)
 	}
 	book, bookErr := env.p.readCaptionBook(s)
 	check(t, bookErr)
