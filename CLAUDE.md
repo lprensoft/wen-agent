@@ -15,6 +15,7 @@
 - `Configurable`（`ConfigFields()`）声明配置项，字段类型为 `int` / `bool` / `string` / `select` / `text`。保存经 `Manager.SetConfig` 校验并重新 `Init`。需要锁外 `Stop` 的插件在 Stop 前移出可调用范围并暂停同一插件的启用与改配置，旧配置保持为生效值；暂停中的插件仍计入依赖方的禁用检查；运行时依赖复核只对仍处于启用状态的插件执行，已停用插件保存配置不受依赖状态阻塞；依赖复核区分配置重载的暂时暂停与真正失效，重载中的依赖不会导致依赖方被强制关闭，重新初始化前仍复核依赖；回滚失败时标记禁用未初始化并只沿本次失败的依赖链强制关闭依赖方（依赖方在 Stop 完成前同样暂停），并发禁用过的插件不会被恢复重启；所有锁外 `Stop` 经统一受保护流程隔离 panic、清理暂停状态并记录诊断。
 - **插件的开关与配置只有一个来源**：`<配置目录>/plugins.state.json`（0600，设置页维护）。config.yaml 不再支持 `plugins:` 段，残留的由 `config.warnLegacyPlugins` 提示一句后忽略。`buildPlugins` 只给状态文件**不存在时**的初值（默认启用，`defaultOffPlugins` 除外）。初值的 `Config` 一律留空，插件自己声明的默认值就是初值。没存过值时生效的是哪一份，由 `Manager.applyCfg` 按进程语言解析（见「国际化约定」）。`defaultOffPlugins` 的四类理由与角色演绎组为何不在表里，见 [插件核心边界与配置](docs/decisions/plugin-core.md)。
 - `NormalizeConfig` 的空串语义按类型区分：数值 / 开关 / 单选的空输入表示「用默认值」；`string` / `text` 的空串是合法取值，否则清空文本框后默认值会长回来。
+- `ConfigField.ActionOnly` 只用于随按钮草稿传给 `StartAction` 的临时表单项（如卸载下拉选中的包名）：`NormalizeConfig` 跳过它（不进输出、不落盘、不参与冷启动校验），终端配置表单也跳过它，界面不计入未保存改动。**不要把「选一个目标再点按钮」的目标做成普通持久化配置**——冷启动时 `NormalizeConfig` 在 `Init` 之前跑，插件里还没加载 `saved`，候选项一旦过期会把整份持久化配置退回默认值。
 - `Categorized`（`Category()`）只影响设置页分节展示。组序与组内顺序仍由注册顺序决定，不为展示而改。
 - **依赖方向同时约束提示词**：插件的提示词只能引用它所依赖的插件的块名。需要划清两个插件的地盘时，把话写在依赖方那一侧，单向即可。
 - 依赖（`Requires`）是硬性的：依赖未满足时拒绝启用（校验在 `Init` **之前**）；被依赖者无法在依赖方仍启用时关闭。`Register` 只登记，依赖未就绪的插件不会当场 `Init`；`Manager.Resolve()` 在**全部 `Register` 之后**统一校验，先强制关闭依赖未满足者（已初始化过的先 `Stop`），再按依赖顺序补 `Init`，并检出依赖环。强制关闭记在 `entry.forcedOff`，不直接改 `enabled`。冲突（`Conflicts`）只告警不阻止。

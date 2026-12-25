@@ -150,6 +150,9 @@ func editPlugin(b backend, st plugin.Status) error {
 
 	binds := make([]*binding, 0, len(st.ConfigFields))
 	for _, f := range st.ConfigFields {
+		if f.ActionOnly {
+			continue // 只供界面按钮取草稿的操作入参，不进持久化配置表单
+		}
 		bd := newBinding(f, st.Config[f.Key])
 		binds = append(binds, bd)
 		fields = append(fields, bd.field())

@@ -2799,7 +2799,7 @@
   "plugin.bundles.err.no_uninstall_name": "Choose a plugin package to uninstall in the dropdown first.",
   "plugin.bundles.err.upload_too_big": "The uploaded archive exceeds the size limit (maximum %d bytes) and was rejected.",
   "plugin.bundles.err.zip_only": "Please upload a plugin bundle file with a .zip extension.",
-  "plugin.bundles.field.uninstall_name.desc": "Pick the package to uninstall first, then click the Uninstall package button below. You can also uninstall with wen plugins uninstall <name>.",
+  "plugin.bundles.field.uninstall_name.desc": "Pick the package to uninstall first, then click the Uninstall package button below (the selection is used only for this action and is not saved). You can also uninstall with wen plugins uninstall <name>.",
   "plugin.bundles.field.uninstall_name.label": "Package to uninstall",
   "plugin.bundles.field.uninstall_name.option.": "Choose a package to uninstall",
   "plugin.bundles.step.uninstalling": "Uninstalling %s …",

@@ -190,11 +190,30 @@ func (p *Plugin) inspect(ctx context.Context, s settings) (string, error) {
 	if err != nil {
 		return "", err
 	}
+	cc, err := p.scanCollected(ctx, s, tags)
+	if err != nil {
+		return "", err
+	}
+	c.issues = append(c.issues, cc.issues...)
+	for _, ph := range cc.photos {
+		if _, err := p.readAny(ctx, s, ph); err != nil {
+			if ctx.Err() != nil {
+				return "", ctx.Err()
+			}
+			reason := s.invalidImage()
+			if errors.Is(err, errTooBig) {
+				reason = i18n.T(s.lang, "plugin.album.too_big", "超过 5 MB")
+			}
+			c.issues = append(c.issues, ph.ID+" · "+reason)
+			continue
+		}
+		c.photos = append(c.photos, ph)
+	}
 	groups := map[string]int{}
 	for _, ph := range c.photos {
 		groups[ph.folder]++
 	}
-	lines := []string{s.root, i18n.Tf(s.lang, "plugin.album.total", "相册：共 %d 张", len(c.photos))}
+	lines := []string{s.root, s.collect, i18n.Tf(s.lang, "plugin.album.total", "相册：共 %d 张", len(c.photos))}
 	now := s.at(ctx)
 	for _, tag := range tags {
 		if err := ctx.Err(); err != nil {
@@ -206,13 +225,19 @@ func (p *Plugin) inspect(ctx context.Context, s settings) (string, error) {
 			lines = append(lines, i18n.Tf(s.lang, "plugin.album.domain_error", "%s：无法读取发送记录。", s.domainLabel(tag)))
 			continue
 		}
-		cooling := 0
+		sc := plugin.Scope{Write: tag, Read: []string{tag}}
+		cooling, total := 0, 0
 		for _, ph := range c.photos {
+			// 手动照片各域共享；收藏照片只有当前域可读时才计入本域的可发与冷却。
+			if ph.collected && !sc.CanRead(ph.collectTag) {
+				continue
+			}
+			total++
 			if sent[ph.ID].cooling(now, s.days) {
 				cooling++
 			}
 		}
-		lines = append(lines, i18n.Tf(s.lang, "plugin.album.count", "%s：可发 %d 张，冷却中 %d 张。", s.domainLabel(tag), len(c.photos)-cooling, cooling))
+		lines = append(lines, i18n.Tf(s.lang, "plugin.album.count", "%s：可发 %d 张，冷却中 %d 张。", s.domainLabel(tag), total-cooling, cooling))
 	}
 	for _, folder := range slices.Sorted(maps.Keys(groups)) {
 		label := folder

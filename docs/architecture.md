@@ -46,7 +46,7 @@ tools/                   构建期生成器：genicon（favicon）、genwinres�
 
 可选接口（不实现则零成本）：
 
-- `Configurable`（`ConfigFields()`）——声明可配置项，设置页据此生成表单并持久化。字段类型有 `int` / `bool` / `string` / `select` / `text`（多行，渲染成 textarea）。
+- `Configurable`（`ConfigFields()`）——声明可配置项，设置页据此生成表单并持久化。字段类型有 `int` / `bool` / `string` / `select` / `text`（多行，渲染成 textarea）。`ActionOnly: true` 的字段只作按钮的操作草稿入参（随 `ActionValues` 传给 `StartAction`），`NormalizeConfig` 跳过它、不落盘、不进未保存脏检查。
 - `CompactObserver`（`OnCompact()`）——在会话历史被摘要替换**之前**收到通知，可借此归档或提炼；返回的注记会追加到摘要末尾，从而只落进该会话的历史。事件广播给所有订阅者（`memory` 与 `session_search` 都订阅了它，各做各的事），返回错误只记日志，不阻断压缩。历史带可见域标签时按标签分组，每组一次事件。
 - `CompactPrompter`（`CompactPrompt()`）——给压缩摘要的生成提示词追加一段要求（`roleplay` 据此要求摘要保住关系状态、情绪走向与未了的话头）。与 `SystemPrompt` 同契约（廉价、无副作用、不调模型），按域压缩时每组各调一次。
 - `ScopeDecider`（`DecideScope()`）与 `TurnPrompter`（`TurnPrompt()`）——见下方「可见域」。

@@ -162,7 +162,9 @@ func (p *Plugin) State(q plugin.StateQuery) []plugin.StateSection {
 					Label:   i18n.T(q.Lang, "plugin.album.reset", "重置已发记录"),
 					Confirm: i18n.T(q.Lang, "plugin.album.confirm", "重置当前人格对这张照片的发送记录？")})
 			}
-			if it.collected {
+			if it.collected && it.collectTag == tag {
+				// 只在照片所属的那个域展示移除：跨域可见的共享收藏若在这里给按钮，
+				// 后端按所属域校验会让按钮一点就报错。
 				row.Edits = append(row.Edits, plugin.StateEdit{Op: "remove", Danger: true,
 					Label:   i18n.T(q.Lang, "plugin.album.remove_collected", "移出相册"),
 					Confirm: i18n.T(q.Lang, "plugin.album.remove_confirm", "把这张收藏的照片移出相册？会删掉相册里存的那份图片，已发出的历史记录保留。")})

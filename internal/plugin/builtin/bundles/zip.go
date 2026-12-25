@@ -72,8 +72,7 @@ func (p *Plugin) StartFileAction(_ context.Context, key string, r io.Reader, fil
 	if shownName == "" {
 		shownName = "upload.zip"
 	}
-	p.finish(seq, plugin.ActionState{Status: plugin.ActionPending,
-		Message: i18n.Tf(lang, "plugin.bundles.step.installing", "正在安装 %s …", shownName)})
+	p.progress(seq, i18n.Tf(lang, "plugin.bundles.step.installing", "正在安装 %s …", shownName))
 	go func() {
 		defer os.RemoveAll(tmpDir)
 		p.runInstall(seq, lang, tmpPath)

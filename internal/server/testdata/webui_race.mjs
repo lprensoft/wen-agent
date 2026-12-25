@@ -24,7 +24,8 @@ const CHUNKS = {
   pluginLoad: slice("async function loadSettingsPlugins() {", "// ---------- 角色状态 ----------"),
   pluginRender: slice("function renderSettingsPlugins(list, seq) {", "function renderSettingsPluginsView() {"),
   pluginOpen: slice("function openPluginConfig(p) {", "// 操作结束后就地更新配置弹窗里那几个按钮的文案。"),
-  pluginClose: slice("function closePluginConfig() {", "// configIsDirty 按 readConfigValues()"),
+  pluginClose: slice("function closePluginConfig() {", "// configPersistedValues 只取会落盘的字段"),
+  pluginDirty: slice("function configPersistedValues() {", "// 用户主动关闭"),
   pluginRequestClose: slice("async function requestClosePluginConfig() {", "// buildConfigField 按字段声明生成一行表单项，并登记其输入元素"),
   pluginSave: slice("function readConfigValues() {", '$("#btn-config-save").addEventListener'),
   sendNow: slice("async function sendMessageNow(targetSession, retry = null) {", "// ---------- 命令菜单"),
@@ -565,7 +566,7 @@ async function makeSessionCtx() {
 }
 
 async function makePluginCtx() {
-  return makeCtx(["pluginLoad", "pluginRender", "pluginOpen", "pluginClose", "pluginRequestClose", "pluginSave"]);
+  return makeCtx(["pluginLoad", "pluginRender", "pluginOpen", "pluginClose", "pluginDirty", "pluginRequestClose", "pluginSave"]);
 }
 
 function pluginObj(name) {

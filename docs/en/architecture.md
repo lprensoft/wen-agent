@@ -57,7 +57,7 @@ Implement the `Plugin` interface from `internal/plugin` (`Name` / `Description` 
 
 The optional interfaces cost nothing if you do not implement them:
 
-- `Configurable` (`ConfigFields()`) — declares config fields, from which the settings page generates a form and which it persists. Field types are `int` / `bool` / `string` / `select` / `text` (multi-line, rendered as a textarea).
+- `Configurable` (`ConfigFields()`) — declares config fields, from which the settings page generates a form and which it persists. Field types are `int` / `bool` / `string` / `select` / `text` (multi-line, rendered as a textarea). Fields with `ActionOnly: true` only carry action draft input (passed to `StartAction` via `ActionValues`): `NormalizeConfig` skips them, they are never persisted, and they do not count as unsaved edits.
 - `CompactObserver` (`OnCompact()`) — notified **before** a session's history is replaced by a summary, which is the moment to archive or distil. The note you return is appended to the summary, so it lands only in that session's history. The event is broadcast to every subscriber (`memory` and `session_search` both take it and do their own thing); returning an error is only logged and never blocks compaction. When the history carries visibility tags it is grouped by tag, one event per group.
 - `CompactPrompter` (`CompactPrompt()`) — adds a requirement to the prompt that generates a compaction summary (`roleplay` uses it to keep the relationship state, emotional direction and unfinished threads). Same contract as `SystemPrompt`: cheap, side-effect free, no model call; called once per visibility-scope group during a scoped compaction.
 - `ScopeDecider` (`DecideScope()`) and `TurnPrompter` (`TurnPrompt()`) — see "Visibility scopes" below.
