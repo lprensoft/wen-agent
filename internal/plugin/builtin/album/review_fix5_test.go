@@ -119,12 +119,12 @@ func TestConcurrentManualFailureNeverFollowedByBackgroundModelCall(t *testing.T)
 		bgBusyErr := recvWithin(t, bgBusyCh, "后台在手动占锁期间返回执行权忙")
 		if !errors.Is(bgBusyErr, errCaptionBusy) {
 			release()
-			<-manualErrCh
+			recvWithin(t, manualErrCh, "异常分支等待手动批次收尾")
 			t.Fatalf("round %d: background while manual holds capBusy want errCaptionBusy, got %v", round, bgBusyErr)
 		}
 		if calls.Load() != 1 {
 			release()
-			<-manualErrCh
+			recvWithin(t, manualErrCh, "异常分支等待手动批次收尾")
 			t.Fatalf("round %d: model called %d times while manual busy", round, calls.Load())
 		}
 
