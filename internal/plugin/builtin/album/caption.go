@@ -85,18 +85,21 @@ func (p *Plugin) readCaptionBook(s settings) (captionBook, error) {
 
 // 以下进度写入辅助只用于成功说明之外的单项标记与批次收尾：读不出原文件时宁可不写，
 // 绝不拿空 book 覆盖掉磁盘上可能还能恢复的进度。
-func (p *Plugin) markCaptionDone(s settings, id, stamp string) {
+func (p *Plugin) markCaptionDone(s settings, id, stamp string) error {
 	p.storeMu.Lock()
 	defer p.storeMu.Unlock()
 	book, err := loadCaptionBookFile(s.captionState)
 	if err != nil {
 		i18n.Logf(s.lang, "log.album.caption_save", "保存相册自动说明进度失败：%v", err)
-		return
+		return err
 	}
 	book.Done[id] = stamp
-	if err := save(s.captionState, book); err != nil {
+	if err := writeCaptionState(s.captionState, book); err != nil {
+		err = errors.Join(errCaptionWrite, err)
 		i18n.Logf(s.lang, "log.album.caption_save", "保存相册自动说明进度失败：%v", err)
+		return err
 	}
+	return nil
 }
 
 func (p *Plugin) saveCaptionProgress(s settings, at time.Time, cursor string) error {
@@ -206,12 +209,6 @@ func (p *Plugin) RunBackground(ctx context.Context, now time.Time) error {
 		return nil
 	}
 	_, _, err = p.runCaptionBatch(ctx, s, now, captionBatchSize)
-	if err != nil && !errors.Is(err, plugin.ErrTurnNotStarted) {
-		// 任何批次错误（含进度/说明写盘失败、预算拦截）都压一道内存退避，绝不靠磁盘 LastRun 赌频率。
-		p.setCaptionBackoff(now.Add(captionFailureBackoff))
-	} else if err == nil {
-		p.clearCaptionBackoff()
-	}
 	return err
 }
 
@@ -325,7 +322,7 @@ func (p *Plugin) saveGeneratedCaption(s settings, ph photo, caption string) (boo
 }
 
 // runCaptionBatch 串行处理最多 limit 张未写说明的照片。同一时刻只允许一批（手动或后台）。
-func (p *Plugin) runCaptionBatch(ctx context.Context, s settings, now time.Time, limit int) (int, int, error) {
+func (p *Plugin) runCaptionBatch(ctx context.Context, s settings, now time.Time, limit int) (okCount, failCount int, runErr error) {
 	p.mu.Lock()
 	if p.capBusy {
 		p.mu.Unlock()
@@ -333,10 +330,25 @@ func (p *Plugin) runCaptionBatch(ctx context.Context, s settings, now time.Time,
 	}
 	p.capBusy = true
 	p.mu.Unlock()
+	// 退避放在手动与后台共用的执行路径里统一维护：手动失败同样压退避，避免提示「已进退避」
+	// 而后台下一秒就照跑；手动成功则顺手清掉退避。errCaptionBusy 在 defer 注册前返回，不误进退避。
 	defer func() {
 		p.mu.Lock()
 		p.capBusy = false
 		p.mu.Unlock()
+		if ctx.Err() != nil {
+			return // 轮次取消或 Stop 不算状态故障，不动退避
+		}
+		switch {
+		case runErr == nil:
+			p.clearCaptionBackoff()
+		case errors.Is(runErr, plugin.ErrTurnNotStarted):
+			// 外部未就绪回滚：不设置也不清除退避，沿用原有重试节拍
+		case errors.Is(runErr, plugin.ErrBudgetExceeded) && !errors.Is(runErr, errCaptionWrite) && !errors.Is(runErr, errCaptionBookRead):
+			// 纯预算到限且 LastRun 已落盘：磁盘已有间隔，不压退避也不清旧退避
+		default:
+			p.setCaptionBackoff(now.Add(captionFailureBackoff))
+		}
 	}()
 
 	all, err := p.allPhotos(ctx, s)
@@ -349,7 +361,6 @@ func (p *Plugin) runCaptionBatch(ctx context.Context, s settings, now time.Time,
 	}
 	candidates := selectCaptionCandidates(all, book, limit)
 
-	okCount, failCount := 0, 0
 	lastTried := ""
 	for _, ph := range candidates {
 		if err := ctx.Err(); err != nil {
@@ -363,7 +374,10 @@ func (p *Plugin) runCaptionBatch(ctx context.Context, s settings, now time.Time,
 			if ctx.Err() != nil {
 				return okCount, failCount, ctx.Err()
 			}
-			p.markCaptionDone(s, ph.ID, stampKey(ph.stamp))
+			if derr := p.markCaptionDone(s, ph.ID, stampKey(ph.stamp)); derr != nil {
+				// 坏图进度没写下去就停批，绝不跳过它继续把后面的照片交给模型。
+				return okCount, failCount + 1, derr
+			}
 			lastTried = ph.ID
 			failCount++
 			continue
@@ -377,7 +391,8 @@ func (p *Plugin) runCaptionBatch(ctx context.Context, s settings, now time.Time,
 			}
 			if errors.Is(err, plugin.ErrBudgetExceeded) {
 				if perr := p.saveCaptionProgress(s, now, ph.ID); perr != nil {
-					return okCount, failCount, perr
+					// BackgroundWorker 约定要求 ErrBudgetExceeded 可 errors.Is 识别，两种错误都要保留。
+					return okCount, failCount, errors.Join(plugin.ErrBudgetExceeded, perr)
 				}
 				return okCount, failCount, plugin.ErrBudgetExceeded
 			}
