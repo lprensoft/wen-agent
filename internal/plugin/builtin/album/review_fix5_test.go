@@ -3,7 +3,9 @@ package album
 import (
 	"context"
 	"errors"
+	"fmt"
 	"path/filepath"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -66,23 +68,30 @@ func TestRunCaptionBatchRechecksBackoffOnAcquire(t *testing.T) {
 }
 
 // 复审问题 1b：用 channel 精确编排顺序，不赌手动/后台谁先抢到执行权：
-// 1) 手动先取得执行权并进入模型回调（阻塞在 releaseModel，必持 capBusy）；
+// 1) 手动先取得执行权并进入模型回调（只阻塞第一次调用，必持 capBusy）；
 // 2) 后台此时进入 RunBackground，必因执行权被占而返回 errCaptionBusy 且不调用模型；
 // 3) 放行手动模型返回并触发写盘失败（断言返回 errCaptionWrite），同一临界区写好退避后释放执行权；
 // 4) 随后再触发后台到期 tick，断言退避已生效且全程只有手动那一次模型调用。
+// 所有等待都有超时兜底、后续意外模型调用直接返回错误，互斥回归时快速报错而不是拖到整体超时。
 func TestConcurrentManualFailureNeverFollowedByBackgroundModelCall(t *testing.T) {
 	for round := 0; round < 20; round++ {
 		var calls atomic.Int32
 		modelEntered := make(chan struct{}, 1)
 		releaseModel := make(chan struct{})
+		var releaseOnce sync.Once
+		release := func() { releaseOnce.Do(func() { close(releaseModel) }) }
+
 		env := setupWithSessionWithClock(t, clock.NewManual(testStart), func(_ context.Context, _ string, _ []llm.ImagePart) (string, error) {
-			calls.Add(1)
-			select {
-			case modelEntered <- struct{}{}:
-			default:
+			if n := calls.Add(1); n > 1 {
+				return "", fmt.Errorf("非预期额外模型调用（第 %d 次）", n)
 			}
-			<-releaseModel
-			return "画面说明", nil
+			modelEntered <- struct{}{}
+			select {
+			case <-releaseModel:
+				return "画面说明", nil
+			case <-time.After(5 * time.Second):
+				return "", errors.New("模型回调等待放行信号超时（5s）")
+			}
 		})
 		p, s := env.p, env.p.settings()
 		put(t, s.root, "a.png", pngData)
@@ -94,6 +103,7 @@ func TestConcurrentManualFailureNeverFollowedByBackgroundModelCall(t *testing.T)
 			}
 			return origWrite(path, data)
 		}
+		defer release()
 
 		now := env.m.Now()
 		manualErrCh := make(chan error, 1)
@@ -103,22 +113,24 @@ func TestConcurrentManualFailureNeverFollowedByBackgroundModelCall(t *testing.T)
 		}()
 
 		// 手动已确认在模型回调里（持有执行权），此时后台进入必然只能撞执行权占用。
-		<-modelEntered
-		bgBusyErr := p.RunBackground(context.Background(), now)
+		recvWithin(t, modelEntered, "手动批次进入模型回调")
+		bgBusyCh := make(chan error, 1)
+		go func() { bgBusyCh <- p.RunBackground(context.Background(), now) }()
+		bgBusyErr := recvWithin(t, bgBusyCh, "后台在手动占锁期间返回执行权忙")
 		if !errors.Is(bgBusyErr, errCaptionBusy) {
-			close(releaseModel)
+			release()
 			<-manualErrCh
 			t.Fatalf("round %d: background while manual holds capBusy want errCaptionBusy, got %v", round, bgBusyErr)
 		}
 		if calls.Load() != 1 {
-			close(releaseModel)
+			release()
 			<-manualErrCh
 			t.Fatalf("round %d: model called %d times while manual busy", round, calls.Load())
 		}
 
 		// 放行手动写盘失败，断言返回的是写失败而非执行权忙，退避已写好。
-		close(releaseModel)
-		manualErr := <-manualErrCh
+		release()
+		manualErr := recvWithin(t, manualErrCh, "手动批次返回写盘错误")
 		writeCaptionState = origWrite
 		if !errors.Is(manualErr, errCaptionWrite) || errors.Is(manualErr, errCaptionBusy) {
 			t.Fatalf("round %d: manual want errCaptionWrite, got %v", round, manualErr)
@@ -135,6 +147,18 @@ func TestConcurrentManualFailureNeverFollowedByBackgroundModelCall(t *testing.T)
 		if calls.Load() != 1 {
 			t.Fatalf("round %d: model called %d times total, want only manual's 1", round, calls.Load())
 		}
+	}
+}
+
+func recvWithin[T any](t *testing.T, ch <-chan T, what string) T {
+	t.Helper()
+	select {
+	case v := <-ch:
+		return v
+	case <-time.After(5 * time.Second):
+		t.Fatalf("等待超时（5s）：%s", what)
+		var zero T
+		return zero
 	}
 }
 
