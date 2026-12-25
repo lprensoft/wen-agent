@@ -9,6 +9,40 @@ updates are not recorded here; they live in the commit history. Each release wri
 all Chinese sections first, then all English sections; earlier releases are Chinese
 only and are not being backfilled.
 
+## [v1.10.0] - 2026-12-26
+
+### 新增
+
+- 设置页新增可选的「模型路由」，可为辅助与摘要、后台轮次指定模型
+- 模型路由槽位默认跟随主模型，切换主模型不改变已指定的槽位
+- 新增默认关闭的相册插件 `album`，支持分享照片与收藏对方发来的图片
+- 相册收藏按人格可见域隔离，照片说明可在角色状态页修改
+- 相册自动生成画面说明默认关闭，开启后照片会发给模型服务
+- 外源插件支持在设置页上传 `.zip` 安装
+- 外源插件支持在设置页卸载，并保留数据目录与开关配置
+
+### 变更
+
+- 删除正在使用中的模型提供商会提示先切换，不能直接删除
+- 模型设置在别处被修改后保存会提示冲突，并重新读取最新配置
+
+---
+
+### Added
+
+- Optional Model routing in Settings lets you pick models for helper and summary calls and for background turns
+- Routing slots follow the primary model by default and keep explicit picks when the primary model changes
+- New `album` plugin, off by default, lets the character share photos and collect pictures you send
+- Collected photos stay isolated by persona scope, and captions can be edited on the Character state page
+- Automatic photo captions are off by default, and enabling them sends photos to the model service
+- External plugin bundles can be installed by uploading a `.zip` in Settings
+- External plugin bundles can be uninstalled in Settings while keeping their data folder and toggle settings
+
+### Changed
+
+- Deleting a provider that is currently in use asks you to switch away from it first
+- Saving model settings that changed elsewhere reports a conflict and reloads the latest configuration
+
 ## [v1.9.0] - 2026-12-21
 
 ### 新增
