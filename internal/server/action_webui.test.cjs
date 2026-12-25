@@ -52,6 +52,8 @@ function makeEnv(confirmAnswer) {
     configActionEls: new Map(),
     configInputs: new Map(),
     configInitial: null,
+    configOpenId: 0,
+    pluginActionRefreshSeq: 0,
     withLang: (u) => u,
     document: {
       activeElement: null,
@@ -174,4 +176,90 @@ test("refreshOpenPluginActions updates select options and preserves valid draft 
   assert.equal(pickSel.value, "");
   assert.deepEqual(otherSel.options.map((o) => o.value), ["", "keep", "fresh"]);
   assert.equal(otherSel.value, "keep");
+});
+
+function pluginListResponse(options) {
+  return {
+    json: async () => [{
+      name: "bundles",
+      actions: [],
+      config_fields: [{ key: "uninstall_name", type: "select", default: "", options }],
+    }],
+  };
+}
+
+test("overlapping refreshes ignore older response arriving late", async () => {
+  const { sandbox } = makeEnv(true);
+  const select = (() => {
+    const sel = {
+      value: "",
+      _opts: [{ value: "", textContent: "Pick" }],
+      get options() { return this._opts; },
+      replaceChildren() { this._opts = []; },
+      appendChild(o) { this._opts.push(o); },
+    };
+    return sel;
+  })();
+  sandbox.configOpenId = 10;
+  sandbox.configPlugin = {
+    name: "bundles", actions: [],
+    config_fields: [{ key: "uninstall_name", type: "select", default: "", options: [] }],
+  };
+  sandbox.configActionEls = new Map();
+  sandbox.configInputs = new Map([["uninstall_name", select]]);
+
+  const resolvers = [];
+  sandbox.fetch = () => new Promise((resolve) => { resolvers.push(resolve); });
+
+  const p1 = sandbox.refreshOpenPluginActions("bundles");
+  const p2 = sandbox.refreshOpenPluginActions("bundles");
+  assert.equal(resolvers.length, 2);
+
+  // 后发的 p2 先回来：应用最新候选 fresh
+  resolvers[1](pluginListResponse([{ value: "", label: "Pick" }, { value: "fresh", label: "fresh" }]));
+  await p2;
+  assert.deepEqual(select.options.map((o) => o.value), ["", "fresh"]);
+
+  // 早发的 p1 晚回来（带着已卸载的 demo）：必须被丢弃，不能覆盖 fresh
+  resolvers[0](pluginListResponse([{ value: "", label: "Pick" }, { value: "demo", label: "demo" }]));
+  await p1;
+  assert.deepEqual(select.options.map((o) => o.value), ["", "fresh"]);
+});
+
+test("in-flight refresh from previous modal instance cannot write into reopened modal", async () => {
+  const makeSel = (opts, val) => ({
+    value: val,
+    _opts: opts.map(([v, l]) => ({ value: v, textContent: l })),
+    get options() { return this._opts; },
+    replaceChildren() { this._opts = []; },
+    appendChild(o) { this._opts.push(o); },
+  });
+  const oldSel = makeSel([["", "Pick"]], "");
+  const { sandbox } = makeEnv(true);
+  sandbox.configOpenId = 10;
+  sandbox.configPlugin = {
+    name: "bundles", actions: [],
+    config_fields: [{ key: "uninstall_name", type: "select", default: "", options: [] }],
+  };
+  sandbox.configActionEls = new Map();
+  sandbox.configInputs = new Map([["uninstall_name", oldSel]]);
+
+  const resolvers = [];
+  sandbox.fetch = () => new Promise((resolve) => { resolvers.push(resolve); });
+  const p1 = sandbox.refreshOpenPluginActions("bundles");
+
+  // 关掉旧弹窗再重开同一个插件：configOpenId 变成 11，表单换成新实例
+  const newSel = makeSel([["", "Pick"], ["reopened", "reopened"]], "reopened");
+  sandbox.configOpenId = 11;
+  sandbox.configPlugin = {
+    name: "bundles", actions: [],
+    config_fields: [{ key: "uninstall_name", type: "select", default: "", options: [{ value: "", label: "Pick" }, { value: "reopened", label: "reopened" }] }],
+  };
+  sandbox.configInputs = new Map([["uninstall_name", newSel]]);
+
+  resolvers[0](pluginListResponse([{ value: "", label: "Pick" }, { value: "demo", label: "demo" }]));
+  await p1;
+  assert.deepEqual(newSel.options.map((o) => o.value), ["", "reopened"]);
+  assert.equal(newSel.value, "reopened");
+  assert.deepEqual(oldSel.options.map((o) => o.value), [""], "旧弹窗输入框也不应被写入");
 });

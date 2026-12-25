@@ -48,11 +48,12 @@ type Plugin struct {
 	inspectDone    chan struct{}
 	cancelInspect  context.CancelFunc
 
-	capLoopCancel context.CancelFunc
-	cancelCapAct  context.CancelFunc
-	capSeq        uint64
-	capBusy       bool
-	capWG         sync.WaitGroup
+	capLoopCancel   context.CancelFunc
+	cancelCapAct    context.CancelFunc
+	capSeq          uint64
+	capBusy         bool
+	capBackoffUntil time.Time // 内存退避截止时刻：进度文件损坏或批次级失败期间压住模型调用
+	capWG           sync.WaitGroup
 }
 
 func New() *Plugin { return &Plugin{} }
@@ -110,6 +111,7 @@ func (p *Plugin) Init(ic plugin.InitContext, cfg map[string]any) error {
 		p.capLoopCancel()
 		p.capLoopCancel = nil
 	}
+	p.capBackoffUntil = time.Time{}
 	p.cfg = settings{
 		generation: p.cfg.generation, active: true,
 		lang: ic.Lang, root: root, now: now, started: now(),
@@ -178,6 +180,7 @@ func (p *Plugin) Stop() {
 		p.capLoopCancel()
 		p.capLoopCancel = nil
 	}
+	p.capBackoffUntil = time.Time{}
 	p.mu.Unlock()
 	p.inspectSeq++
 	if p.cancelInspect != nil {
