@@ -14,7 +14,7 @@
 
 **插件的开关与配置只有一个来源**：`<配置目录>/plugins.state.json`（0600，因为里面含插件配置），由设置页维护。config.yaml **不再**支持 `plugins:` 段——两处都能配的时候，哪一份在生效需要记住一条优先级规则，而界面的改动又不回写配置文件，于是文件里的内容会慢慢变成误导；残留的该段由 `config.warnLegacyPlugins` 提示一句后忽略，不报错。`main.go` 的 `buildPlugins` 只给出「状态文件还不存在时」的初值：默认启用，`defaultOffPlugins` 里的除外。那张表现在列着四类理由，各自成立——**不配置就没法工作**（dual_persona 没触发词、weather 没城市、phone 没订阅源、九个 IM 通道没凭据），默认打开只会让人以为功能坏了；**空目录**（skills 的目录与 bookshelf 的书架是空的）；**出站**（web_search 会把从对话里推出来的查询发给第三方）；**权限过大**（`read_file` 能读任意文件、`exec_command` 能执行任意命令，这两样是「拿它当干活的 Agent」时才要的东西，且能绕过可见域直接读到会话文件与记忆目录，dual_persona 正是为此把它们声明为冲突）。整个角色演绎组**不在**表里：它们从前全在，理由是「依赖默认关闭的 roleplay」，而 roleplay 关着的理由是「没有角色设定就不成其为角色扮演」——那条理由成立，但结论下反了，该做的是给一个默认角色设定，而不是把功能关掉。初值的 `Config` 一律留空，插件自己声明的默认值就是初值，不在注册处重复一遍；**没存过值时生效的是哪一份由 `Manager.applyCfg` 按进程语言解析**，不是插件里的中文常量（见「国际化约定」）。
 
-`NormalizeConfig` 的空串语义按类型区分：数值/开关/单选的空输入表示「用默认值」（界面对清空的 number input 提交的就是空串），而 `string` / `text` 的空串是合法取值——否则用户清空文本框后保存会看到默认值又长回来，字段永远清不掉。
+`NormalizeConfig` 的空串语义按类型区分：数值/开关/单选的空输入表示「用默认值」（界面对清空的 number input 提交的就是空串），而 `string` / `text` 的空串是合法取值——否则用户清空文本框后保存会看到默认值又长回来，字段永远清不掉。`ConfigField.ActionOnly` 字段则被 `NormalizeConfig` 直接跳过：它是界面按钮的操作草稿（随 `ActionValues` 下发），不落盘、不进 `st.Config`、不计入配置弹窗脏检查，终端配置表单也不展示。来历是一次复审事故：外源插件卸载下拉起初是普通 `FieldSelect`，用户保存配置后若目标包已被卸载，冷启动时 `Manager.Register` 在插件 `Init` 之前就调用 `NormalizeConfig`，此时插件实例的 `p.saved` 还是空的，补不上旧候选值，整份持久化配置被判非法退回默认——用户明确关掉的 `auto_check` 被悄悄重新打开，`check_hours` 也丢回 24。「选一个目标再点按钮」的目标因此一律走 `ActionOnly` 或绑定在对应 `ActionDef.Token` 上。
 
 
 

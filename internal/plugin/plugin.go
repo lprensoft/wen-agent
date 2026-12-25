@@ -270,6 +270,10 @@ type ConfigField struct {
 	Min         *int           `json:"min,omitempty"`     // 仅 int 型
 	Max         *int           `json:"max,omitempty"`     // 仅 int 型
 	Options     []ConfigOption `json:"options,omitempty"` // 仅 select 型
+	// ActionOnly 标记这个表单项只作操作入参：界面把草稿值经 WithActionValues 传给 StartAction，
+	// NormalizeConfig 跳过它（不进输出、不落盘、也不因候选过期判整份配置无效）。
+	// 适合「选一个目标再点按钮」这类不需要持久化的下拉；终端配置表单也会跳过它。
+	ActionOnly bool `json:"action_only,omitempty"`
 }
 
 // Configurable 是插件的可选能力：声明可在界面上配置的项。
@@ -290,7 +294,8 @@ func ConfigFieldsOf(p Plugin) []ConfigField {
 }
 
 // NormalizeConfig 按字段声明校验并规整配置：
-// 未声明的键被忽略，缺失的键取默认值，字符串形式的数字/布尔值会被转换。
+// 未声明的键与 ActionOnly 字段被忽略（后者只作操作草稿入参、不落盘），缺失的键取默认值，
+// 字符串形式的数字/布尔值会被转换。
 //
 // 空串的处理按类型区分：数值/开关/单选的空输入表示「用默认值」（界面对清空的
 // number input 提交的就是空串），而文本与多行文本的空串是合法取值——否则用户
@@ -298,6 +303,9 @@ func ConfigFieldsOf(p Plugin) []ConfigField {
 func NormalizeConfig(fields []ConfigField, in map[string]any) (map[string]any, error) {
 	out := make(map[string]any, len(fields))
 	for _, f := range fields {
+		if f.ActionOnly {
+			continue
+		}
 		raw, ok := in[f.Key]
 		switch {
 		case !ok || raw == nil:

@@ -11,7 +11,7 @@ External plugins follow the [Agent Plugins 1.0](https://agent-plugins.org/) stan
 | Setting | Default | What it does |
 |---|---|---|
 | `source` | empty | Bundle directory or `.zip` path on the server machine (used by the Install button) |
-| `uninstall_name` | empty | Installed package name to uninstall (picked in a dropdown for the Uninstall package button; selecting it is just a draft value) |
+| `uninstall_name` | empty | Installed package name to uninstall (`ActionOnly` dropdown: passed only as draft input to the Uninstall package button, never saved to config files or `plugins.state.json`) |
 | `update_name` | empty | The installed bundle name whose update source is being bound or removed |
 | `update_url` | empty | The publisher's HTTPS `update.json` URL |
 | `update_key` | empty | The publisher's Base64-encoded Ed25519 public key |
@@ -23,6 +23,8 @@ Six actions: **Install**, **Upload ZIP to install**, **Uninstall package**, **Sh
 - **Install from a path**: put a **directory or `.zip` path on the machine running the server** in `source` and click **Install**. Directories let you point straight at a source folder without zipping it first.
 - **Upload from the browser**: click **Upload ZIP to install** to pick a `.zip` file on the device you are browsing from. For remote deployments, Docker containers or a phone browser you no longer have to copy the bundle onto the server disk first. The upload must have a `.zip` name and be at most 64 MiB. The server saves it to a temporary directory before the upload request returns (the request stream closes afterwards), then runs the exact same installation validation, unpacking and MCP handshake as a local path. The temporary upload directory is deleted when it finishes. Limits on unpacked bytes (64 MiB), file count (5000), path escapes and symlinks are described under **Security** below.
 - **Uninstall in the UI**: pick the package in **Package to uninstall** on the `bundles` card, click **Uninstall package** and confirm. This deletes the package folder, cached tool lists and staged pending updates, and removes its update-source binding. **Its `PLUGIN_DATA` directory and its entries in `plugins.state.json` are kept**, so reinstalling it reuses both. It disappears from the plugin list only after a service restart; until then its registered `ext_*` card stays in this process and calling its MCP tools fails because the folder is gone. The command line `wen plugins uninstall <name>` performs the same removal with the same notes.
+
+The uninstall dropdown (and package-related button descriptions) refreshes in place in the open form after an install or uninstall finishes: removed packages disappear from the options, while unsaved selections in other dropdowns are left alone. The uninstall dropdown is never persisted, so uninstalled names are never left behind in `plugins.state.json` to interfere with config loading on restart, and clicking Save does not store this selection either.
 
 This plugin gives the model nothing: no prompt fragments, no tools.
 

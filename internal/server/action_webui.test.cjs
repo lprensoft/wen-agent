@@ -1,5 +1,5 @@
 // node --test internal/server/action_webui.test.cjs
-// 只加载插件操作相关函数，验证确认弹窗与文件上传分支。
+// 只加载插件操作相关函数，验证确认弹窗、文件上传与下拉刷新分支。
 const { test } = require("node:test");
 const assert = require("node:assert/strict");
 const { readFileSync } = require("node:fs");
@@ -7,11 +7,21 @@ const { join } = require("node:path");
 const vm = require("node:vm");
 
 const source = readFileSync(join(__dirname, "webui", "app.js"), "utf8").replaceAll("\r", "");
-const functions = ["pickActionFile", "renderActionState", "startPluginAction"]
+const functions = [
+  "pickActionFile",
+  "renderActionState",
+  "startPluginAction",
+  "refreshOpenPluginActions",
+  "readConfigValues",
+  "configPersistedValues",
+  "configIsDirty",
+]
   .map((name) => {
-    const start = source.indexOf("function " + name + "(");
+    const normalIdx = source.indexOf("\nfunction " + name + "(");
+    const asyncIdx = source.indexOf("\nasync function " + name + "(");
+    const start = normalIdx !== -1 ? normalIdx : asyncIdx;
     assert.notEqual(start, -1, name);
-    return source.slice(source.lastIndexOf("\n", start) + 1, source.indexOf("\n}", start) + 2);
+    return source.slice(start + 1, source.indexOf("\n}", start) + 2);
   })
   .join("\n");
 
@@ -28,6 +38,7 @@ function makeEnv(confirmAnswer) {
     FormData,
     encodeURIComponent,
     JSON,
+    Array,
     t: (key) => key,
     askConfirm: async () => { calls.confirm++; return confirmAnswer; },
     actionTitleEl: el(),
@@ -37,8 +48,15 @@ function makeEnv(confirmAnswer) {
     pushModalFocus() {},
     renderMarkdown() {},
     loadSettingsPlugins() {},
-    refreshOpenPluginActions() {},
-    document: { activeElement: null },
+    configPlugin: null,
+    configActionEls: new Map(),
+    configInputs: new Map(),
+    configInitial: null,
+    withLang: (u) => u,
+    document: {
+      activeElement: null,
+      createElement: () => ({ value: "", textContent: "" }),
+    },
     fetch: async (url, opts) => {
       calls.fetch.push({ url, opts });
       if (opts && opts.method === "POST") {
@@ -92,4 +110,68 @@ test("plain action still posts JSON with config and token", async () => {
   assert.equal(post.opts.headers["Content-Type"], "application/json");
   assert.deepEqual(JSON.parse(post.opts.body), { config: { uninstall_name: "demo" }, token: "tk2" });
   await flush();
+});
+
+test("ActionOnly fields do not mark config modal dirty", () => {
+  const inputs = new Map();
+  const uninstallEl = { value: "" };
+  const realEl = { value: "33" };
+  inputs.set("uninstall_name", uninstallEl);
+  inputs.set("check_hours", realEl);
+  const { sandbox } = makeEnv(true);
+  sandbox.configPlugin = { config_fields: [
+    { key: "uninstall_name", type: "select", action_only: true },
+    { key: "check_hours", type: "int" },
+  ] };
+  sandbox.configInputs = inputs;
+  sandbox.configInitial = JSON.stringify(sandbox.configPersistedValues());
+  uninstallEl.value = "some-pack";
+  assert.equal(sandbox.configIsDirty(), false, "picking uninstall target must not dirty config");
+  realEl.value = "24";
+  assert.equal(sandbox.configIsDirty(), true, "changing real field must dirty config");
+});
+
+test("refreshOpenPluginActions updates select options and preserves valid draft value", async () => {
+  const makeSelect = (pairs, cur) => ({
+    value: cur,
+    _opts: pairs.map(([v, l]) => ({ value: v, textContent: l })),
+    get options() { return this._opts; },
+    replaceChildren() { this._opts = []; },
+    appendChild(o) { this._opts.push(o); },
+  });
+  const pickSel = makeSelect([["", "Pick"], ["gone", "gone"]], "gone");
+  const otherSel = makeSelect([["", "All"], ["keep", "keep"], ["old", "old"]], "keep");
+
+  const { sandbox } = makeEnv(true);
+  sandbox.configPlugin = {
+    name: "bundles",
+    actions: [],
+    config_fields: [
+      { key: "uninstall_name", type: "select", default: "", options: [] },
+      { key: "mode", type: "select", default: "", options: [] },
+    ],
+  };
+  sandbox.configActionEls = new Map();
+  sandbox.configInputs = new Map([["uninstall_name", pickSel], ["mode", otherSel]]);
+
+  const realFetch = sandbox.fetch;
+  sandbox.fetch = async (url, opts) => {
+    if (String(url).endsWith("/api/plugins")) {
+      return { json: async () => [{
+        name: "bundles",
+        actions: [],
+        config_fields: [
+          { key: "uninstall_name", type: "select", default: "", options: [{ value: "", label: "Pick" }, { value: "new", label: "new" }] },
+          { key: "mode", type: "select", default: "", options: [{ value: "", label: "All" }, { value: "keep", label: "keep" }, { value: "fresh", label: "fresh" }] },
+        ],
+      }] };
+    }
+    return realFetch(url, opts);
+  };
+
+  await sandbox.refreshOpenPluginActions("bundles");
+  assert.deepEqual(pickSel.options.map((o) => o.value), ["", "new"]);
+  assert.equal(pickSel.value, "");
+  assert.deepEqual(otherSel.options.map((o) => o.value), ["", "keep", "fresh"]);
+  assert.equal(otherSel.value, "keep");
 });

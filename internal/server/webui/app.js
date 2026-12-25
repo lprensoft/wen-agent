@@ -6185,7 +6185,7 @@ let configPlugin = null; // 当前编辑的插件状态
 let configOpenSeq = 0; // 配置弹窗打开序号
 let configOpenId = 0; // 当前弹窗实例；0 表示未打开。旧保存响应只有匹配它才允许动弹窗
 const configSavingPlugins = new Set(); // 正在保存配置的插件名：同插件完成后才允许重新打开编辑
-let configInitial = null; // 打开弹窗时的表单值快照（readConfigValues 的 JSON）
+let configInitial = null; // 打开弹窗时的落盘字段值快照（configPersistedValues 的 JSON）
 let configClosePending = false; // 未保存确认进行中：避免连点重复弹确认
 let configInputs = new Map(); // 配置项 key -> 输入元素
 // 操作 key -> {btn, desc, action}：操作结束后就地更新文案用。action 是这个按钮此刻对应的
@@ -6251,7 +6251,7 @@ function openPluginConfig(p) {
   configSaveBtn.disabled = false; // 新弹窗不继承旧请求留下的禁用状态
   $("#btn-config-reset").classList.toggle("hidden", !hasFields);
   configClosePending = false;
-  configInitial = JSON.stringify(readConfigValues()); // 初始快照：关闭前判断有无未保存改动
+  configInitial = JSON.stringify(configPersistedValues()); // 初始快照：关闭前判断有无未保存改动
   configModal.classList.remove("hidden");
   const first = configFormEl.querySelector("input, select, textarea");
   pushModalFocus(configModal, first || undefined, () => pluginCardFocusTarget(p.name));
@@ -6281,6 +6281,32 @@ async function refreshOpenPluginActions(name) {
       els.desc.textContent = a.description || "";
       els.desc.classList.toggle("hidden", !a.description);
     }
+    // 操作可能改变了下拉候选（如卸载后已装列表变了）：只刷新选项有变化的 select，
+    // 当前选中的值还在新候选里就原样保留，不动其它下拉里的未保存草稿。
+    for (const f of fresh.config_fields || []) {
+      if (f.type !== "select") continue;
+      const input = configInputs.get(f.key);
+      if (!input || typeof input.replaceChildren !== "function") continue;
+      const opts = f.options || [];
+      const prev = input.value;
+      const currentOpts = Array.from(input.options || [], (o) => [o.value, o.textContent]);
+      const nextOpts = opts.map((o) => [o.value, o.label || o.value]);
+      const cf = (configPlugin.config_fields || []).find((x) => x.key === f.key);
+      if (cf) cf.options = opts;
+      if (JSON.stringify(currentOpts) === JSON.stringify(nextOpts)) continue;
+      input.replaceChildren();
+      for (const o of opts) {
+        const opt = document.createElement("option");
+        opt.value = o.value;
+        opt.textContent = o.label || o.value;
+        input.appendChild(opt);
+      }
+      if (opts.some((o) => o.value === prev)) {
+        input.value = prev;
+      } else {
+        input.value = f.default === undefined || f.default === null ? "" : String(f.default);
+      }
+    }
   } catch (e) {
     // 拿不到就维持原样：文案与凭据仍是同一份，按下去要么正是看到的那个，要么插件
     // 认出凭据过期、请用户刷新——不会对一个没看到的东西动手
@@ -6298,9 +6324,20 @@ function closePluginConfig() {
 
 // configIsDirty 按 readConfigValues() 的取值比较表单与打开时的快照：
 // 布尔/数字/文本沿用保存时的同一份归一规则，不另造一套比较语义。
+// configPersistedValues 只取会落盘的字段：action_only 只是按钮的操作草稿，
+// 选一下目标不该让弹窗变成「有未保存改动」。
+function configPersistedValues() {
+  const all = readConfigValues();
+  const out = {};
+  for (const f of (configPlugin && configPlugin.config_fields) || []) {
+    if (!f.action_only) out[f.key] = all[f.key];
+  }
+  return out;
+}
+
 function configIsDirty() {
   if (!configPlugin || configInitial === null) return false;
-  return JSON.stringify(readConfigValues()) !== configInitial;
+  return JSON.stringify(configPersistedValues()) !== configInitial;
 }
 
 // 用户主动关闭（取消 / 右上角 / 点遮罩 / Esc）时若有未保存改动先确认；

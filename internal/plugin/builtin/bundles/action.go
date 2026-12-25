@@ -269,6 +269,15 @@ func (p *Plugin) begin(st plugin.ActionState) (uint64, error) {
 	return p.actSeq, nil
 }
 
+// progress 只更新进行中的进度文案，不释放互斥与序号。只有操作真正收尾才调 finish。
+func (p *Plugin) progress(seq uint64, message string) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.actSeq == seq && p.actRunning {
+		p.actState = plugin.ActionState{Status: plugin.ActionPending, Message: message}
+	}
+}
+
 func (p *Plugin) finish(seq uint64, st plugin.ActionState) {
 	p.mu.Lock()
 	defer p.mu.Unlock()

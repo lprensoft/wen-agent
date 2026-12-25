@@ -230,24 +230,27 @@ func TestUninstallAction(t *testing.T) {
 		t.Fatalf("PLUGIN_DATA marker lost: %v", err)
 	}
 
-	// 已保存值对应的包后来不在了：候选项以 Unavailable 保留，NormalizeConfig 仍可通过。
+	// uninstall_name 是只作操作入参的临时下拉（ActionOnly）：不在候选里的包不保留，
+	// 但也不参与 NormalizeConfig 输出与持久化校验。
 	fields := p.ConfigFields()
-	keptUnavailable := false
 	for _, f := range fields {
-		if f.Key != "uninstall_name" {
-			continue
-		}
-		for _, o := range f.Options {
-			if o.Value == name && o.Unavailable {
-				keptUnavailable = true
+		if f.Key == "uninstall_name" {
+			if !f.ActionOnly {
+				t.Fatal("uninstall_name must be ActionOnly so it is never persisted")
+			}
+			for _, o := range f.Options {
+				if o.Value == name {
+					t.Fatal("uninstalled package still listed in current options")
+				}
 			}
 		}
 	}
-	if !keptUnavailable {
-		t.Fatal("stale saved uninstall_name not kept as Unavailable option")
+	cfgOut, err := plugin.NormalizeConfig(fields, map[string]any{"uninstall_name": name})
+	if err != nil {
+		t.Fatalf("NormalizeConfig rejected ActionOnly field value: %v", err)
 	}
-	if _, err := plugin.NormalizeConfig(fields, map[string]any{"uninstall_name": name}); err != nil {
-		t.Fatalf("NormalizeConfig rejected stale option: %v", err)
+	if _, ok := cfgOut["uninstall_name"]; ok {
+		t.Fatalf("ActionOnly uninstall_name leaked into normalized config: %+v", cfgOut)
 	}
 
 	// 对不存在的包再次卸载：后台 Remove 报错并进入 ActionError。

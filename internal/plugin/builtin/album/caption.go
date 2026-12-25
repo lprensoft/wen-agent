@@ -3,6 +3,9 @@ package album
 import (
 	"context"
 	"errors"
+	"os"
+	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -27,8 +30,11 @@ const (
 var errCaptionBusy = errors.New("caption batch already running")
 
 type captionBook struct {
-	LastRun time.Time         `json:"last_run"`
-	Done    map[string]string `json:"done"` // id -> 已生成或已明确跳过/清空的文件戳，防清空说明后又被自动补回
+	LastRun time.Time `json:"last_run"`
+	// Cursor 是上一批处理到的最后一个候选 ID：下一批从它之后继续，绕回开头。
+	// 没有它时前几张照片若持续失败（如格式刁钻模型读不懂），按文件名排序会永远反复请求同几张。
+	Cursor string            `json:"cursor,omitempty"`
+	Done   map[string]string `json:"done"` // id -> 已生成或用户已明确清空（或坏图跳过）的文件戳
 }
 
 func stampKey(st fileStamp) string {
@@ -48,7 +54,11 @@ func (p *Plugin) readCaptionBook(s settings) captionBook {
 func (p *Plugin) markCaptionDone(s settings, id, stamp string) {
 	p.storeMu.Lock()
 	defer p.storeMu.Unlock()
-	book, _ := load[captionBook](s.captionState)
+	book, err := load[captionBook](s.captionState)
+	if err != nil {
+		i18n.Logf(s.lang, "log.album.caption_save", "保存相册自动说明进度失败：%v", err)
+		return
+	}
 	if book.Done == nil {
 		book.Done = make(map[string]string)
 	}
@@ -58,11 +68,18 @@ func (p *Plugin) markCaptionDone(s settings, id, stamp string) {
 	}
 }
 
-func (p *Plugin) saveCaptionLastRun(s settings, at time.Time) {
+func (p *Plugin) saveCaptionProgress(s settings, at time.Time, cursor string) {
 	p.storeMu.Lock()
 	defer p.storeMu.Unlock()
-	book, _ := load[captionBook](s.captionState)
+	book, err := load[captionBook](s.captionState)
+	if err != nil {
+		i18n.Logf(s.lang, "log.album.caption_save", "保存相册自动说明进度失败：%v", err)
+		return
+	}
 	book.LastRun = at
+	if cursor != "" {
+		book.Cursor = cursor
+	}
 	if err := save(s.captionState, book); err != nil {
 		i18n.Logf(s.lang, "log.album.caption_save", "保存相册自动说明进度失败：%v", err)
 	}
@@ -153,8 +170,81 @@ func (p *Plugin) captionLoop(ctx context.Context, s settings) {
 	}
 }
 
+// selectCaptionCandidates 按 ID 稳定排序后从上次游标之后轮转取最多 limit 张。
+func selectCaptionCandidates(all []photo, book captionBook, limit int) []photo {
+	candidates := make([]photo, 0, len(all))
+	for _, ph := range all {
+		if !ph.hasCaption && book.Done[ph.ID] != stampKey(ph.stamp) {
+			candidates = append(candidates, ph)
+		}
+	}
+	slices.SortFunc(candidates, func(a, b photo) int { return strings.Compare(a.ID, b.ID) })
+	if book.Cursor != "" && len(candidates) > 0 {
+		start := len(candidates)
+		for i, ph := range candidates {
+			if ph.ID > book.Cursor {
+				start = i
+				break
+			}
+		}
+		if start > 0 {
+			rotated := make([]photo, 0, len(candidates))
+			rotated = append(rotated, candidates[start:]...)
+			rotated = append(rotated, candidates[:start]...)
+			candidates = rotated
+		}
+	}
+	if len(candidates) > limit {
+		candidates = candidates[:limit]
+	}
+	return candidates
+}
+
+// saveGeneratedCaption 在 storeMu 内重新核对文件版本、清空标记与现有说明后才落盘，
+// 防止模型生成期间用户清空或替换同名文件时把旧说明写进去。只有说明成功落盘才写 Done。
+// 返回 saved 表示这一张写入了新说明；skip（无 error）表示核对条件不再满足，未覆盖也未报错。
+func (p *Plugin) saveGeneratedCaption(s settings, ph photo, caption string) (bool, error) {
+	p.storeMu.Lock()
+	defer p.storeMu.Unlock()
+
+	if _, err := resolve(ph.dir, ph.rel); err != nil {
+		return false, nil
+	}
+	info, err := os.Stat(filepath.Join(ph.dir, ph.rel))
+	if err != nil || info.IsDir() || info.Size() != ph.stamp.size || !info.ModTime().Equal(ph.stamp.modified) {
+		return false, nil
+	}
+	captions, err := load[map[string]string](s.captions)
+	if err != nil {
+		return false, err
+	}
+	book, err := load[captionBook](s.captionState)
+	if err != nil {
+		// 进度文件读坏时不覆盖重建（重建会丢掉别人刚写入的清空标记），本张按失败处理稍后重试。
+		return false, err
+	}
+	if strings.TrimSpace(captions[ph.ID]) != "" || book.Done[ph.ID] == stampKey(ph.stamp) {
+		return false, nil
+	}
+	if captions == nil {
+		captions = make(map[string]string)
+	}
+	captions[ph.ID] = caption
+	if err := save(s.captions, captions); err != nil {
+		// 说明没写成功绝不能标 Done，否则故障恢复后这张再也不会重试。
+		return false, err
+	}
+	if book.Done == nil {
+		book.Done = make(map[string]string)
+	}
+	book.Done[ph.ID] = stampKey(ph.stamp)
+	if err := save(s.captionState, book); err != nil {
+		i18n.Logf(s.lang, "log.album.caption_save", "保存相册自动说明进度失败：%v", err)
+	}
+	return true, nil
+}
+
 // runCaptionBatch 串行处理最多 limit 张未写说明的照片。同一时刻只允许一批（手动或后台）。
-// 每张照片落盘前重新核对说明仍为空与文件戳未变，不覆盖用户刚写好的说明。
 func (p *Plugin) runCaptionBatch(ctx context.Context, s settings, now time.Time, limit int) (int, int, error) {
 	p.mu.Lock()
 	if p.capBusy {
@@ -174,17 +264,10 @@ func (p *Plugin) runCaptionBatch(ctx context.Context, s settings, now time.Time,
 		return 0, 0, err
 	}
 	book := p.readCaptionBook(s)
-	candidates := make([]photo, 0, len(all))
-	for _, ph := range all {
-		if !ph.hasCaption && book.Done[ph.ID] != stampKey(ph.stamp) {
-			candidates = append(candidates, ph)
-		}
-	}
-	if len(candidates) > limit {
-		candidates = candidates[:limit]
-	}
+	candidates := selectCaptionCandidates(all, book, limit)
 
 	okCount, failCount := 0, 0
+	lastTried := ""
 	for _, ph := range candidates {
 		if err := ctx.Err(); err != nil {
 			return okCount, failCount, err
@@ -197,8 +280,8 @@ func (p *Plugin) runCaptionBatch(ctx context.Context, s settings, now time.Time,
 			if ctx.Err() != nil {
 				return okCount, failCount, ctx.Err()
 			}
-			// 坏图记录文件戳，换图之前不再反复读。
 			p.markCaptionDone(s, ph.ID, stampKey(ph.stamp))
+			lastTried = ph.ID
 			failCount++
 			continue
 		}
@@ -210,51 +293,37 @@ func (p *Plugin) runCaptionBatch(ctx context.Context, s settings, now time.Time,
 				return okCount, failCount, plugin.ErrTurnNotStarted
 			}
 			if errors.Is(err, plugin.ErrBudgetExceeded) {
-				p.saveCaptionLastRun(s, now)
+				p.saveCaptionProgress(s, now, ph.ID)
 				return okCount, failCount, plugin.ErrBudgetExceeded
 			}
 			if ctx.Err() != nil {
 				return okCount, failCount, ctx.Err()
 			}
 			i18n.Logf(s.lang, "log.album.caption", "生成照片说明失败：%v", err)
+			lastTried = ph.ID
 			failCount++
 			continue
 		}
 		caption := cleanCaption(out, maxCaptionRunes)
 		if caption == "" {
+			lastTried = ph.ID
 			failCount++
 			continue
 		}
-
-		p.storeMu.Lock()
-		captions, loadErr := load[map[string]string](s.captions)
-		if loadErr == nil {
-			if captions == nil {
-				captions = make(map[string]string)
-			}
-			if strings.TrimSpace(captions[ph.ID]) == "" {
-				captions[ph.ID] = caption
-				loadErr = save(s.captions, captions)
-			}
-		}
-		bookNow, bookErr := load[captionBook](s.captionState)
-		if bookErr == nil {
-			if bookNow.Done == nil {
-				bookNow.Done = make(map[string]string)
-			}
-			bookNow.Done[ph.ID] = stampKey(ph.stamp)
-			bookErr = save(s.captionState, bookNow)
-		}
-		p.storeMu.Unlock()
-		if loadErr != nil {
-			i18n.Logf(s.lang, "log.album.caption_save", "保存自动生成的照片说明失败：%v", loadErr)
+		saved, saveErr := p.saveGeneratedCaption(s, ph, caption)
+		if saveErr != nil {
+			i18n.Logf(s.lang, "log.album.caption_save", "保存自动生成的照片说明失败：%v", saveErr)
+			lastTried = ph.ID
 			failCount++
 			continue
 		}
-		okCount++
+		lastTried = ph.ID
+		if saved {
+			okCount++
+		}
 	}
 	if ctx.Err() == nil {
-		p.saveCaptionLastRun(s, now)
+		p.saveCaptionProgress(s, now, lastTried)
 	}
 	return okCount, failCount, nil
 }
