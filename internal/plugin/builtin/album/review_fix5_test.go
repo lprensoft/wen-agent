@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"path/filepath"
-	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -66,25 +65,29 @@ func TestRunCaptionBatchRechecksBackoffOnAcquire(t *testing.T) {
 	}
 }
 
-// 复审问题 1b：手动失败释放执行权与后台获取执行权并发交错，手动收尾完成后不再有后台调用模型。
+// 复审问题 1b：用 channel 精确编排顺序，不赌手动/后台谁先抢到执行权：
+// 1) 手动先取得执行权并进入模型回调（阻塞在 releaseModel，必持 capBusy）；
+// 2) 后台此时进入 RunBackground，必因执行权被占而返回 errCaptionBusy 且不调用模型；
+// 3) 放行手动模型返回并触发写盘失败（断言返回 errCaptionWrite），同一临界区写好退避后释放执行权；
+// 4) 随后再触发后台到期 tick，断言退避已生效且全程只有手动那一次模型调用。
 func TestConcurrentManualFailureNeverFollowedByBackgroundModelCall(t *testing.T) {
-	origWrite := writeCaptionState
-	t.Cleanup(func() { writeCaptionState = origWrite })
-
-	for round := 0; round < 100; round++ {
-		var callsAfterManual atomic.Int32
-		var manualFinished atomic.Bool
-
-		m := clock.NewManual(testStart)
-		env := setupWithSessionWithClock(t, m, func(_ context.Context, _ string, _ []llm.ImagePart) (string, error) {
-			if manualFinished.Load() {
-				callsAfterManual.Add(1)
+	for round := 0; round < 20; round++ {
+		var calls atomic.Int32
+		modelEntered := make(chan struct{}, 1)
+		releaseModel := make(chan struct{})
+		env := setupWithSessionWithClock(t, clock.NewManual(testStart), func(_ context.Context, _ string, _ []llm.ImagePart) (string, error) {
+			calls.Add(1)
+			select {
+			case modelEntered <- struct{}{}:
+			default:
 			}
+			<-releaseModel
 			return "画面说明", nil
 		})
 		p, s := env.p, env.p.settings()
 		put(t, s.root, "a.png", pngData)
 		check(t, save(s.captionState, captionBook{Done: map[string]string{}}))
+		origWrite := writeCaptionState
 		writeCaptionState = func(path string, data any) error {
 			if path == s.captions || path == s.captionState {
 				return errors.New("disk read-only")
@@ -92,25 +95,45 @@ func TestConcurrentManualFailureNeverFollowedByBackgroundModelCall(t *testing.T)
 			return origWrite(path, data)
 		}
 
-		now := m.Now()
-		start := make(chan struct{})
-		var wg sync.WaitGroup
-		wg.Add(2)
+		now := env.m.Now()
+		manualErrCh := make(chan error, 1)
 		go func() {
-			defer wg.Done()
-			<-start
-			_, _, _ = p.runCaptionBatch(context.Background(), s, now, 5, false)
-			manualFinished.Store(true)
+			_, _, err := p.runCaptionBatch(context.Background(), s, now, 5, false)
+			manualErrCh <- err
 		}()
-		go func() {
-			defer wg.Done()
-			<-start
-			_ = p.RunBackground(context.Background(), now)
-		}()
-		close(start)
-		wg.Wait()
-		if callsAfterManual.Load() != 0 {
-			t.Fatalf("round %d: %d background model call(s) happened after manual failure finished", round, callsAfterManual.Load())
+
+		// 手动已确认在模型回调里（持有执行权），此时后台进入必然只能撞执行权占用。
+		<-modelEntered
+		bgBusyErr := p.RunBackground(context.Background(), now)
+		if !errors.Is(bgBusyErr, errCaptionBusy) {
+			close(releaseModel)
+			<-manualErrCh
+			t.Fatalf("round %d: background while manual holds capBusy want errCaptionBusy, got %v", round, bgBusyErr)
+		}
+		if calls.Load() != 1 {
+			close(releaseModel)
+			<-manualErrCh
+			t.Fatalf("round %d: model called %d times while manual busy", round, calls.Load())
+		}
+
+		// 放行手动写盘失败，断言返回的是写失败而非执行权忙，退避已写好。
+		close(releaseModel)
+		manualErr := <-manualErrCh
+		writeCaptionState = origWrite
+		if !errors.Is(manualErr, errCaptionWrite) || errors.Is(manualErr, errCaptionBusy) {
+			t.Fatalf("round %d: manual want errCaptionWrite, got %v", round, manualErr)
+		}
+
+		// 手动失败后 1 秒后台再 tick：必须处于退避期且不再调用模型。
+		after := now.Add(time.Second)
+		if _, active := p.captionBackoffActive(after); !active {
+			t.Fatalf("round %d: manual write failure did not arm backoff", round)
+		}
+		if err := p.RunBackground(context.Background(), after); err != nil {
+			t.Fatalf("round %d: background in backoff returned err: %v", round, err)
+		}
+		if calls.Load() != 1 {
+			t.Fatalf("round %d: model called %d times total, want only manual's 1", round, calls.Load())
 		}
 	}
 }
