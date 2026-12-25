@@ -13,6 +13,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"wen/internal/clock"
 	"wen/internal/i18n"
 	"wen/internal/llm"
 	"wen/internal/plugin"
@@ -31,9 +32,10 @@ const (
 )
 
 var (
-	errCaptionBusy     = errors.New("caption batch already running")
-	errCaptionBookRead = errors.New("caption progress file unreadable")
-	errCaptionWrite    = errors.New("caption state write failed")
+	errCaptionBusy        = errors.New("caption batch already running")
+	errCaptionBackoffSkip = errors.New("caption batch skipped by backoff")
+	errCaptionBookRead    = errors.New("caption progress file unreadable")
+	errCaptionWrite       = errors.New("caption state write failed")
 
 	// writeCaptionState 是 caption_auto.json / captions.json 写入的统一入口；声明为 var 供测试注入写失败。
 	writeCaptionState = save
@@ -138,10 +140,14 @@ func (p *Plugin) setCaptionBackoff(until time.Time) {
 	p.mu.Unlock()
 }
 
-func (p *Plugin) clearCaptionBackoff() {
-	p.mu.Lock()
-	p.capBackoffUntil = time.Time{}
-	p.mu.Unlock()
+// failureBackoffUntil 从失败发生的当前虚拟/真实时刻起算退避；now（批次逻辑时刻）更靠后时取 now，
+// 兼容调度显式传 now 与虚拟时钟在模型调用期间推进两种场景。
+func (p *Plugin) failureBackoffUntil(ctx context.Context, s settings, now time.Time) time.Time {
+	failedAt := clock.NowOr(ctx, s.now)
+	if now.After(failedAt) {
+		failedAt = now
+	}
+	return failedAt.Add(captionFailureBackoff)
 }
 
 func cleanCaption(out string, maxRunes int) string {
@@ -202,13 +208,16 @@ func (p *Plugin) RunBackground(ctx context.Context, now time.Time) error {
 	}
 	book, err := p.readCaptionBook(s)
 	if err != nil {
-		p.setCaptionBackoff(now.Add(captionFailureBackoff))
+		p.setCaptionBackoff(p.failureBackoffUntil(ctx, s, now))
 		return err
 	}
 	if !book.LastRun.IsZero() && now.Before(book.LastRun.Add(captionInterval)) {
 		return nil
 	}
-	_, _, err = p.runCaptionBatch(ctx, s, now, captionBatchSize)
+	_, _, err = p.runCaptionBatch(ctx, s, now, captionBatchSize, true)
+	if errors.Is(err, errCaptionBackoffSkip) {
+		return nil
+	}
 	return err
 }
 
@@ -322,33 +331,37 @@ func (p *Plugin) saveGeneratedCaption(s settings, ph photo, caption string) (boo
 }
 
 // runCaptionBatch 串行处理最多 limit 张未写说明的照片。同一时刻只允许一批（手动或后台）。
-func (p *Plugin) runCaptionBatch(ctx context.Context, s settings, now time.Time, limit int) (okCount, failCount int, runErr error) {
+// runCaptionBatch 在后台（enforceBackoff=true）取得执行权的同一 p.mu 临界区里复核内存退避，
+// 防止「后台先通过 RunBackground 的退避检查，等待期间手动失败才写进退避，随后后台照样跑一批」。
+// 手动按钮（enforceBackoff=false）保留主动重试例外。收尾时释放 capBusy 与更新退避也在同一临界区。
+func (p *Plugin) runCaptionBatch(ctx context.Context, s settings, now time.Time, limit int, enforceBackoff bool) (okCount, failCount int, runErr error) {
 	p.mu.Lock()
 	if p.capBusy {
 		p.mu.Unlock()
 		return 0, 0, errCaptionBusy
 	}
+	if enforceBackoff && !p.capBackoffUntil.IsZero() && now.Before(p.capBackoffUntil) {
+		p.mu.Unlock()
+		return 0, 0, errCaptionBackoffSkip
+	}
 	p.capBusy = true
 	p.mu.Unlock()
-	// 退避放在手动与后台共用的执行路径里统一维护：手动失败同样压退避，避免提示「已进退避」
-	// 而后台下一秒就照跑；手动成功则顺手清掉退避。errCaptionBusy 在 defer 注册前返回，不误进退避。
 	defer func() {
 		p.mu.Lock()
 		p.capBusy = false
+		if ctx.Err() == nil {
+			switch {
+			case runErr == nil:
+				p.capBackoffUntil = time.Time{}
+			case errors.Is(runErr, plugin.ErrTurnNotStarted):
+				// 外部未就绪回滚：不设置也不清除退避，沿用原有重试节拍
+			case errors.Is(runErr, plugin.ErrBudgetExceeded) && !errors.Is(runErr, errCaptionWrite) && !errors.Is(runErr, errCaptionBookRead):
+				// 纯预算到限且 LastRun 已落盘：磁盘已有间隔，不压退避也不清旧退避
+			default:
+				p.capBackoffUntil = p.failureBackoffUntil(ctx, s, now)
+			}
+		}
 		p.mu.Unlock()
-		if ctx.Err() != nil {
-			return // 轮次取消或 Stop 不算状态故障，不动退避
-		}
-		switch {
-		case runErr == nil:
-			p.clearCaptionBackoff()
-		case errors.Is(runErr, plugin.ErrTurnNotStarted):
-			// 外部未就绪回滚：不设置也不清除退避，沿用原有重试节拍
-		case errors.Is(runErr, plugin.ErrBudgetExceeded) && !errors.Is(runErr, errCaptionWrite) && !errors.Is(runErr, errCaptionBookRead):
-			// 纯预算到限且 LastRun 已落盘：磁盘已有间隔，不压退避也不清旧退避
-		default:
-			p.setCaptionBackoff(now.Add(captionFailureBackoff))
-		}
 	}()
 
 	all, err := p.allPhotos(ctx, s)

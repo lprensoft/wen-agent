@@ -31,7 +31,7 @@ func TestAutoCaptionSkipsWhenUserClearedDuringCall(t *testing.T) {
 	put(t, env.p.settings().root, "a.png", pngData)
 	s := env.p.settings()
 
-	okN, _, err := env.p.runCaptionBatch(context.Background(), s, env.m.Now(), 5)
+	okN, _, err := env.p.runCaptionBatch(context.Background(), s, env.m.Now(), 5, false)
 	if err != nil || okN != 0 {
 		t.Fatalf("batch result ok=%d err=%v (want 0 saved)", okN, err)
 	}
@@ -65,7 +65,7 @@ func TestAutoCaptionSkipsWhenFileReplacedDuringCall(t *testing.T) {
 	put(t, env.p.settings().root, "swap.png", oldBytes)
 	s := env.p.settings()
 
-	okN, _, err := env.p.runCaptionBatch(context.Background(), s, env.m.Now(), 5)
+	okN, _, err := env.p.runCaptionBatch(context.Background(), s, env.m.Now(), 5, false)
 	if err != nil || okN != 0 {
 		t.Fatalf("replaced file batch ok=%d err=%v (want 0 saved)", okN, err)
 	}
@@ -88,7 +88,7 @@ func TestAutoCaptionSkipsWhenFileReplacedDuringCall(t *testing.T) {
 		}
 		return "新图的说明", nil
 	}
-	ok2, _, err := env.p.runCaptionBatch(context.Background(), s2, env.m.Now().Add(time.Minute), 5)
+	ok2, _, err := env.p.runCaptionBatch(context.Background(), s2, env.m.Now().Add(time.Minute), 5, false)
 	if err != nil || ok2 != 1 {
 		t.Fatalf("second batch for new file: ok=%d err=%v", ok2, err)
 	}
@@ -113,7 +113,7 @@ func TestAutoCaptionRotatesPastFailingCandidates(t *testing.T) {
 		put(t, s.root, fmt.Sprintf("p%02d.png", i), pngData)
 	}
 	for round := 0; round < 3; round++ {
-		_, _, err := env.p.runCaptionBatch(context.Background(), s, env.m.Now().Add(time.Duration(round)*time.Hour), captionBatchSize)
+		_, _, err := env.p.runCaptionBatch(context.Background(), s, env.m.Now().Add(time.Duration(round)*time.Hour), captionBatchSize, false)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -141,7 +141,7 @@ func TestAutoCaptionSaveFailureNotMarkedDone(t *testing.T) {
 	s = env.p.settings()
 	put(t, s.root, "save.png", pngData)
 
-	okN, failN, err := env.p.runCaptionBatch(context.Background(), s, env.m.Now(), 5)
+	okN, failN, err := env.p.runCaptionBatch(context.Background(), s, env.m.Now(), 5, false)
 	if err == nil || okN != 0 || failN != 1 {
 		t.Fatalf("failing save batch should abort with error: ok=%d fail=%d err=%v", okN, failN, err)
 	}
@@ -152,7 +152,7 @@ func TestAutoCaptionSaveFailureNotMarkedDone(t *testing.T) {
 	}
 
 	check(t, os.Remove(s.captions))
-	ok2, _, err := env.p.runCaptionBatch(context.Background(), s, env.m.Now(), 5)
+	ok2, _, err := env.p.runCaptionBatch(context.Background(), s, env.m.Now(), 5, false)
 	if err != nil || ok2 != 1 {
 		t.Fatalf("retry after recovery: ok=%d err=%v", ok2, err)
 	}

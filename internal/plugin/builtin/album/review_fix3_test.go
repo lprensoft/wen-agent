@@ -162,7 +162,7 @@ func TestClearCaptionDoesNotOverwriteCorruptBook(t *testing.T) {
 	if finalBook.Done["b.png"] != bStamp || finalBook.Done["a.png"] == "" {
 		t.Fatalf("Done markers incomplete: %+v", finalBook.Done)
 	}
-	if _, _, err := p.runCaptionBatch(context.Background(), s, env.m.Now(), 5); err != nil {
+	if _, _, err := p.runCaptionBatch(context.Background(), s, env.m.Now(), 5, false); err != nil {
 		t.Fatal(err)
 	}
 	if calls != 0 {

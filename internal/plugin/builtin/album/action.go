@@ -73,7 +73,7 @@ func (p *Plugin) StartAction(ctx context.Context, key string) error {
 		go func() {
 			defer p.capWG.Done()
 			defer cancel()
-			okN, failN, err := p.runCaptionBatch(work, s, s.at(work), captionManualLimit)
+			okN, failN, err := p.runCaptionBatch(work, s, s.at(work), captionManualLimit, false)
 			p.actMu.Lock()
 			defer p.actMu.Unlock()
 			if seq != p.capSeq || p.actions == nil {
