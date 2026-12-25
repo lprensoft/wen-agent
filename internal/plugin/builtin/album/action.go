@@ -146,6 +146,8 @@ func (p *Plugin) captionResult(lang string, okN, failN int, err error) plugin.Ac
 		return plugin.ActionState{Status: plugin.ActionError, Message: i18n.Tf(lang, "plugin.album.caption_partial_budget", "本月模型预算已达上限。本次已生成 %d 张的说明。", okN)}
 	case errors.Is(err, plugin.ErrTurnNotStarted):
 		return plugin.ActionState{Status: plugin.ActionError, Message: i18n.T(lang, "plugin.album.caption_not_started", "服务还没准备好，本次没有开始，请稍后再试。")}
+	case errors.Is(err, errCaptionBookRead):
+		return plugin.ActionState{Status: plugin.ActionError, Message: i18n.T(lang, "plugin.album.caption_book_bad", "自动说明进度文件 caption_auto.json 损坏或无法读取，已停止本次生成（未继续调用模型）。请检查或移除该文件后再试。")}
 	case err != nil || okN == 0 && failN > 0:
 		return plugin.ActionState{Status: plugin.ActionError, Message: i18n.Tf(lang, "plugin.album.caption_failed", "没能生成照片说明（已生成 %d 张，%d 张失败）。请确认所选模型支持看图，且服务额度可用。", okN, failN)}
 	}
@@ -213,7 +215,15 @@ func (p *Plugin) inspect(ctx context.Context, s settings) (string, error) {
 	for _, ph := range c.photos {
 		groups[ph.folder]++
 	}
-	lines := []string{s.root, s.collect, i18n.Tf(s.lang, "plugin.album.total", "相册：共 %d 张", len(c.photos))}
+	// 这里没有对话轮次，不能去调 ScopeDecider 裁决实际人格可读白名单（既有状态依赖，
+	// 也可能带副作用）。各域计数口径明确取「本域标签与共享照片」，并在输出里写明提示，
+	// 不与「里人格跨域读表」后的实际可发清单混淆。
+	lines := []string{
+		s.root,
+		s.collect,
+		i18n.Tf(s.lang, "plugin.album.total", "相册：共 %d 张", len(c.photos)),
+		i18n.T(s.lang, "plugin.album.count_note", "以下各域按「本域与共享照片」统计；若当前人格还能跨域读到其它人格（如里人格读表人格），实际可发清单以对话内列表为准。"),
+	}
 	now := s.at(ctx)
 	for _, tag := range tags {
 		if err := ctx.Err(); err != nil {

@@ -1,7 +1,9 @@
 package album
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
@@ -18,16 +20,20 @@ import (
 )
 
 const (
-	captionInterval      = 30 * time.Minute
-	captionStartupGrace  = 2 * time.Minute
-	captionRetryWait     = time.Minute
-	captionCallTimeout   = 45 * time.Second
-	captionActionTimeout = 10 * time.Minute
-	captionBatchSize     = 4
-	captionManualLimit   = 20
+	captionInterval       = 30 * time.Minute
+	captionStartupGrace   = 2 * time.Minute
+	captionRetryWait      = time.Minute
+	captionFailureBackoff = 15 * time.Minute
+	captionCallTimeout    = 45 * time.Second
+	captionActionTimeout  = 10 * time.Minute
+	captionBatchSize      = 4
+	captionManualLimit    = 20
 )
 
-var errCaptionBusy = errors.New("caption batch already running")
+var (
+	errCaptionBusy     = errors.New("caption batch already running")
+	errCaptionBookRead = errors.New("caption progress file unreadable")
+)
 
 type captionBook struct {
 	LastRun time.Time `json:"last_run"`
@@ -41,26 +47,47 @@ func stampKey(st fileStamp) string {
 	return strconv.FormatInt(st.size, 10) + ":" + strconv.FormatInt(st.modified.UnixNano(), 10)
 }
 
-func (p *Plugin) readCaptionBook(s settings) captionBook {
-	p.storeMu.Lock()
-	defer p.storeMu.Unlock()
-	book, _ := load[captionBook](s.captionState)
+// loadCaptionBookFile 严格读进度文件：文件不存在是合法初态，但 null、空文件、非对象或
+// 截断 JSON 一律报 errCaptionBookRead。调用方不能把坏文件当空记录接着调模型——那样模型
+// 白跑、说明存不下、LastRun 也推不动，下一轮又会把同一批照片重发一遍。
+func loadCaptionBookFile(path string) (captionBook, error) {
+	empty := captionBook{Done: map[string]string{}}
+	raw, err := os.ReadFile(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return empty, nil
+	}
+	if err != nil {
+		return captionBook{}, errors.Join(errCaptionBookRead, err)
+	}
+	trim := bytes.TrimSpace(raw)
+	if len(trim) == 0 || trim[0] != '{' {
+		return captionBook{}, errors.Join(errCaptionBookRead, os.ErrInvalid)
+	}
+	var book captionBook
+	if err := json.Unmarshal(raw, &book); err != nil {
+		return captionBook{}, errors.Join(errCaptionBookRead, err)
+	}
 	if book.Done == nil {
 		book.Done = make(map[string]string)
 	}
-	return book
+	return book, nil
 }
 
+func (p *Plugin) readCaptionBook(s settings) (captionBook, error) {
+	p.storeMu.Lock()
+	defer p.storeMu.Unlock()
+	return loadCaptionBookFile(s.captionState)
+}
+
+// 以下进度写入辅助只用于成功说明之外的单项标记与批次收尾：读不出原文件时宁可不写，
+// 绝不拿空 book 覆盖掉磁盘上可能还能恢复的进度。
 func (p *Plugin) markCaptionDone(s settings, id, stamp string) {
 	p.storeMu.Lock()
 	defer p.storeMu.Unlock()
-	book, err := load[captionBook](s.captionState)
+	book, err := loadCaptionBookFile(s.captionState)
 	if err != nil {
 		i18n.Logf(s.lang, "log.album.caption_save", "保存相册自动说明进度失败：%v", err)
 		return
-	}
-	if book.Done == nil {
-		book.Done = make(map[string]string)
 	}
 	book.Done[id] = stamp
 	if err := save(s.captionState, book); err != nil {
@@ -71,7 +98,7 @@ func (p *Plugin) markCaptionDone(s settings, id, stamp string) {
 func (p *Plugin) saveCaptionProgress(s settings, at time.Time, cursor string) {
 	p.storeMu.Lock()
 	defer p.storeMu.Unlock()
-	book, err := load[captionBook](s.captionState)
+	book, err := loadCaptionBookFile(s.captionState)
 	if err != nil {
 		i18n.Logf(s.lang, "log.album.caption_save", "保存相册自动说明进度失败：%v", err)
 		return
@@ -83,6 +110,28 @@ func (p *Plugin) saveCaptionProgress(s settings, at time.Time, cursor string) {
 	if err := save(s.captionState, book); err != nil {
 		i18n.Logf(s.lang, "log.album.caption_save", "保存相册自动说明进度失败：%v", err)
 	}
+}
+
+// 内存退避只放 p.mu 保护的时间，不依赖 caption_auto.json 能否读写。
+func (p *Plugin) captionBackoffActive(now time.Time) (time.Time, bool) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if !p.capBackoffUntil.IsZero() && now.Before(p.capBackoffUntil) {
+		return p.capBackoffUntil, true
+	}
+	return time.Time{}, false
+}
+
+func (p *Plugin) setCaptionBackoff(until time.Time) {
+	p.mu.Lock()
+	p.capBackoffUntil = until
+	p.mu.Unlock()
+}
+
+func (p *Plugin) clearCaptionBackoff() {
+	p.mu.Lock()
+	p.capBackoffUntil = time.Time{}
+	p.mu.Unlock()
 }
 
 func cleanCaption(out string, maxRunes int) string {
@@ -106,31 +155,55 @@ func (p *Plugin) captionPromptFor(s settings, ph photo) string {
 }
 
 // NextBackgroundAt 见 plugin.BackgroundWorker。自动标注关闭或看图调用不可用时没有排期。
-func (p *Plugin) NextBackgroundAt(_ time.Time) (time.Time, bool) {
+func (p *Plugin) NextBackgroundAt(now time.Time) (time.Time, bool) {
 	s := p.settings()
 	if !s.autoCaption || s.completeImages == nil {
 		return time.Time{}, false
 	}
-	book := p.readCaptionBook(s)
+	book, err := p.readCaptionBook(s)
+	if err != nil {
+		// 进度文件读坏时排到退避截止时刻，绝不返回过去时刻让循环每秒重试。
+		if until, ok := p.captionBackoffActive(now); ok {
+			return until, true
+		}
+		return now.Add(captionFailureBackoff), true
+	}
 	next := book.LastRun.Add(captionInterval)
 	if earliest := s.started.Add(captionStartupGrace); next.Before(earliest) {
 		next = earliest
+	}
+	// 内存退避只会往后推，不会缩短正常的 30 分钟间隔。
+	if until, ok := p.captionBackoffActive(now); ok && next.Before(until) {
+		next = until
 	}
 	return next, true
 }
 
 // RunBackground 执行到期的自动标注批次。ErrTurnNotStarted 不推进上次执行时刻；
-// ErrBudgetExceeded 推进上次执行时刻并把错误原样交还调度方。
+// ErrBudgetExceeded 推进上次执行时刻并把错误原样交还调度方。进度文件读坏或批次级
+// 错误会进入内存退避，退避期内不再发任何模型请求。
 func (p *Plugin) RunBackground(ctx context.Context, now time.Time) error {
 	s := p.settings()
 	if !s.autoCaption || s.completeImages == nil {
 		return nil
 	}
-	book := p.readCaptionBook(s)
+	if _, inBackoff := p.captionBackoffActive(now); inBackoff {
+		return nil
+	}
+	book, err := p.readCaptionBook(s)
+	if err != nil {
+		p.setCaptionBackoff(now.Add(captionFailureBackoff))
+		return err
+	}
 	if !book.LastRun.IsZero() && now.Before(book.LastRun.Add(captionInterval)) {
 		return nil
 	}
-	_, _, err := p.runCaptionBatch(ctx, s, now, captionBatchSize)
+	_, _, err = p.runCaptionBatch(ctx, s, now, captionBatchSize)
+	if err != nil && !errors.Is(err, plugin.ErrTurnNotStarted) && !errors.Is(err, plugin.ErrBudgetExceeded) {
+		p.setCaptionBackoff(now.Add(captionFailureBackoff))
+	} else if err == nil {
+		p.clearCaptionBackoff()
+	}
 	return err
 }
 
@@ -218,9 +291,9 @@ func (p *Plugin) saveGeneratedCaption(s settings, ph photo, caption string) (boo
 	if err != nil {
 		return false, err
 	}
-	book, err := load[captionBook](s.captionState)
+	book, err := loadCaptionBookFile(s.captionState)
 	if err != nil {
-		// 进度文件读坏时不覆盖重建（重建会丢掉别人刚写入的清空标记），本张按失败处理稍后重试。
+		// 进度文件读坏时不覆盖重建，错误原样上交，由调用方立刻停批并进内存退避。
 		return false, err
 	}
 	if strings.TrimSpace(captions[ph.ID]) != "" || book.Done[ph.ID] == stampKey(ph.stamp) {
@@ -263,7 +336,10 @@ func (p *Plugin) runCaptionBatch(ctx context.Context, s settings, now time.Time,
 	if err != nil {
 		return 0, 0, err
 	}
-	book := p.readCaptionBook(s)
+	book, err := p.readCaptionBook(s)
+	if err != nil {
+		return 0, 0, err
+	}
 	candidates := selectCaptionCandidates(all, book, limit)
 
 	okCount, failCount := 0, 0
@@ -312,6 +388,10 @@ func (p *Plugin) runCaptionBatch(ctx context.Context, s settings, now time.Time,
 		}
 		saved, saveErr := p.saveGeneratedCaption(s, ph, caption)
 		if saveErr != nil {
+			// 进度文件在批内损坏时立刻停批，不再对后面的照片发模型请求。
+			if errors.Is(saveErr, errCaptionBookRead) {
+				return okCount, failCount, saveErr
+			}
 			i18n.Logf(s.lang, "log.album.caption_save", "保存自动生成的照片说明失败：%v", saveErr)
 			lastTried = ph.ID
 			failCount++

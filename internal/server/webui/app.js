@@ -6192,6 +6192,7 @@ let configInputs = new Map(); // 配置项 key -> 输入元素
 // 那份操作声明，点击时现取——它带着展示凭据（token），文案刷新了而凭据还是旧的，
 // 按下去就成了对上一个东西的操作。
 let configActionEls = new Map();
+let pluginActionRefreshSeq = 0; // 弹窗操作/下拉刷新请求序号：只接受当前弹窗最新一次请求的响应
 
 function openPluginConfig(p) {
   if (configSavingPlugins.has(p.name)) {
@@ -6268,10 +6269,13 @@ function openPluginConfig(p) {
 // 说明换成了提议 B 而凭据还是 A 的话，B 永远批不了，只能关掉弹窗重开。
 async function refreshOpenPluginActions(name) {
   if (!configPlugin || configPlugin.name !== name) return;
+  const openId = configOpenId; // 弹窗实例：关掉重开同一插件也不能套用旧响应
+  const seq = ++pluginActionRefreshSeq; // 同一次会话里只接受最后发出的那次刷新响应
   try {
     const list = await fetch(withLang("/api/plugins")).then((r) => r.json());
     const fresh = (list || []).find((p) => p.name === name);
-    if (!fresh || !configPlugin || configPlugin.name !== name) return;
+    if (!fresh || !configPlugin || configPlugin.name !== name ||
+        configOpenId !== openId || seq !== pluginActionRefreshSeq) return;
     configPlugin.actions = fresh.actions || [];
     for (const a of configPlugin.actions) {
       const els = configActionEls.get(a.key);

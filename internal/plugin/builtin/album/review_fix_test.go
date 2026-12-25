@@ -74,7 +74,9 @@ func TestAutoCaptionSkipsWhenFileReplacedDuringCall(t *testing.T) {
 	if captions["swap.png"] != "" {
 		t.Fatalf("old caption written onto new file: %q", captions["swap.png"])
 	}
-	if stamp := env.p.readCaptionBook(s).Done["swap.png"]; stamp != "" {
+	book, bookErr := env.p.readCaptionBook(s)
+	check(t, bookErr)
+	if stamp := book.Done["swap.png"]; stamp != "" {
 		t.Fatalf("replaced file marked Done with stale stamp: %s", stamp)
 	}
 
@@ -143,7 +145,9 @@ func TestAutoCaptionSaveFailureNotMarkedDone(t *testing.T) {
 	if err != nil || okN != 0 || failN != 1 {
 		t.Fatalf("failing save batch: ok=%d fail=%d err=%v", okN, failN, err)
 	}
-	if stamp := env.p.readCaptionBook(s).Done["save.png"]; stamp != "" {
+	book, bookErr := env.p.readCaptionBook(s)
+	check(t, bookErr)
+	if stamp := book.Done["save.png"]; stamp != "" {
 		t.Fatalf("failed save marked Done: %s", stamp)
 	}
 

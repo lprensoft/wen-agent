@@ -361,7 +361,9 @@ func TestAutoCaptionErrorBranches(t *testing.T) {
 	if err := env.p.RunBackground(context.Background(), next); !errors.Is(err, plugin.ErrTurnNotStarted) {
 		t.Fatalf("want ErrTurnNotStarted, got %v", err)
 	}
-	if !env.p.readCaptionBook(env.p.settings()).LastRun.IsZero() {
+	b0, bErr := env.p.readCaptionBook(env.p.settings())
+	check(t, bErr)
+	if !b0.LastRun.IsZero() {
 		t.Fatal("LastRun advanced on ErrTurnNotStarted")
 	}
 
@@ -370,7 +372,8 @@ func TestAutoCaptionErrorBranches(t *testing.T) {
 	if err := env.p.RunBackground(context.Background(), next); !errors.Is(err, plugin.ErrBudgetExceeded) {
 		t.Fatalf("want ErrBudgetExceeded, got %v", err)
 	}
-	book := env.p.readCaptionBook(env.p.settings())
+	book, bookErr := env.p.readCaptionBook(env.p.settings())
+	check(t, bookErr)
 	if !book.LastRun.Equal(next) {
 		t.Fatalf("LastRun = %v, want %v", book.LastRun, next)
 	}
