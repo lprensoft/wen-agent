@@ -22,11 +22,11 @@
 
 **依赖方向同时约束提示词：插件的提示词只能引用它所依赖的插件的块名。** roleplay 引用 `[长期记忆]`、`[想起来的事]` 是安全的（它 `Requires` memory），反过来 relationship 依赖 roleplay，roleplay 就不能引用 `[关系]`——那句话会在 relationship 被关掉时指向一段不存在的内容，而模型不会报错，只会照着一个空指代往下演。两个插件要互相划清地盘时，**把话写在依赖方那一侧，单向即可**：`relationship` 的判据里说「一次明确表达过的不愿意归记忆的『边界』类」，memory 那边不必回指。同理，需要「谁归谁管」的分工说明时，先问哪一侧的插件一定在场。
 
-给核心加东西时守住一条界线：加进核心的必须是**通用机制**而非具体功能。已有三十三处按此标准放行：
+给核心加东西时守住一条界线：加进核心的必须是**通用机制**而非具体功能。已有三十五处按此标准放行：
 
 1. `InitContext.StateDir` —— 插件专属持久化目录；
 2. `InitContext.Sessions` —— 会话的只读窄查询（最近活跃的会话、某会话是否还在）；`InitContext.SessionDir` —— 会话目录，只给要读会话**正文**的插件；
-3. `InitContext.Complete` —— 辅助模型调用；
+3. `InitContext.Complete` —— 辅助模型调用；第 35 条的 `CompleteImages` 是同契约的带图变体；
 4. `CompactObserver` —— 压缩前通知；
 5. **可见域**（`Scope` / `ScopeDecider` / `TurnPrompter`，见下节）；
 6. `Requires` / `Conflicts` —— 插件间的依赖与互斥声明；
@@ -75,6 +75,8 @@
 33. **轮次失败观察**（`TurnAbortObserver` / `TurnAbortEvent`，`internal/plugin/turn.go`）—— 与 `TurnObserver` 分开：`OnTurnEnd` 只给真正走完的轮次；失败轮次在用户输入落盘之后、失败返回的同步路径上广播，带 `Err` 与 `ToolsRan`（失败前是否已经执行过工具）。入口预算拦截与可见域否决还没有开始过一轮，不广播。观察者据此区分「还没执行工具的失败」（保持未完成、可以重试）与「已经执行过工具、可能改过外部世界的失败」（不能当作没发生，否则重试会把同一件事再做一遍）；实现必须快速返回。与 `TurnObserver` 相同，按合并后的收尾名单（当前启用、开始时快照、`TurnPrompts` 实际参与者）补送中途被禁用但尚未停止的插件；每个回调执行前按轮次开始或实际参与时记录的生命周期代数重新核验，已 `Stop`、停止后重新初始化或执行过 `Stop` 的配置重载重建出的新实例不再回调；未停止的热重载保留运行状态，当前轮次继续结算。
 
 34. **按日回看**（`DayTimelineReporter` / `DayQuery` / `DayEvent` / `DayEventRef`，`internal/plugin/daytimeline.go`）—— 插件向 Web UI 的「她的一天」贡献某一天的记录（已收束日记、生活事件、日程、心情、病程……）。`Manager.DayTimeline(lang, date)` 按注册顺序只问启用插件，单插件 80 条 / 32KiB、整页 200 条 / 128KiB，超限置 `Truncated`；`Source` 由核心填插件名。与 `StateReporter` 同契约：**只读**（不写盘、不调模型、不发网络请求）、**只给人看**（绝不进入模型上下文、不落会话、不经 IM 转发）、**自己加锁**、**不返回 error**，panic 经 `safely` 隔离。`DayQuery.Date` 是本地自然日 `YYYY-MM-DD`；无时刻条目（`At` 零值，如日记）排在最前，其余按时间升序，同一时刻保持注册顺序。`Ref{Section, Row}` 只指回角色状态页里能修改的那一行（与 `StateSection.Key` / `StateRow.ID` 对应），跳转与修改入口都由界面完成，服务端不据此写任何东西。界面默认只展开当前可见域，其余故事线折叠——与角色状态页同一规则。记忆的已收束日记与生活事件、日程归档、心情分档变化与健康状况病程已接入。
+
+35. **带图辅助模型调用**（`InitContext.CompleteImages` / `CompleteImagesFunc`）—— 与第 3 条 `Complete` 同契约：不带工具、不启用思考、不写入会话，交互标记为假时优先用 `helper` 槽位，用量记 `KindHelper` 并走同一道预算闸门；Manager 包装时同样注入发起方标记。存在的理由是看图类辅助工作（给相册照片生成画面说明）不能只靠纯文本 `Complete`，而各插件自己持有 provider 会绕过预算入账与备用链。模型选取不保证主链之外的视觉能力：若 `helper` 不支持图片而返回非瞬态错误（如 400），与 `Complete` 一样不回落主链，由插件向用户说明。涉及把图片外发给模型服务的插件必须默认关闭该功能、显式开启才调用，且 `CompleteImages` 为 nil 时降级。
 
 任何插件都能用，核心不知道「记忆」「检索」「召回」「人格」「场景」「现场」「持有物」「人物」「日程」「关系」「心里话」「天气」「身体」「健康」「心情」「文风」「危险命令」「心跳」「定时」「技能」「QQ」「微信」「飞书」「Lark」「Telegram」或「更新」这回事。
 

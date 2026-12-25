@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"time"
@@ -25,7 +27,7 @@ func (p *Plugin) StatusLines(lang string) []string {
 	if s.root == "" {
 		return nil
 	}
-	c, err := p.scan(context.Background(), s)
+	c, err := p.photosFor(context.Background(), s, plugin.Scope{})
 	if err != nil {
 		return []string{s.stateError(lang, err).Error()}
 	}
@@ -72,22 +74,7 @@ func (p *Plugin) State(q plugin.StateQuery) []plugin.StateSection {
 	if s.root == "" {
 		return nil
 	}
-	c, err := p.scan(context.Background(), s)
-	if err != nil {
-		s.stateError(q.Lang, err)
-		return nil
-	}
-	if q.Row != "" {
-		i := slices.IndexFunc(c.photos, func(ph photo) bool { return ph.ID == q.Row })
-		if i < 0 {
-			return nil
-		}
-		c.photos = c.photos[i : i+1]
-	}
 	title := i18n.T(q.Lang, "plugin.album.title", "相册")
-	if len(c.photos) == 0 {
-		return []plugin.StateSection{{Key: stateSection, Title: title, Empty: i18n.Tf(q.Lang, "plugin.album.empty", "相册还是空的。照片目录：%s", s.root)}}
-	}
 	now := q.Now()
 	var out []plugin.StateSection
 	tags, err := p.domains(s)
@@ -96,13 +83,30 @@ func (p *Plugin) State(q plugin.StateQuery) []plugin.StateSection {
 		return nil
 	}
 	domainBudget := (stateBudget - 2) / len(tags) // 留出最外层数组的括号
+	anyPhotos := false
 	for _, tag := range tags {
+		dc, dcErr := p.photosForDomain(context.Background(), s, tag)
+		if dcErr != nil {
+			s.stateError(q.Lang, dcErr)
+			return nil
+		}
+		photos := dc.photos
+		if len(photos) > 0 {
+			anyPhotos = true
+		}
+		if q.Row != "" {
+			i := slices.IndexFunc(photos, func(ph photo) bool { return ph.ID == q.Row })
+			if i < 0 {
+				continue
+			}
+			photos = photos[i : i+1]
+		}
 		sent, readErr := p.readSent(s, tag)
 		if readErr != nil {
 			s.stateError(q.Lang, readErr)
 			sent = nil
 		}
-		items := s.items(c.photos, sent, now)
+		items := s.items(photos, sent, now)
 		slices.SortFunc(items, func(a, b item) int {
 			if a.cooling != b.cooling {
 				if a.cooling {
@@ -158,6 +162,11 @@ func (p *Plugin) State(q plugin.StateQuery) []plugin.StateSection {
 					Label:   i18n.T(q.Lang, "plugin.album.reset", "重置已发记录"),
 					Confirm: i18n.T(q.Lang, "plugin.album.confirm", "重置当前人格对这张照片的发送记录？")})
 			}
+			if it.collected {
+				row.Edits = append(row.Edits, plugin.StateEdit{Op: "remove", Danger: true,
+					Label:   i18n.T(q.Lang, "plugin.album.remove_collected", "移出相册"),
+					Confirm: i18n.T(q.Lang, "plugin.album.remove_confirm", "把这张收藏的照片移出相册？会删掉相册里存的那份图片，已发出的历史记录保留。")})
+			}
 			if q.Row == "" {
 				encoded, _ := json.Marshal(row)
 				cost := len(encoded) + 1
@@ -169,7 +178,16 @@ func (p *Plugin) State(q plugin.StateQuery) []plugin.StateSection {
 			sec.Rows = append(sec.Rows, row)
 			sec.More--
 		}
+		if len(photos) == 0 {
+			sec.Empty = i18n.Tf(q.Lang, "plugin.album.empty", "相册还是空的。照片目录：%s", s.root)
+		}
 		out = append(out, sec)
+	}
+	if !anyPhotos {
+		return []plugin.StateSection{{Key: stateSection, Title: title, Empty: i18n.Tf(q.Lang, "plugin.album.empty", "相册还是空的。照片目录：%s", s.root)}}
+	}
+	if q.Row != "" && len(out) == 0 {
+		return nil
 	}
 	return out
 }
@@ -192,13 +210,15 @@ func (p *Plugin) EditState(req plugin.StateEditRequest) error {
 	if !slices.Contains(tags, req.Domain) {
 		return invalid
 	}
-	c, err := p.scan(context.Background(), s)
+	c, err := p.photosForDomain(context.Background(), s, req.Domain)
 	if err != nil {
 		return s.stateError(req.Lang, err)
 	}
-	if !slices.ContainsFunc(c.photos, func(ph photo) bool { return ph.ID == req.Row }) {
+	i := slices.IndexFunc(c.photos, func(ph photo) bool { return ph.ID == req.Row })
+	if i < 0 {
 		return invalid
 	}
+	target := c.photos[i]
 	p.storeMu.Lock()
 	defer p.storeMu.Unlock()
 	switch req.Op {
@@ -229,6 +249,44 @@ func (p *Plugin) EditState(req plugin.StateEditRequest) error {
 		if err = save(s.captions, captions); err != nil {
 			return s.stateError(req.Lang, err)
 		}
+		if caption == "" {
+			// 用户明确清空说明是想回到文件名展示，后台不要再自动补回。
+			book, _ := load[captionBook](s.captionState)
+			if book.Done == nil {
+				book.Done = make(map[string]string)
+			}
+			book.Done[req.Row] = stampKey(target.stamp)
+			if err = save(s.captionState, book); err != nil {
+				i18n.Logf(s.lang, "log.album.caption_save", "保存相册自动说明进度失败：%v", err)
+			}
+		}
+	case "remove":
+		if !target.collected || target.collectTag != req.Domain {
+			return invalid
+		}
+		if err := os.Remove(filepath.Join(target.dir, target.rel)); err != nil && !os.IsNotExist(err) {
+			return s.stateError(req.Lang, err)
+		}
+		_ = os.Remove(target.dir)
+		captions, err := load[map[string]string](s.captions)
+		if err != nil {
+			return s.stateError(req.Lang, err)
+		}
+		if captions != nil {
+			delete(captions, req.Row)
+			if err = save(s.captions, captions); err != nil {
+				return s.stateError(req.Lang, err)
+			}
+		}
+		if sent, sentErr := p.sentLocked(s, req.Domain); sentErr == nil {
+			if _, ok := sent[req.Row]; ok {
+				delete(sent, req.Row)
+				if err := save(s.sent(req.Domain), sent); err != nil {
+					return s.stateError(req.Lang, err)
+				}
+			}
+		}
+		delete(p.memSent[req.Domain], req.Row)
 	case "reset", "repair":
 		sent, err := p.sentLocked(s, req.Domain)
 		if req.Op == "repair" {
@@ -278,7 +336,7 @@ func (p *Plugin) DayEvents(q plugin.DayQuery) []plugin.DayEvent {
 			}
 			if present == nil {
 				present = make(map[string]bool)
-				if c, err := p.scan(context.Background(), s); err == nil {
+				if c, err := p.photosFor(context.Background(), s, plugin.Scope{}); err == nil {
 					for _, ph := range c.photos {
 						present[ph.ID] = true
 					}

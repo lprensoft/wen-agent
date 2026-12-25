@@ -9,6 +9,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"wen/internal/llm"
 )
 
 type fakeTool struct{ name string }
@@ -683,6 +685,9 @@ func TestManagerInjectsOriginIntoCompleteAndCompact(t *testing.T) {
 			completeOrigin = TurnOriginFrom(ctx)
 			return "", nil
 		},
+		CompleteImages: func(ctx context.Context, _ string, _ []llm.ImagePart) (string, error) {
+			return "", nil
+		},
 		Compact: func(ctx context.Context, _ string) error {
 			compactOrigin = TurnOriginFrom(ctx)
 			return nil
@@ -694,6 +699,19 @@ func TestManagerInjectsOriginIntoCompleteAndCompact(t *testing.T) {
 	}
 	if completeOrigin != "memory" {
 		t.Errorf("辅助调用应自动带上发起方，实际 %q", completeOrigin)
+	}
+	var imageOrigin string
+	baseImages := m.ictx.CompleteImages
+	m.ictx.CompleteImages = func(ctx context.Context, _ string, _ []llm.ImagePart) (string, error) {
+		imageOrigin = TurnOriginFrom(ctx)
+		return baseImages(ctx, "", nil)
+	}
+	wrapped := m.initCtxFor("album").CompleteImages
+	if _, err := wrapped(context.Background(), "看图", nil); err != nil {
+		t.Fatal(err)
+	}
+	if imageOrigin != "album" {
+		t.Errorf("带图辅助调用应自动带上发起方，实际 %q", imageOrigin)
 	}
 	if compactOrigin != "memory" {
 		t.Errorf("压缩应自动带上发起方，实际 %q", compactOrigin)

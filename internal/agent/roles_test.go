@@ -68,6 +68,39 @@ func TestModelRolesRoutingAndUsage(t *testing.T) {
 	}
 }
 
+func TestCompleteImagesRoutingAndUsage(t *testing.T) {
+	main, h := roleTarget("main", 100000), roleTarget("helper", 8192)
+	a, _, dir := usageAgent(t, main.Provider)
+	a.SetModelRoles([]ModelTarget{main}, &h, nil)
+	img := llm.ImagePart{Name: "a.png", MediaType: "image/png", Data: []byte("png-bytes")}
+	ctx := context.Background()
+
+	if got, err := a.CompleteImages(ctx, "describe", []llm.ImagePart{img}); err != nil || got != "helper" {
+		t.Fatalf("non-interactive CompleteImages = %q, %v", got, err)
+	}
+	if got, err := a.CompleteImages(plugin.WithInteractive(ctx), "describe", []llm.ImagePart{img}); err != nil || got != "main" {
+		t.Fatalf("interactive CompleteImages = %q, %v", got, err)
+	}
+	for i, p := range []*chainProvider{main.Provider.(*chainProvider), h.Provider.(*chainProvider)} {
+		if len(p.reqs) != 1 {
+			t.Fatalf("provider %d reqs = %d", i, len(p.reqs))
+		}
+		msgs := p.reqs[0].Messages
+		if len(msgs) != 1 || len(msgs[0].Images) != 1 || string(msgs[0].Images[0].Data) != "png-bytes" {
+			t.Fatalf("provider %d images missing: %+v", i, msgs)
+		}
+	}
+	entries := ledgerEntries(t, dir)
+	if len(entries) != 2 || entries[0].Provider != "helper" || entries[1].Provider != "main" {
+		t.Fatalf("usage entries: %+v", entries)
+	}
+	for _, e := range entries {
+		if e.Kind != usage.KindHelper {
+			t.Fatalf("unexpected usage kind %q", e.Kind)
+		}
+	}
+}
+
 func TestPrependTargetOrder(t *testing.T) {
 	main, backup := roleTarget("main", 8192), roleTarget("backup", 8192)
 	backup.Options.Model = main.Options.Model

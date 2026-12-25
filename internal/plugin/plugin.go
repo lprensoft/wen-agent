@@ -56,7 +56,7 @@ type InitContext struct {
 	// Sessions 是会话的只读窄查询（最近活跃的会话、某个会话是否还在）。
 	// 为 nil 表示不可用，需要它的插件应在 Init 中返回错误拒绝启用。
 	Sessions SessionQuery
-	// SessionDir 是会话存储目录，只给需要读会话**正文**的插件（检索、归档）。
+	// SessionDir 是会话存储目录，只给需要读会话**正文或其中附件**的插件（检索、归档、收藏图片）。
 	// 只想知道「该落在哪个会话上」或「会话还在不在」的插件请用 Sessions：
 	// 为一个布尔值换来全部对话的读写权限不划算。写入一律走 StateDir。
 	SessionDir string
@@ -65,6 +65,11 @@ type InitContext struct {
 	// 为 nil 表示当前不可用，插件应据此降级而不是报错。
 	// 注意每次调用都产生真实的模型开销，不要放在高频路径上。
 	Complete CompleteFunc
+	// CompleteImages 与 Complete 相同，只是随提示词附带图片，供需要看图的辅助调用。
+	// 模型选取规则与 Complete 一致：交互调用走主链，非交互优先用辅助模型，未配置时跟随主链。
+	// 为 nil 表示当前不可用，插件应据此降级。图片会发给模型服务，插件须由用户显式开启
+	// 相关功能。调用产生的用量同样记入用量账本（KindHelper）。
+	CompleteImages CompleteImagesFunc
 	// RunTurn 以插件身份在指定会话上跑一轮完整对话（写入会话、带工具、注入 system 提示词）。
 	// Manager 交给插件前会自动注入发起方标记；会话忙时返回 ErrSessionBusy 不排队。
 	// 不注入确认通道时，需要用户确认的危险操作会按拒绝处理——这是无人值守场景想要的默认。
@@ -197,6 +202,9 @@ type StatusFunc func(sessionID string) (StatusInfo, error)
 
 // CompleteFunc 见 InitContext.Complete。
 type CompleteFunc func(ctx context.Context, prompt string) (string, error)
+
+// CompleteImagesFunc 见 InitContext.CompleteImages。
+type CompleteImagesFunc func(ctx context.Context, prompt string, images []llm.ImagePart) (string, error)
 
 // CompactEvent 描述一次会话历史压缩。
 // 历史带可见域标签时按标签分组压缩，每组产生一次独立的事件。

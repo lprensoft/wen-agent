@@ -173,6 +173,13 @@ func buildRuntime(cfg *config.Config, ov runtimeOverrides) (*runtime, error) {
 			}
 			return a.Complete(ctx, prompt)
 		},
+		CompleteImages: func(ctx context.Context, prompt string, images []llm.ImagePart) (string, error) {
+			a, err := pluginAgent(ag.Load(), tr("cli.err.no_model", "模型尚未就绪"))
+			if err != nil {
+				return "", err
+			}
+			return a.CompleteImages(ctx, prompt, images)
+		},
 		RunTurn: func(ctx context.Context, sessionID, input string) (string, error) {
 			a, err := pluginAgent(ag.Load(), tr("cli.err.no_model", "模型尚未就绪"))
 			if err != nil {
