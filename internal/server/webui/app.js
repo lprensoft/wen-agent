@@ -6034,10 +6034,37 @@ function renderActionState(st) {
   actionMessageEl.classList.toggle("action-error", st.status === "error");
 }
 
+// 打开系统文件选择器选一个文件；用户取消时返回 null。弹窗本身留在原地不关。
+function pickActionFile(accept) {
+  return new Promise((resolve) => {
+    const input = document.createElement("input");
+    input.type = "file";
+    if (accept) input.accept = accept;
+    input.style.display = "none";
+    let settled = false;
+    const done = (f) => {
+      if (settled) return;
+      settled = true;
+      input.remove();
+      resolve(f || null);
+    };
+    input.addEventListener("change", () => done(input.files && input.files[0] ? input.files[0] : null));
+    input.addEventListener("cancel", () => done(null));
+    document.body.appendChild(input);
+    input.click();
+  });
+}
+
 // 触发插件操作并弹出进展窗；长流程由插件在后台推进，这里只轮询展示。
 // draft 是配置弹窗里当前填写、尚未保存的值，随请求带给插件，使「测试」类操作
-// 能验证还没保存的配置。
-async function startPluginAction(pluginName, actionDef, draft, trigger) {
+// 能验证还没保存的配置。file 非空表示这是带 Accept 的文件操作，走 multipart 上传。
+async function startPluginAction(pluginName, actionDef, draft, trigger, file) {
+  if (actionDef.confirm) {
+    const ok = await askConfirm({
+      title: actionDef.label, message: actionDef.confirm, confirmLabel: t("common.confirm"),
+    });
+    if (!ok) return;
+  }
   actionTitleEl.textContent = pluginName + " · " + actionDef.label;
   renderActionState({ message: t("settings.plugins.actionStarting") });
   actionModal.classList.remove("hidden");
@@ -6049,13 +6076,21 @@ async function startPluginAction(pluginName, actionDef, draft, trigger) {
     "/api/plugins/" + encodeURIComponent(pluginName) +
     "/actions/" + encodeURIComponent(actionDef.key);
   try {
-    const res = await fetch(url, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      // token 是这个按钮展示时插件给的凭据，原样带回：插件据此核对点的是哪一个
-      //（批准的是这一页上显示的那条，而不是别的窗口刷新出来的另一条）
-      body: JSON.stringify({ config: draft || {}, token: actionDef.token || "" }),
-    });
+    let res;
+    if (file) {
+      const fd = new FormData();
+      fd.append("file", file);
+      if (actionDef.token) fd.append("token", actionDef.token);
+      res = await fetch(url + "/file", { method: "POST", body: fd });
+    } else {
+      res = await fetch(url, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        // token 是这个按钮展示时插件给的凭据，原样带回：插件据此核对点的是哪一个
+        //（批准的是这一页上显示的那条，而不是别的窗口刷新出来的另一条）
+        body: JSON.stringify({ config: draft || {}, token: actionDef.token || "" }),
+      });
+    }
     if (!res.ok) {
       const err = await res.json().catch(() => ({}));
       throw new Error(err.error || "HTTP " + res.status);
@@ -6189,7 +6224,16 @@ function openPluginConfig(p) {
     // 点击时现取这个按钮当前对应的操作声明，不用闭包里捕获的那份：弹窗开着时文案与
     // 凭据会随 refreshOpenPluginActions 一起换新
     const entry = { btn: null, desc: null, action: a };
-    btn.addEventListener("click", () => startPluginAction(p.name, entry.action, readConfigValues(), btn));
+    btn.addEventListener("click", async () => {
+      // 文件类操作先弹系统选文件框，取消就不动；选好再连同表单草稿一起提交
+      if (entry.action.accept) {
+        const picked = await pickActionFile(entry.action.accept);
+        if (!picked) return;
+        await startPluginAction(p.name, entry.action, readConfigValues(), btn, picked);
+        return;
+      }
+      await startPluginAction(p.name, entry.action, readConfigValues(), btn);
+    });
     row.appendChild(btn);
     const desc = document.createElement("div");
     desc.className = "field-desc";

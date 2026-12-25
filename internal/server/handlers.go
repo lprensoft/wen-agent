@@ -646,6 +646,34 @@ func (s *Server) startPluginAction(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]string{"status": "started"})
 }
 
+// startPluginFileAction 接收浏览器上传的文件并交给支持文件操作的插件。
+// 文件流只在本次请求内有效：插件必须在 StartFileAction 返回前把内容读走或落到临时文件。
+func (s *Server) startPluginFileAction(w http.ResponseWriter, r *http.Request) {
+	r.Body = http.MaxBytesReader(w, r.Body, plugin.MaxFileActionBodyBytes)
+	if err := r.ParseMultipartForm(8 << 20); err != nil {
+		writeError(w, http.StatusBadRequest, i18n.T(reqLang(r), "server.err.bad_request", "请求格式错误"))
+		return
+	}
+	if r.MultipartForm != nil {
+		defer r.MultipartForm.RemoveAll()
+	}
+	f, hdr, err := r.FormFile("file")
+	if err != nil {
+		writeError(w, http.StatusBadRequest, i18n.T(reqLang(r), "server.err.bad_request", "请求格式错误"))
+		return
+	}
+	defer f.Close()
+	ctx := r.Context()
+	if token := r.FormValue("token"); token != "" {
+		ctx = plugin.WithActionToken(ctx, token)
+	}
+	if err := s.plugins.StartFileAction(ctx, r.PathValue("name"), r.PathValue("key"), f, hdr.Filename); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]string{"status": "started"})
+}
+
 // pluginActionState 查询插件操作的进展，供界面轮询。
 func (s *Server) pluginActionState(w http.ResponseWriter, r *http.Request) {
 	st, err := s.plugins.ActionState(r.PathValue("name"), r.PathValue("key"))

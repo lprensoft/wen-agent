@@ -10,16 +10,19 @@ External plugins follow the [Agent Plugins 1.0](https://agent-plugins.org/) stan
 
 | Setting | Default | What it does |
 |---|---|---|
-| `source` | empty | The bundle to install: a path to a directory or a `.zip` on this machine |
+| `source` | empty | Bundle directory or `.zip` path on the server machine (used by the Install button) |
+| `uninstall_name` | empty | Installed package name to uninstall (picked in a dropdown for the Uninstall package button; selecting it is just a draft value) |
 | `update_name` | empty | The installed bundle name whose update source is being bound or removed |
 | `update_url` | empty | The publisher's HTTPS `update.json` URL |
 | `update_key` | empty | The publisher's Base64-encoded Ed25519 public key |
 | `auto_check` | on | Check automatically, verifying manifests only; never install automatically |
 | `check_hours` | 24 | Check interval, 1–720 hours |
 
-Four actions: **Install**, **Shake hands with all**, **Bind update source** and **Unbind**. Installation connects to the bundle's MCP servers to fetch their tools. Unbind before changing the update URL or key, and cancel any pending update first.
+Six actions: **Install**, **Upload ZIP to install**, **Uninstall package**, **Shake hands with all**, **Bind update source** and **Unbind**. Installation connects to the bundle's MCP servers to fetch their tools. Unbind before changing the update URL or key, and cancel any pending update first.
 
-`source` only accepts **paths on the machine running the server** — a file sitting in your browser cannot be sent over. For a remote deployment, copy the bundle to that machine first. Uninstalling is not exposed in the interface; use the command line: `wen plugins uninstall <name>`.
+- **Install from a path**: put a **directory or `.zip` path on the machine running the server** in `source` and click **Install**. Directories let you point straight at a source folder without zipping it first.
+- **Upload from the browser**: click **Upload ZIP to install** to pick a `.zip` file on the device you are browsing from. For remote deployments, Docker containers or a phone browser you no longer have to copy the bundle onto the server disk first. The upload must have a `.zip` name and be at most 64 MiB. The server saves it to a temporary directory before the upload request returns (the request stream closes afterwards), then runs the exact same installation validation, unpacking and MCP handshake as a local path. The temporary upload directory is deleted when it finishes. Limits on unpacked bytes (64 MiB), file count (5000), path escapes and symlinks are described under **Security** below.
+- **Uninstall in the UI**: pick the package in **Package to uninstall** on the `bundles` card, click **Uninstall package** and confirm. This deletes the package folder, cached tool lists and staged pending updates, and removes its update-source binding. **Its `PLUGIN_DATA` directory and its entries in `plugins.state.json` are kept**, so reinstalling it reuses both. It disappears from the plugin list only after a service restart; until then its registered `ext_*` card stays in this process and calling its MCP tools fails because the folder is gone. The command line `wen plugins uninstall <name>` performs the same removal with the same notes.
 
 This plugin gives the model nothing: no prompt fragments, no tools.
 

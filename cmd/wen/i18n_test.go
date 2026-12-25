@@ -88,6 +88,7 @@ func metadataStrings(t *testing.T) map[string]string {
 		for _, act := range a.Actions() {
 			put(plugin.ActionLabelKey(pl.Name(), act.Key), act.Label)
 			put(plugin.ActionDescKey(pl.Name(), act.Key), act.Description)
+			put(plugin.ActionConfirmKey(pl.Name(), act.Key), act.Confirm)
 		}
 	}
 	return out

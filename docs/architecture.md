@@ -63,7 +63,7 @@ tools/                   构建期生成器：genicon（favicon）、genwinres�
 - `BackgroundWorker`（`NextBackgroundAt()` / `RunBackground()`）——声明自己会按时间做后台工作，并能被外部同步驱动。生产路径仍由插件自己的循环调用同一份逻辑；`ManualTime` 下由评测按虚拟时钟推进并在每个到期时刻同步执行，插件不自起 goroutine。`RunBackground` 遇到 `plugin.ErrTurnNotStarted`（预算/限额未开始）必须向上返回。
 - `TurnSettler`（`Settle()`）——在轮次彻底返回后执行 `OnTurnEnd` 登记的工作（规划、反思、记忆提炼）。生产路径仍起 goroutine；`ManualTime` 下由评测同步结算，并按插件的 `Requires` 做拓扑排序（例如 `growth` 依赖 `memory`，memory 先结算，反思才看得到刚落盘的昨日时间线）。手动待办不占 WaitGroup，`Stop` 要能正常返回。
 - `BackgroundObserver`（`ObserveBackground()`）——手动时间线下由评测在每次推进时间线前调用，让插件记录外部状态（心跳据此记住忙碌结束后的缓冲）。它只更新观察值，不排定工作也不启动轮次；`NextBackgroundAt` 必须保持无副作用。
-- `Actionable`（`Actions()` / `StartAction()` / `ActionState()`）——声明可在设置页触发的流程（如扫码绑定），状态含说明文字与一张可选 PNG。`StartAction` 应立即返回，长流程放后台并自带超时。
+- `Actionable`（`Actions()` / `StartAction()` / `ActionState()`）——声明可在设置页触发的流程（如扫码绑定），状态含说明文字与一张可选 PNG。`StartAction` 应立即返回，长流程放后台并自带超时。`ActionDef.Confirm` 非空时界面先弹确认框再触发。操作若接收浏览器上传的文件，另实现 `FileActionable`（`StartFileAction(ctx, key, r, filename)`）并把 `ActionDef.Accept` 填上文件类型提示（如 `.zip`），文件经 `POST /api/plugins/{name}/actions/{key}/file` 以 multipart 上传；`r` 随 HTTP 请求关闭，必须在 `StartFileAction` 返回前读完或落到自己的临时文件。
 - `Categorized`（`Category()`）——声明功能分组（基础工具 / 记忆与检索 / 角色演绎 / 后台任务 / 消息通道 / 程序维护），设置页据此分节展示。只影响展示，不影响注册顺序。
 - `FailureTranslator`（`TranslateFailure()`）——轮次失败时把失败转成一句正常回复的机会（`roleplay` 据此把内容拦截演成角色的走神）。单所有者、按逆注册序征询，只在真人在场的轮次尝试；转译文本以正常助手消息落盘，原始错误转入会话注记；配置类错误（`llm.IsConfigError`）必须放行原样报出。
 - `NoticeObserver`（`OnNotice()`）——会话注记落盘并送达 Web 界面之后收到广播（IM 通道据此把后台工作的说明推给绑定用户）。事件携带的是已截断的落盘文本。

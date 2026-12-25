@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"maps"
 	"os"
 	"path/filepath"
@@ -817,6 +818,27 @@ func (m *Manager) StartAction(ctx context.Context, name, key string) error {
 		return err
 	}
 	return a.StartAction(ctx, key)
+}
+
+// StartFileAction 把上传的文件流交给启用且支持文件操作的插件；在 Manager 锁外执行回调。
+// 流只在调用期间有效，实现方负责在 StartFileAction 内读完或落盘。
+func (m *Manager) StartFileAction(ctx context.Context, name, key string, r io.Reader, filename string) error {
+	m.mu.RLock()
+	e, ok := m.entries[name]
+	if !ok {
+		m.mu.RUnlock()
+		return fmt.Errorf("插件 %q 不存在", name)
+	}
+	if !e.enabled || !e.inited {
+		m.mu.RUnlock()
+		return fmt.Errorf("插件 %q 未启用", name)
+	}
+	fa, ok := e.plugin.(FileActionable)
+	m.mu.RUnlock()
+	if !ok {
+		return fmt.Errorf("插件 %q 不支持上传文件的操作", name)
+	}
+	return fa.StartFileAction(ctx, key, r, filename)
 }
 
 // ActionState 查询插件操作的当前状态。

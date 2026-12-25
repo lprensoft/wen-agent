@@ -129,7 +129,7 @@ wen plugins update pdf-tools --cancel
 wen plugins untrack pdf-tools
 ```
 
-Installed bundles live in `bundles/<bundle-name>/` under the configuration directory. Each gets its own card in the settings page under [External plugins](plugins/external.md) and its own on/off switch. You can install from there too: fill in a path on the `bundles` card and press Install — same thing as the command below, and it likewise only accepts paths on the machine running the server. Plugin names are prefixed with `ext_`: a plugin name is globally unique and becomes a directory name, so a bundle called `memory` would otherwise collide with the built-in memory plugin.
+Installed bundles live in `bundles/<bundle-name>/` under the configuration directory. Each gets its own card in the settings page under [External plugins](plugins/external.md) and its own on/off switch. You can install and uninstall from there too: entering a server-local path in `source` and clicking Install is equivalent to `install`; **Upload ZIP to install** uploads a `.zip` file straight from your browser. Picking a package in the uninstall dropdown and clicking **Uninstall package** matches `uninstall` (its data directory and on/off settings are kept, and it leaves the list after a restart). Plugin names are prefixed with `ext_`: a plugin name is globally unique and becomes a directory name, so a bundle called `memory` would otherwise collide with the built-in memory plugin.
 
 ### Signed updates
 

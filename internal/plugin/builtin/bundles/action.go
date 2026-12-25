@@ -12,17 +12,19 @@ import (
 )
 
 const (
-	actionInstall = "install"
-	actionRefresh = "refresh"
-	actionTrack   = "track"
-	actionUntrack = "untrack"
+	actionInstall    = "install"
+	actionInstallZip = "install_zip"
+	actionUninstall  = "uninstall"
+	actionRefresh    = "refresh"
+	actionTrack      = "track"
+	actionUntrack    = "untrack"
 )
 
 const handshakeTimeout = 120 * time.Second
 
 func knownAction(key string) bool {
 	switch key {
-	case actionInstall, actionRefresh, actionTrack, actionUntrack:
+	case actionInstall, actionInstallZip, actionUninstall, actionRefresh, actionTrack, actionUntrack:
 		return true
 	}
 	return false
@@ -36,6 +38,21 @@ func (p *Plugin) Actions() []plugin.ActionDef {
 			Description: "装上面那一栏填的插件包。装完会连一次它声明的 MCP server 取工具清单——" +
 				"那一步会在本机执行插件包里写的命令。",
 			Detail: p.installedSummary(),
+		},
+		{
+			Key:   actionInstallZip,
+			Label: "上传 ZIP 安装",
+			Description: "从浏览器选一个本地 .zip 插件包上传安装。装完会连一次它声明的 MCP server 取工具清单——" +
+				"那一步会在本机执行插件包里写的命令。",
+			Detail: p.installedSummary(),
+			Accept: ".zip",
+		},
+		{
+			Key:         actionUninstall,
+			Label:       "卸载插件包",
+			Description: "卸载上方选中的插件包：删除包目录、工具缓存与更新来源绑定，保留数据目录和开关状态，重启后从插件列表移除。",
+			Detail:      p.installedSummary(),
+			Confirm:     "确定卸载当前选中的插件包？磁盘上的插件包会立即删除，重启后不再加载。",
 		},
 		{
 			Key:   actionRefresh,
@@ -70,6 +87,12 @@ func (p *Plugin) StartAction(ctx context.Context, key string) error {
 		if first == "" {
 			return p.fail(key, fmt.Errorf("%s", i18n.T(lang, "plugin.bundles.err.no_source", "先在上面那一栏填上插件包的路径")))
 		}
+	case actionUninstall:
+		// 只认本次弹窗里刚选的草稿值，不回落到保存过的值——卸载的是用户眼前选的那个包。
+		first = strings.TrimSpace(plugin.ActionValueOr(values, "uninstall_name", ""))
+		if first == "" {
+			return p.fail(key, fmt.Errorf("%s", i18n.T(lang, "plugin.bundles.err.no_uninstall_name", "先在下拉里选择要卸载的插件包")))
+		}
 	case actionTrack:
 		first = strings.TrimSpace(plugin.ActionValueOr(values, "update_name", p.savedString("update_name")))
 		second = strings.TrimSpace(plugin.ActionValueOr(values, "update_url", p.savedString("update_url")))
@@ -90,6 +113,8 @@ func (p *Plugin) StartAction(ctx context.Context, key string) error {
 	pendingMessage := i18n.T(lang, "plugin.bundles.step.working", "操作进行中 …")
 	if key == actionInstall {
 		pendingMessage = i18n.Tf(lang, "plugin.bundles.step.installing", "正在安装 %s …", first)
+	} else if key == actionUninstall {
+		pendingMessage = i18n.Tf(lang, "plugin.bundles.step.uninstalling", "正在卸载 %s …", first)
 	} else if key == actionRefresh {
 		pendingMessage = i18n.T(lang, "plugin.bundles.step.connecting", "正在连接已装的插件包 …")
 	}
@@ -100,6 +125,8 @@ func (p *Plugin) StartAction(ctx context.Context, key string) error {
 	switch key {
 	case actionInstall:
 		go p.runInstall(seq, lang, first)
+	case actionUninstall:
+		go p.runUninstall(seq, lang, first)
 	case actionRefresh:
 		go p.runRefresh(seq, lang)
 	case actionTrack:
