@@ -213,9 +213,17 @@ The character can share a photo she took or saved when it fits the conversation,
 
 Put photos you are comfortable sharing in `<config dir>/plugins/album/photos/` and enable the plugin in Settings. The folder is created automatically on first use. **Inspect album** shows its path, group sizes, availability and cooldowns by domain, and reasons for skipping files. Listings check file metadata. Images are decoded when sending, resolving ambiguous names or inspecting the album in the background. Once a damaged image is detected, it stays hidden until its size or modification time changes. You can add or remove photos without restarting.
 
-- PNG, JPG, JPEG and GIF files up to 5 MB each are supported. Extensions are case insensitive. The album reads the top folder and one level of subfolders. It skips names starting with a dot, links outside the album and damaged images.
+- PNG, JPG, JPEG and GIF files up to 5 MB each are supported. Extensions are case insensitive. The album reads the top folder and one level of subfolders. It skips names starting with a dot, the reserved top-level folder `@`, links outside the album and damaged images.
 - A file named `Rain at the window.jpg` has no group and starts with the caption “Rain at the window”. The group for `Food and coffee/Oden.png` is “Food and coffee”. Each relative path identifies one photo. Moving or renaming a file gives it a new identity.
-- **Character state** lists recently sent photos first, with up to 20 photos per persona. Long captions can reduce the number shown. The editor opens the full caption and accepts up to 200 characters. Clear it to restore the file name. All personas share photos and captions, which are stored in `captions.json`. The character uses paths and captions to choose a photo. Mentioning the scene, season and time of day can help her choose.
+- **Character state** lists recently sent photos first, with up to 20 photos per persona. Long captions can reduce the number shown. The editor opens the full caption and accepts up to 200 characters. Clear it to restore the file name, and auto-captions will not refill it for that unchanged file. Manually placed photos and captions are shared across personas and stored in `captions.json`; collected photos are isolated by persona, as described below. The character uses paths and captions to choose a photo. Mentioning the scene, season and time of day can help her choose.
+
+### Keeping photos the other person sends
+
+The character can call `collect_photo` to save a photo you sent in the current conversation. Leaving `image` out picks the most recent user image the current persona can read; you can also name a specific session image file. An optional `caption` holds up to 200 characters. Only PNG, JPG and GIF images up to 5 MB are accepted. Photos the character itself sent are never collected, and collecting the same image twice does not store a duplicate file.
+
+- Files are named by content hash and stored under `<config dir>/plugins/album/`: shared-domain collections (no visibility tag) go into `collected/`, while a tagged persona's collections go into `collected-<tag>/` alongside it. Their album IDs start with `@` or `@<tag>`, which is also the group prefix for filtering.
+- **Visibility matches conversation history**: a photo collected under one persona tag is visible only to that tag and scopes that can read it (both personas can see shared collections, while the outer persona cannot see the inner persona's collections). It never appears in the outer persona's list, `send_photo` choices or Character state block. User images are also filtered by the visibility tag of the message that carried them, so a persona cannot collect from a message it cannot read, and error messages do not distinguish missing from unreadable.
+- In **Character state**, collected photos support editing the caption and **Remove from album**, which deletes the stored album copy while keeping entries already recorded in the day timeline. Send cooldowns stay per-domain in `sent.json`.
 
 ### Choosing and sharing
 
@@ -226,12 +234,21 @@ Put photos you are comfortable sharing in `<config dir>/plugins/album/photos/` a
 - Each visibility domain has its own `sent.json` and `history.json`. **Character state** lets you reset one photo for one persona. **Reset send records** permanently clears send counts and cooldowns across all personas. Both actions preserve captions and timeline entries. Captions remain editable if the send records are damaged. **Back up and reset** saves the damaged file, resets the selected photo and keeps recoverable records for other photos in that domain.
 - The day timeline shows the original caption and note by local date. Each domain keeps up to 600 entries from the last 90 days. A photo links back to its row in Character state while it remains in the album. Removing it leaves the timeline entry in place.
 
+### Automatic captions
+
+`auto_caption` is off by default and must be turned on explicitly for background batches to run. You can also click **Generate captions** on the plugin card at any time to run one batch immediately (up to 20 photos; the button does not require the background switch). It writes one visual caption into `captions.json` for photos that have none (including collected ones), never overwriting captions you wrote. Broken images are skipped with their file stamp remembered. Every model call in manual or background batches is recorded in the usage ledger and subject to the monthly budget (when the budget runs out the batch stops and the next check moves on).
+
+- **Which model**: same as other helper completions. Non-interactive calls try the `helper` model first and fall back to the primary chain when `helper` is unset. When `helper` is set, it needs to support images: a non-retryable error such as an unsupported-image 400 does not fall back to the primary chain, just as with `Complete`, and that photo counts as failed. When no image-capable helper call is available, the button reports an error.
+- **Privacy and pacing**: once enabled, photos are sent to the chosen model provider (including third-party providers) as part of the request. Background runs check at most one batch of 4 photos every 30 minutes, never during the first 2 minutes after startup. Each photo has its own timeout, and caption failures do not affect sharing photos.
+- If you write or clear a caption while a batch is running, the plugin re-checks before saving and does not overwrite your edit. Clicking the button again while a batch is running does not start a second concurrent batch.
+
 | Setting | Default | Range | Description |
 |---|---|---|---|
 | `cooldown_days` | 30 | 0–365 | Days to wait before resending a photo. Set to 0 to send each photo only once |
 | `max_per_turn` | 1 | 1–2 | Maximum photos sent in a turn |
 | `max_list` | 12 | 4–30 | Maximum photos listed each turn |
 | `max_inject_bytes` | 2048 | 512–8192 | Byte limit for the album list per turn |
+| `auto_caption` | off | on / off | Generate visual captions in the background for photos without one; sends photos to the model provider |
 
 ## Body sense (body_sense plugin)
 

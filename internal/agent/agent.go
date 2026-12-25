@@ -394,6 +394,16 @@ func (a *Agent) recordUsage(ctx context.Context, kind, provider, model string, u
 // Complete 按交互标记选取模型做一次一问一答的辅助调用：不带工具、不启用思考、不写入任何会话。
 // 供插件完成提炼、归类这类内部工作，与用户对话相互独立。
 func (a *Agent) Complete(ctx context.Context, prompt string) (string, error) {
+	return a.complete(ctx, prompt, nil)
+}
+
+// CompleteImages 与 Complete 相同，只是随提示词附带图片。供插件做看图归类、生成
+// 画面描述这类非交互辅助工作；插件负责在用户显式开启的功能里调用。
+func (a *Agent) CompleteImages(ctx context.Context, prompt string, images []llm.ImagePart) (string, error) {
+	return a.complete(ctx, prompt, images)
+}
+
+func (a *Agent) complete(ctx context.Context, prompt string, images []llm.ImagePart) (string, error) {
 	targets, helper, _, opts := a.snapshot()
 	if !plugin.IsInteractive(ctx) {
 		targets = prependTarget(helper, targets)
@@ -410,7 +420,7 @@ func (a *Agent) Complete(ctx context.Context, prompt string) (string, error) {
 		if err := a.budgetBlocked(ctx, plugin.IsInteractive(ctx), false); err != nil {
 			return "", err
 		}
-		out, u, err := a.completeOne(ctx, t, prompt)
+		out, u, err := a.completeOne(ctx, t, prompt, images)
 		if err == nil {
 			a.recordUsage(ctx, usage.KindHelper, t.ProviderName, t.Options.Model, u)
 			return out, nil
@@ -432,10 +442,10 @@ func (a *Agent) Complete(ctx context.Context, prompt string) (string, error) {
 	return "", lastErr
 }
 
-func (a *Agent) completeOne(ctx context.Context, t ModelTarget, prompt string) (string, *llm.Usage, error) {
+func (a *Agent) completeOne(ctx context.Context, t ModelTarget, prompt string, images []llm.ImagePart) (string, *llm.Usage, error) {
 	events, err := t.Provider.ChatStream(ctx, llm.ChatRequest{
 		Model:       t.Options.Model,
-		Messages:    []llm.Message{{Role: llm.RoleUser, Content: prompt}},
+		Messages:    []llm.Message{{Role: llm.RoleUser, Content: prompt, Images: images}},
 		Temperature: t.Options.Temperature,
 		MaxTokens:   t.Options.MaxTokens,
 		Thinking:    "off",

@@ -255,6 +255,11 @@ func (m *Manager) initCtxFor(name string) InitContext {
 			return base(WithTurnOrigin(ctx, name), prompt)
 		}
 	}
+	if base := m.ictx.CompleteImages; base != nil {
+		ictx.CompleteImages = func(ctx context.Context, prompt string, images []llm.ImagePart) (string, error) {
+			return base(WithTurnOrigin(ctx, name), prompt, images)
+		}
+	}
 	if base := m.ictx.Compact; base != nil {
 		// 压缩同样会花掉一次模型调用，来源得能回答「是谁让你压的」。
 		// 它不执行工具，因此与 Complete 一样不影响任何按轮次来源放行的门禁。

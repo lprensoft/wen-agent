@@ -14,12 +14,18 @@ import (
 	"wen/internal/i18n"
 	"wen/internal/imbot"
 	"wen/internal/plugin"
+	"wen/internal/session"
 )
 
 type settings struct {
 	lang, root, base, captions string
+	collect, captionState      string
 	days, perTurn, list, bytes int
 	now                        func() time.Time
+	started                    time.Time
+	autoCaption                bool
+	completeImages             plugin.CompleteImagesFunc
+	sessions                   *session.Store
 	generation                 uint64
 	active                     bool
 }
@@ -30,7 +36,7 @@ type Plugin struct {
 	turnSent map[string]int
 	sending  map[sendKey]bool
 
-	storeMu  sync.Mutex // 串行化三个文件的读改写，不跨网络调用
+	storeMu  sync.Mutex // 串行化各 JSON 状态文件的读改写，不跨网络调用
 	memSent  map[string]map[string]sentRecord
 	scanMu   sync.Mutex
 	badCache map[string]fileStamp
@@ -41,6 +47,12 @@ type Plugin struct {
 	inspectRunning int
 	inspectDone    chan struct{}
 	cancelInspect  context.CancelFunc
+
+	capLoopCancel context.CancelFunc
+	cancelCapAct  context.CancelFunc
+	capSeq        uint64
+	capBusy       bool
+	capWG         sync.WaitGroup
 }
 
 func New() *Plugin { return &Plugin{} }
@@ -65,6 +77,8 @@ func (*Plugin) ConfigFields() []plugin.ConfigField {
 			Label: "每轮最多列出", Description: "每轮让角色看到几张照片的信息，优先列出未发过的。"},
 		{Key: "max_inject_bytes", Type: plugin.FieldInt, Default: 2048, Min: plugin.IntPtr(512), Max: plugin.IntPtr(8192),
 			Label: "清单字节上限", Description: "每轮相册清单占用的字节数上限。超出时先省略说明，再减少条数。"},
+		{Key: "auto_caption", Type: plugin.FieldBool, Default: false,
+			Label: "自动生成照片说明", Description: "后台用模型为还没写说明的照片（含收藏的照片）生成画面说明。优先使用辅助模型，未配辅助模型时用主模型；会产生模型费用并把照片发给模型服务。"},
 	}
 }
 
@@ -80,19 +94,36 @@ func (p *Plugin) Init(ic plugin.InitContext, cfg map[string]any) error {
 	if ic.Clock != nil {
 		now = ic.Clock.Now
 	}
-	p.actMu.Lock()
-	defer p.actMu.Unlock()
+	var sessions *session.Store
+	if ic.SessionDir != "" {
+		store, err := session.NewStore(ic.SessionDir)
+		if err != nil {
+			i18n.Logf(ic.Lang, "log.album.sessions", "相册打开会话目录失败，收藏照片功能不可用：%v", err)
+		} else {
+			sessions = store
+		}
+	}
+	autoCaption := plugin.CfgBool(cfg, "auto_caption", false) && ic.CompleteImages != nil
+
 	p.mu.Lock()
-	defer p.mu.Unlock()
+	if p.capLoopCancel != nil {
+		p.capLoopCancel()
+		p.capLoopCancel = nil
+	}
 	p.cfg = settings{
 		generation: p.cfg.generation, active: true,
-		lang: ic.Lang, root: root, now: now,
-		base:     filepath.Join(ic.StateDir, "state"),
-		captions: filepath.Join(ic.StateDir, "captions.json"),
-		days:     plugin.CfgInt(cfg, "cooldown_days", 30),
-		perTurn:  plugin.CfgInt(cfg, "max_per_turn", 1),
-		list:     plugin.CfgInt(cfg, "max_list", 12),
-		bytes:    plugin.CfgInt(cfg, "max_inject_bytes", 2048),
+		lang: ic.Lang, root: root, now: now, started: now(),
+		base:           filepath.Join(ic.StateDir, "state"),
+		captions:       filepath.Join(ic.StateDir, "captions.json"),
+		collect:        filepath.Join(ic.StateDir, "collected"),
+		captionState:   filepath.Join(ic.StateDir, "caption_auto.json"),
+		autoCaption:    autoCaption,
+		completeImages: ic.CompleteImages,
+		sessions:       sessions,
+		days:           plugin.CfgInt(cfg, "cooldown_days", 30),
+		perTurn:        plugin.CfgInt(cfg, "max_per_turn", 1),
+		list:           plugin.CfgInt(cfg, "max_list", 12),
+		bytes:          plugin.CfgInt(cfg, "max_inject_bytes", 2048),
 	}
 	if !ic.Reload || p.turnSent == nil {
 		p.turnSent = make(map[string]int)
@@ -100,6 +131,15 @@ func (p *Plugin) Init(ic plugin.InitContext, cfg map[string]any) error {
 	if p.sending == nil {
 		p.sending = make(map[sendKey]bool)
 	}
+	s := p.cfg
+	manual := ic.ManualTime
+	if s.autoCaption && !manual {
+		var ctx context.Context
+		ctx, p.capLoopCancel = context.WithCancel(context.Background())
+		p.capWG.Add(1)
+		go p.captionLoop(ctx, s)
+	}
+	p.mu.Unlock()
 	return nil
 }
 
@@ -112,7 +152,7 @@ func (p *Plugin) settings() settings {
 func (s settings) at(ctx context.Context) time.Time { return clock.NowOr(ctx, s.now) }
 
 func (p *Plugin) Tools() []plugin.Tool {
-	return []plugin.Tool{&listTool{p}, &sendTool{p, imbot.SendTurnImage}}
+	return []plugin.Tool{&listTool{p}, &sendTool{p, imbot.SendTurnImage}, &collectTool{p}}
 }
 
 func (p *Plugin) clearTurn(id string) {
@@ -134,11 +174,20 @@ func (p *Plugin) Stop() {
 	p.cfg.active = false
 	p.cfg.generation++
 	clear(p.turnSent)
+	if p.capLoopCancel != nil {
+		p.capLoopCancel()
+		p.capLoopCancel = nil
+	}
 	p.mu.Unlock()
 	p.inspectSeq++
 	if p.cancelInspect != nil {
 		p.cancelInspect()
 		p.cancelInspect = nil
+	}
+	p.capSeq++
+	if p.cancelCapAct != nil {
+		p.cancelCapAct()
+		p.cancelCapAct = nil
 	}
 	p.actions = nil
 	done := p.inspectDone
@@ -148,5 +197,14 @@ func (p *Plugin) Stop() {
 		case <-done:
 		case <-time.After(2 * time.Second):
 		}
+	}
+	waited := make(chan struct{})
+	go func() {
+		p.capWG.Wait()
+		close(waited)
+	}()
+	select {
+	case <-waited:
+	case <-time.After(2 * time.Second):
 	}
 }

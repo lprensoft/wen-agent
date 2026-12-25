@@ -188,6 +188,11 @@ func (p *Plugin) domainsLocked(s settings) ([]string, error) {
 			tags[tag] = true
 		}
 	}
+	for _, tag := range plugin.ReadDomains(s.collect, plugin.Scope{}) {
+		if plugin.ValidDomainTag(tag) {
+			tags[tag] = true
+		}
+	}
 	return slices.Sorted(maps.Keys(tags)), nil
 }
 

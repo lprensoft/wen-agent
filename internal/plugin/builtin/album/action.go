@@ -17,17 +17,19 @@ import (
 const (
 	inspectAlbum = "inspect_album"
 	resetSent    = "reset_sent"
+	captionNow   = "caption_photos"
 )
 
 func (p *Plugin) Actions() []plugin.ActionDef {
 	return []plugin.ActionDef{
 		{Key: inspectAlbum, Label: "看看相册", Description: "查看可发送的照片、分组和无法使用的文件。照片目录：", Detail: p.settings().root},
+		{Key: captionNow, Label: "生成照片说明", Description: "给还没写说明的照片（含收藏的照片）生成画面说明，每次最多 20 张，优先使用辅助模型。生成的说明可在角色状态页修改。"},
 		{Key: resetSent, Label: "重置已发记录", Description: "清除所有人格的照片发送记录并解除冷却，保留说明和「她的一天」。此操作不可撤销。"},
 	}
 }
 
 func (p *Plugin) ActionState(key string) (plugin.ActionState, error) {
-	if key != inspectAlbum && key != resetSent {
+	if key != inspectAlbum && key != resetSent && key != captionNow {
 		return plugin.ActionState{}, plugin.UnknownAction(p.settings().lang, key)
 	}
 	p.actMu.Lock()
@@ -40,7 +42,7 @@ func (p *Plugin) ActionState(key string) (plugin.ActionState, error) {
 
 func (p *Plugin) StartAction(ctx context.Context, key string) error {
 	s := p.settings()
-	if key != inspectAlbum && key != resetSent {
+	if key != inspectAlbum && key != resetSent && key != captionNow {
 		return plugin.UnknownAction(s.lang, key)
 	}
 	p.actMu.Lock()
@@ -50,6 +52,37 @@ func (p *Plugin) StartAction(ctx context.Context, key string) error {
 	}
 	if p.actions == nil {
 		p.actions = make(map[string]plugin.ActionState)
+	}
+	if key == captionNow {
+		if s.completeImages == nil {
+			msg := i18n.T(s.lang, "plugin.album.caption_no_model", "看图辅助调用当前不可用，无法生成照片说明。")
+			p.actions[key] = plugin.ActionState{Status: plugin.ActionError, Message: msg}
+			p.actMu.Unlock()
+			return errors.New(msg)
+		}
+		if p.cancelCapAct != nil {
+			p.cancelCapAct()
+		}
+		p.capSeq++
+		seq := p.capSeq
+		work, cancel := context.WithTimeout(clock.With(context.Background(), clock.From(ctx)), captionActionTimeout)
+		p.cancelCapAct = cancel
+		p.actions[key] = plugin.ActionState{Status: plugin.ActionPending, Message: i18n.T(s.lang, "plugin.album.caption_running", "正在生成照片说明 …")}
+		p.capWG.Add(1)
+		p.actMu.Unlock()
+		go func() {
+			defer p.capWG.Done()
+			defer cancel()
+			okN, failN, err := p.runCaptionBatch(work, s, s.at(work), captionManualLimit)
+			p.actMu.Lock()
+			defer p.actMu.Unlock()
+			if seq != p.capSeq || p.actions == nil {
+				return
+			}
+			p.cancelCapAct = nil
+			p.actions[captionNow] = p.captionResult(s.lang, okN, failN, err)
+		}()
+		return nil
 	}
 	p.actions[key] = plugin.ActionState{Status: plugin.ActionPending}
 	if key == resetSent {
@@ -103,6 +136,26 @@ func (p *Plugin) finishInspect(seq uint64, s settings, msg string, err error) {
 		st = plugin.ActionState{Status: plugin.ActionError, Message: s.stateError(s.lang, err).Error()}
 	}
 	p.actions[inspectAlbum] = st
+}
+
+func (p *Plugin) captionResult(lang string, okN, failN int, err error) plugin.ActionState {
+	switch {
+	case errors.Is(err, errCaptionBusy):
+		return plugin.ActionState{Status: plugin.ActionError, Message: i18n.T(lang, "plugin.album.caption_busy", "已有一批照片正在生成说明，请稍后再试。")}
+	case errors.Is(err, plugin.ErrBudgetExceeded):
+		return plugin.ActionState{Status: plugin.ActionError, Message: i18n.Tf(lang, "plugin.album.caption_partial_budget", "本月模型预算已达上限。本次已生成 %d 张的说明。", okN)}
+	case errors.Is(err, plugin.ErrTurnNotStarted):
+		return plugin.ActionState{Status: plugin.ActionError, Message: i18n.T(lang, "plugin.album.caption_not_started", "服务还没准备好，本次没有开始，请稍后再试。")}
+	case err != nil || okN == 0 && failN > 0:
+		return plugin.ActionState{Status: plugin.ActionError, Message: i18n.Tf(lang, "plugin.album.caption_failed", "没能生成照片说明（已生成 %d 张，%d 张失败）。请确认所选模型支持看图，且服务额度可用。", okN, failN)}
+	}
+	msg := i18n.Tf(lang, "plugin.album.caption_done", "已为 %d 张照片生成说明。", okN)
+	if okN == 0 && failN == 0 {
+		msg = i18n.T(lang, "plugin.album.caption_none", "没有需要生成说明的照片。")
+	} else if failN > 0 {
+		msg = i18n.Tf(lang, "plugin.album.caption_done_some", "已为 %d 张照片生成说明，另有 %d 张没能生成（可稍后再试或手动填写）。", okN, failN)
+	}
+	return plugin.ActionState{Status: plugin.ActionDone, Message: msg}
 }
 
 func (s settings) domainLabel(tag string) string {

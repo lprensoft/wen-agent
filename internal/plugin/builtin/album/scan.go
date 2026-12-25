@@ -13,10 +13,20 @@ import (
 	"wen/internal/imbot"
 	"wen/internal/llm"
 	"wen/internal/pathsafe"
+	"wen/internal/plugin"
 )
+
+// 收藏照片的 ID 用 @ 开头的保留前缀，避免与 photos/ 下的相对路径撞名；
+// 扫描 photos/ 时跳过顶层同名目录，保证 ID 在两类来源之间唯一。
+const collectedPrefix = "@"
 
 type photo struct {
 	ID, folder, title, caption string
+	dir, rel                   string // 所在目录与该目录内的文件名
+	collectTag                 string
+	stamp                      fileStamp
+	hasCaption                 bool
+	collected                  bool
 }
 
 type catalog struct {
@@ -65,6 +75,22 @@ func (p *Plugin) knownBad(id string, info os.FileInfo) bool {
 }
 
 func (p *Plugin) readPhoto(ctx context.Context, root, id string) (llm.ImagePart, error) {
+	return p.readPhotoCache(ctx, root, id, id)
+}
+
+func (p *Plugin) readAny(ctx context.Context, s settings, ph photo) (llm.ImagePart, error) {
+	root := ph.dir
+	if root == "" {
+		root = s.root
+	}
+	rel := ph.rel
+	if rel == "" {
+		rel = ph.ID
+	}
+	return p.readPhotoCache(ctx, root, rel, ph.ID)
+}
+
+func (p *Plugin) readPhotoCache(ctx context.Context, root, id, cacheKey string) (llm.ImagePart, error) {
 	var empty llm.ImagePart
 	if err := ctx.Err(); err != nil {
 		return empty, err
@@ -108,7 +134,7 @@ func (p *Plugin) readPhoto(ctx context.Context, root, id string) (llm.ImagePart,
 		if p.badCache == nil {
 			p.badCache = make(map[string]fileStamp)
 		}
-		p.badCache[id] = stamp(info)
+		p.badCache[cacheKey] = stamp(info)
 		p.scanMu.Unlock()
 	}
 	img.Name = filepath.Base(id)
@@ -147,7 +173,7 @@ func (p *Plugin) scan(ctx context.Context, s settings) (catalog, error) {
 				return err
 			}
 			name := entry.Name()
-			if strings.HasPrefix(name, ".") {
+			if strings.HasPrefix(name, ".") || (folder == "" && name == collectedPrefix) {
 				continue
 			}
 			id := filepath.ToSlash(filepath.Join(folder, name))
@@ -193,10 +219,14 @@ func (p *Plugin) scan(ctx context.Context, s settings) (catalog, error) {
 			}
 			title := strings.TrimSuffix(name, ext)
 			caption := strings.TrimSpace(captions[id])
-			if caption == "" {
+			hasCaption := caption != ""
+			if !hasCaption {
 				caption = title
 			}
-			out.photos = append(out.photos, photo{id, folder, title, caption})
+			out.photos = append(out.photos, photo{
+				ID: id, folder: folder, title: title, caption: caption,
+				dir: root, rel: rel, stamp: stamp(info), hasCaption: hasCaption,
+			})
 		}
 		return nil
 	}
@@ -240,4 +270,142 @@ func (p *Plugin) verify(ctx context.Context, s settings) (catalog, error) {
 	}
 	c.photos = good
 	return c, ctx.Err()
+}
+
+func collectedID(tag, name string) string {
+	if tag == "" {
+		return collectedPrefix + "/" + name
+	}
+	return collectedPrefix + tag + "/" + name
+}
+
+func collectFolder(tag string) string {
+	if tag == "" {
+		return collectedPrefix
+	}
+	return collectedPrefix + tag
+}
+
+// collectTagsFor 返回当前可见域能读到的收藏目录标签。ReadDomains 为「读全部」枚举
+// 已存在的目录，再经 CanRead 过滤，保证只读标签与消息历史的 CanRead 语义一致。
+func collectTagsFor(s settings, sc plugin.Scope) []string {
+	var out []string
+	for _, tag := range plugin.ReadDomains(s.collect, sc) {
+		if plugin.ValidDomainTag(tag) && sc.CanRead(tag) {
+			out = append(out, tag)
+		}
+	}
+	return out
+}
+
+// scanCollected 只扫各收藏域目录的扁平图片文件，目录不存在视为空。
+func (p *Plugin) scanCollected(ctx context.Context, s settings, tags []string) (catalog, error) {
+	var out catalog
+	if s.collect == "" {
+		return out, nil
+	}
+	captions, err := load[map[string]string](s.captions)
+	if err != nil {
+		return out, err
+	}
+	for _, tag := range tags {
+		if err := ctx.Err(); err != nil {
+			return out, err
+		}
+		if !plugin.ValidDomainTag(tag) {
+			continue
+		}
+		rawDir := plugin.DomainDir(s.collect, tag)
+		if _, err := os.Stat(rawDir); errors.Is(err, os.ErrNotExist) {
+			continue
+		}
+		dir, err := pathsafe.Real(rawDir)
+		if err != nil {
+			return out, err
+		}
+		entries, err := os.ReadDir(dir)
+		if err != nil {
+			return out, err
+		}
+		for _, entry := range entries {
+			if err := ctx.Err(); err != nil {
+				return out, err
+			}
+			name := entry.Name()
+			if strings.HasPrefix(name, ".") || entry.IsDir() {
+				continue
+			}
+			switch strings.ToLower(filepath.Ext(name)) {
+			case ".jpg", ".jpeg", ".png", ".gif":
+			default:
+				continue
+			}
+			rel, err := resolve(dir, name)
+			if err != nil {
+				continue
+			}
+			info, err := os.Stat(filepath.Join(dir, rel))
+			if err != nil || !info.Mode().IsRegular() {
+				continue
+			}
+			id := collectedID(tag, name)
+			if info.Size() > imbot.MaxImageBytes {
+				out.issues = append(out.issues, id+" · "+i18n.T(s.lang, "plugin.album.too_big", "超过 5 MB"))
+				continue
+			}
+			if p.knownBad(id, info) {
+				out.issues = append(out.issues, id+" · "+s.invalidImage())
+				continue
+			}
+			caption := strings.TrimSpace(captions[id])
+			hasCaption := caption != ""
+			if !hasCaption {
+				caption = i18n.T(s.lang, "plugin.album.collected_caption", "对方发来的照片")
+			}
+			out.photos = append(out.photos, photo{
+				ID: id, folder: collectFolder(tag), title: strings.TrimSuffix(name, filepath.Ext(name)),
+				caption: caption, dir: dir, rel: rel, collectTag: tag, stamp: stamp(info),
+				hasCaption: hasCaption, collected: true,
+			})
+		}
+	}
+	return out, ctx.Err()
+}
+
+// photosFor 汇总当前可见域可读的全部照片：共享根目录 + 当前域可读到的收藏目录。
+func (p *Plugin) photosFor(ctx context.Context, s settings, sc plugin.Scope) (catalog, error) {
+	c, err := p.scan(ctx, s)
+	if err != nil {
+		return c, err
+	}
+	cc, err := p.scanCollected(ctx, s, collectTagsFor(s, sc))
+	c.photos = append(c.photos, cc.photos...)
+	c.issues = append(c.issues, cc.issues...)
+	if err != nil {
+		return c, err
+	}
+	return c, ctx.Err()
+}
+
+// photosForDomain 给设置页按人格展示：共享收藏与本人格名下的收藏都归本人格可见，
+// 不替人格猜测跨人格可读白名单。
+func (p *Plugin) photosForDomain(ctx context.Context, s settings, tag string) (catalog, error) {
+	c, err := p.scan(ctx, s)
+	if err != nil {
+		return c, err
+	}
+	tags := []string{""}
+	if tag != "" {
+		tags = append(tags, tag)
+	}
+	cc, err := p.scanCollected(ctx, s, tags)
+	c.photos = append(c.photos, cc.photos...)
+	c.issues = append(c.issues, cc.issues...)
+	return c, err
+}
+
+// allPhotoIDs 列出所有域的收藏与根照片，供「她的一天」判断原照片是否还在。
+func (p *Plugin) allPhotos(ctx context.Context, s settings) ([]photo, error) {
+	c, err := p.photosFor(ctx, s, plugin.Scope{})
+	return c.photos, err
 }

@@ -32,7 +32,7 @@ Everything a plugin sends to the model — the prompts it injects, the block nam
 | | `unspoken` | What it has not said out loud | on |
 | | `bookshelf` | Reads the books you put on the shelf, and knows only what she has read | off |
 | | `phone` | Scrolls through the feeds you set up when she is free, and brings up what interests her | off |
-| | `album` | Shares photos from the local album when they fit the conversation | off |
+| | `album` | Shares album photos when they fit, and can keep photos the other person sends | off |
 | | `body_sense` | Per-part familiarity with touch, plus arousal and fatigue | on |
 | | `mood` | A mood moved by interaction and drifting back over time | on |
 | | `health` | The occasional everyday ailment, rising and falling over its course | on |

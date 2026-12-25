@@ -11,7 +11,6 @@ import (
 	"wen/internal/i18n"
 	"wen/internal/imbot"
 	"wen/internal/llm"
-	"wen/internal/pathsafe"
 	"wen/internal/plugin"
 	"wen/internal/prompt"
 )
@@ -80,12 +79,8 @@ func (p *Plugin) match(ctx context.Context, s settings, photos []photo, name str
 	var ids []string
 	var hit photo
 	if len(hits) > 1 {
-		root, err := pathsafe.Real(s.root)
-		if err != nil {
-			return photo{}, s.readError(err)
-		}
 		for _, ph := range hits {
-			if _, err := p.readPhoto(ctx, root, ph.ID); err != nil {
+			if _, err := p.readAny(ctx, s, ph); err != nil {
 				if ctx.Err() != nil {
 					return photo{}, ctx.Err()
 				}
@@ -150,7 +145,7 @@ func (t *sendTool) Execute(ctx context.Context, raw json.RawMessage) (string, er
 	if utf8.RuneCountInString(a.Note) > 60 {
 		return "", errors.New(prompt.T(s.lang, "prompt.album.long_note", "备注最多 60 字。"))
 	}
-	c, err := t.p.scan(ctx, s)
+	c, err := t.p.photosFor(ctx, s, plugin.ScopeFrom(ctx))
 	if err != nil {
 		return "", s.readError(err)
 	}
@@ -175,11 +170,7 @@ func (t *sendTool) Execute(ctx context.Context, raw json.RawMessage) (string, er
 	if readErr != nil {
 		return "", s.readError(readErr)
 	}
-	root, err := pathsafe.Real(s.root)
-	if err != nil {
-		return "", s.readError(err)
-	}
-	img, err := t.p.readPhoto(ctx, root, ph.ID)
+	img, err := t.p.readAny(ctx, s, ph)
 	if err != nil {
 		i18n.Logf(s.lang, "log.album.photo", "读取相册照片失败：%v", err)
 		return "", errors.New(prompt.T(s.lang, "prompt.album.invalid", "照片无法读取或校验失败，未发送。"))
