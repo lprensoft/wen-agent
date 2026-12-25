@@ -138,18 +138,22 @@ func (p *Plugin) finishInspect(seq uint64, s settings, msg string, err error) {
 	p.actions[inspectAlbum] = st
 }
 
+// captionResult 界面错误展示优先级：进行中 > 预算与写盘同时失败（两件事都说清）>
+// 进度读坏 / 写盘失败 > 单纯预算到限 > 服务未就绪 > 一般错误。
 func (p *Plugin) captionResult(lang string, okN, failN int, err error) plugin.ActionState {
 	switch {
 	case errors.Is(err, errCaptionBusy):
 		return plugin.ActionState{Status: plugin.ActionError, Message: i18n.T(lang, "plugin.album.caption_busy", "已有一批照片正在生成说明，请稍后再试。")}
-	case errors.Is(err, plugin.ErrBudgetExceeded):
-		return plugin.ActionState{Status: plugin.ActionError, Message: i18n.Tf(lang, "plugin.album.caption_partial_budget", "本月模型预算已达上限。本次已生成 %d 张的说明。", okN)}
-	case errors.Is(err, plugin.ErrTurnNotStarted):
-		return plugin.ActionState{Status: plugin.ActionError, Message: i18n.T(lang, "plugin.album.caption_not_started", "服务还没准备好，本次没有开始，请稍后再试。")}
+	case errors.Is(err, plugin.ErrBudgetExceeded) && (errors.Is(err, errCaptionWrite) || errors.Is(err, errCaptionBookRead)):
+		return plugin.ActionState{Status: plugin.ActionError, Message: i18n.Tf(lang, "plugin.album.caption_budget_write_failed", "本月模型预算已达上限，且自动标注进度同时写入失败（已生成 %d 张），上次执行时刻未能落盘，已进入退避。请先处理磁盘空间或权限问题。", okN)}
 	case errors.Is(err, errCaptionBookRead):
 		return plugin.ActionState{Status: plugin.ActionError, Message: i18n.T(lang, "plugin.album.caption_book_bad", "自动说明进度文件 caption_auto.json 损坏或无法读取，已停止本次生成（未继续调用模型）。请检查或移除该文件后再试。")}
 	case errors.Is(err, errCaptionWrite):
 		return plugin.ActionState{Status: plugin.ActionError, Message: i18n.T(lang, "plugin.album.caption_write_failed", "照片说明或自动标注进度写入磁盘失败（磁盘已满或权限不足），已停止本批生成并进入退避，未继续调用模型。请处理磁盘或权限后再试。")}
+	case errors.Is(err, plugin.ErrBudgetExceeded):
+		return plugin.ActionState{Status: plugin.ActionError, Message: i18n.Tf(lang, "plugin.album.caption_partial_budget", "本月模型预算已达上限。本次已生成 %d 张的说明。", okN)}
+	case errors.Is(err, plugin.ErrTurnNotStarted):
+		return plugin.ActionState{Status: plugin.ActionError, Message: i18n.T(lang, "plugin.album.caption_not_started", "服务还没准备好，本次没有开始，请稍后再试。")}
 	case err != nil || okN == 0 && failN > 0:
 		return plugin.ActionState{Status: plugin.ActionError, Message: i18n.Tf(lang, "plugin.album.caption_failed", "没能生成照片说明（已生成 %d 张，%d 张失败）。请确认所选模型支持看图，且服务额度可用。", okN, failN)}
 	}
