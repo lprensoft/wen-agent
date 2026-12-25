@@ -386,7 +386,7 @@ func TestAutoCaptionErrorBranches(t *testing.T) {
 		return "", errors.New("model does not support image input")
 	})
 	put(t, env2.p.settings().root, "b.png", pngData)
-	okN, failN, err := env2.p.runCaptionBatch(context.Background(), env2.p.settings(), env2.m.Now(), 5)
+	okN, failN, err := env2.p.runCaptionBatch(context.Background(), env2.p.settings(), env2.m.Now(), 5, false)
 	if err != nil || okN != 0 || failN != 1 {
 		t.Fatalf("failed batch: %d %d %v", okN, failN, err)
 	}
