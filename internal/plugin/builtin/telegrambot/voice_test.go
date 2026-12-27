@@ -216,4 +216,39 @@ func TestTelegramVoiceInboundASRAndFallback(t *testing.T) {
 	if got := voiceDownloads.Load(); got != beforeDownloads {
 		t.Fatalf("ASR 关闭时不应下载语音: %d -> %d", beforeDownloads, got)
 	}
+
+	// 4. P2-3：ASRActive 探针为 nil 也视为未启用：不下载语音，走原兜底提示
+	p.mu.Lock()
+	p.asrActive = nil
+	p.mu.Unlock()
+	if p.asrReady() {
+		t.Fatal("ASRActive 为 nil 时 asrReady 必须为 false")
+	}
+	nilProbeVoice := &updateMessage{MessageID: 13}
+	nilProbeVoice.Chat.ID, nilProbeVoice.Chat.Type = 42, "private"
+	nilProbeVoice.Voice = &voiceAttachment{FileID: "v3", FileSize: 100, MimeType: "audio/ogg"}
+	p.dispatch(context.Background(), update{UpdateID: 105, Message: nilProbeVoice})
+	deadline2 := time.After(3 * time.Second)
+	gotFallbackNil := false
+	for !gotFallbackNil {
+		select {
+		case txt := <-sentTexts:
+			if txt == "暂不支持该消息类型，请发文字。" {
+				gotFallbackNil = true
+			}
+		case <-deadline2:
+			t.Fatal("ASRActive=nil 时未收到原兜底提示")
+		}
+	}
+	if got := voiceDownloads.Load(); got != beforeDownloads {
+		t.Fatalf("ASRActive=nil 时不应下载语音: %d -> %d", beforeDownloads, got)
+	}
+}
+
+// 追加在现有测试文件末尾，借用前面 TestTelegramVoiceInboundASRAndFallback 的独立用例单独验证 asrReady。
+func TestTelegramASRActiveNilProbeIsFalse(t *testing.T) {
+	p := &Plugin{transcribe: func(context.Context, []byte, string) (string, error) { return "x", nil }, asrActive: nil}
+	if p.asrReady() {
+		t.Fatal("ASRActive 探针为 nil 时 asrReady 必须为 false")
+	}
 }

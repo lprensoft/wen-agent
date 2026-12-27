@@ -151,27 +151,21 @@ func (s *Server) testSpeechASR(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	saved := s.models.Speech()
-	asr := saved.ASR
-	vals := r.MultipartForm.Value
-	if v, ok := vals["type"]; ok && len(v) > 0 && strings.TrimSpace(v[0]) != "" {
-		asr.Type = v[0]
+	// 候选配置只从表单字段构造，APIKey 初值必须为空：旧 key 只能经 InheritSpeechKeys
+	// 在 base_url 没变时补进来，绝不把已存密钥带去新地址。非密钥字段以表单当前值为准，
+	// 显式清空即视为空（type 空串默认 openai_compat）。
+	asr := modelcfg.SpeechASR{
+		Enabled: true,
+		Type:    r.FormValue("type"),
+		BaseURL: r.FormValue("base_url"),
+		APIKey:  r.FormValue("api_key"),
+		Model:   r.FormValue("model"),
 	}
-	if v, ok := vals["base_url"]; ok && len(v) > 0 && strings.TrimSpace(v[0]) != "" {
-		asr.BaseURL = v[0]
-	}
-	if v, ok := vals["model"]; ok && len(v) > 0 && strings.TrimSpace(v[0]) != "" {
-		asr.Model = v[0]
-	}
-	if v, ok := vals["api_key"]; ok && len(v) > 0 {
-		asr.APIKey = v[0]
-	}
-	asr.Enabled = true
-	if asr.Type == "" {
+	if strings.TrimSpace(asr.Type) == "" {
 		asr.Type = llm.SpeechTypeOpenAI
 	}
 	cand := modelcfg.NormalizeSpeech(modelcfg.Speech{ASR: asr})
-	cand = modelcfg.InheritSpeechKeys(cand, saved)
+	cand = modelcfg.InheritSpeechKeys(cand, s.models.Speech())
 	asr = cand.ASR
 	if err := modelcfg.ValidateSpeech(lang, modelcfg.Speech{ASR: asr}); err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())

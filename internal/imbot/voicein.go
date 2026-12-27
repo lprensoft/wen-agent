@@ -10,13 +10,16 @@ import (
 	"wen/internal/plugin"
 )
 
-// asrTurnTimeout 是单条入站语音转写的超时上限。转写在按用户串行的 worker 里做，
-// 不阻塞其它用户，但也不能让一条坏语音无限挂住这个用户的队列。
+// asrTurnTimeout 是**每一段**语音转写的独立超时上限（不是所有段共用一个总预算，
+// 否则前一段慢掉后后面的段还没开始就已过期）。转写在按用户串行的 worker 里做，
+// 不加跨用户锁；外层仍受 Core 生命周期取消信号约束。
 const asrTurnTimeout = 90 * time.Second
 
 // transcribeItems 在按用户串行处理阶段把待转写语音转成文字并拼进正文。
-// 返回 false 表示这条消息已经在本地给出回执，不再进入模型轮次。
-// 无论哪条分支离开，msg.Audio 都会被清空，绝不落盘或发给模型。
+// 返回 false 表示这条消息已经在本地给出回执、不再进入模型轮次；返回 true 时
+// msg.Text 已合并所有成功转出的片段与原文字，失败的片段不会把成功片段或文字吞掉。
+// 顺序约定：正文始终是「原 msg.Text（非空时）+ 换行 + 按到达顺序拼接的成功转写片段」。
+// 无论哪条分支离开，msg.Audio 都被清空：正常路径只在内存流转，不进会话、不发给模型。
 func (c *Core) transcribeItems(ctx context.Context, msg *Message) bool {
 	items := msg.Audio
 	msg.Audio = nil
@@ -32,31 +35,44 @@ func (c *Core) transcribeItems(ctx context.Context, msg *Message) bool {
 		return true
 	}
 
-	actx, cancel := context.WithTimeout(ctx, asrTurnTimeout)
-	defer cancel()
-	var transcripts []string
+	// 对面是真人发来的语音：预算闸门必须按交互判定（如 skip_background 策略只停后台时
+	// 不能误拦真人语音）。只改局部变量派生的 ctx，不改变调用方后续普通逻辑的标记。
+	actxParent := plugin.WithInteractive(ctx)
+	var (
+		transcripts    []string
+		sawFailure     bool
+		budgetHit      bool
+		unavailableHit bool
+	)
 	for _, f := range items {
+		if ctx.Err() != nil {
+			sawFailure = true
+			break
+		}
 		if len(f.Data) == 0 {
+			// 畸形输入（空字节片段）稳健跳过，不调用转写也不 panic；整批无内容时走默认空转写分支。
 			continue
 		}
+		actx, cancel := context.WithTimeout(actxParent, asrTurnTimeout)
 		text, err := c.cfg.TranscribeAudio(actx, f.Data, f.FileName())
+		cancel()
 		if err != nil {
-			if errors.Is(err, plugin.ErrSpeechUnavailable) {
-				if strings.TrimSpace(msg.Text) == "" {
-					c.send(ctx, *msg, i18n.T(lang, "imbot.voice_unsupported", "暂不支持语音消息，请发文字。"))
-					return false
-				}
-				return true
-			}
-			if errors.Is(err, plugin.ErrBudgetExceeded) {
+			switch {
+			case errors.Is(err, plugin.ErrSpeechUnavailable):
+				unavailableHit = true
+			case errors.Is(err, plugin.ErrBudgetExceeded):
+				// 额度已到：不再继续烧后续片段；保留已转出的文本与原始文字，让文字轮次自己的闸门把关。
+				budgetHit = true
 				c.send(ctx, *msg, i18n.T(lang, "imbot.voice_budget",
 					"本月额度已达上限，这条语音暂未转写，请调整预算或稍后再试，也可以打字告诉我。"))
-				return false
+			default:
+				sawFailure = true
+				i18n.Logf(lang, "log.imbot.asr_failed", "%s: 语音转写失败: %v", c.cfg.PluginName, err)
 			}
-			i18n.Logf(lang, "log.imbot.asr_failed", "%s: 语音转写失败: %v", c.cfg.PluginName, err)
-			c.send(ctx, *msg, i18n.T(lang, "imbot.voice_failed",
-				"这条语音没能转写成功，请稍后再试或打字告诉我。"))
-			return false
+			if unavailableHit || budgetHit {
+				break
+			}
+			continue
 		}
 		if t := strings.TrimSpace(text); t != "" {
 			transcripts = append(transcripts, i18n.T(lang, "imbot.voice_prefix", "【语音】")+t)
@@ -64,10 +80,37 @@ func (c *Core) transcribeItems(ctx context.Context, msg *Message) bool {
 	}
 
 	voiceText := strings.Join(transcripts, "\n")
-	if strings.TrimSpace(voiceText) == "" {
-		c.send(ctx, *msg, i18n.T(lang, "imbot.voice_empty", "没听清这条语音，能再说一次或打字告诉我吗？"))
+	hasUserText := strings.TrimSpace(msg.Text) != ""
+	if voiceText == "" {
+		if hasUserText {
+			if !budgetHit && !unavailableHit {
+				// 预算提示上面已发过；失败与空转写各只发一次提示，再继续处理用户文字。
+				if sawFailure {
+					c.send(ctx, *msg, i18n.T(lang, "imbot.voice_failed_with_text",
+						"这条语音没能转写成功，先处理你发来的文字。"))
+				} else {
+					c.send(ctx, *msg, i18n.T(lang, "imbot.voice_empty_text",
+						"没听清这条语音，先处理你发来的文字。"))
+				}
+			}
+			return true
+		}
+		// 纯语音且一段都没转出来：只回对应提示一次，不进模型轮次。
+		switch {
+		case budgetHit:
+			return false // 预算提示已在循环里发过
+		case unavailableHit:
+			c.send(ctx, *msg, i18n.T(lang, "imbot.voice_unsupported", "暂不支持语音消息，请发文字。"))
+		case sawFailure:
+			c.send(ctx, *msg, i18n.T(lang, "imbot.voice_failed",
+				"这条语音没能转写成功，请稍后再试或打字告诉我。"))
+		default:
+			c.send(ctx, *msg, i18n.T(lang, "imbot.voice_empty", "没听清这条语音，能再说一次或打字告诉我吗？"))
+		}
 		return false
 	}
+
+	// 至少转出了一段：保留成功文本（若中途撞预算，上面的预算提示也已发出）。
 	msg.Text = strings.TrimSpace(msg.Text)
 	if msg.Text != "" {
 		msg.Text = msg.Text + "\n" + voiceText

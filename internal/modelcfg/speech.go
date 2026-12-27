@@ -2,6 +2,7 @@ package modelcfg
 
 import (
 	"fmt"
+	"net/url"
 	"strings"
 
 	"wen/internal/i18n"
@@ -138,10 +139,35 @@ func validateSpeechASR(lang string, e SpeechASR) error {
 	return nil
 }
 
+// sameSpeechBase 比较两个服务地址是否为同一处：scheme 与主机名忽略大小写、默认端口
+// （http:80 / https:443）归一；path 大小写敏感并去尾部斜杠。query 与 fragment 不参与
+// 服务地址身份（通常 base_url 不带 query）。无法解析或缺主机的地址不继承密钥。
 func sameSpeechBase(a, b string) bool {
-	return strings.EqualFold(
-		strings.TrimRight(strings.TrimSpace(a), "/"),
-		strings.TrimRight(strings.TrimSpace(b), "/"))
+	ua, errA := url.Parse(strings.TrimSpace(a))
+	ub, errB := url.Parse(strings.TrimSpace(b))
+	if errA != nil || errB != nil || ua.Hostname() == "" || ub.Hostname() == "" {
+		return false
+	}
+	if !strings.EqualFold(ua.Scheme, ub.Scheme) || !strings.EqualFold(ua.Hostname(), ub.Hostname()) {
+		return false
+	}
+	if effectivePort(ua) != effectivePort(ub) {
+		return false
+	}
+	return strings.TrimRight(ua.Path, "/") == strings.TrimRight(ub.Path, "/")
+}
+
+func effectivePort(u *url.URL) string {
+	if p := u.Port(); p != "" {
+		return p
+	}
+	switch strings.ToLower(u.Scheme) {
+	case "http":
+		return "80"
+	case "https":
+		return "443"
+	}
+	return ""
 }
 
 // InheritSpeechKeys 把留空的密钥用已保存的补上。TTS 与 ASR 各自独立判断：

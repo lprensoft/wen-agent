@@ -213,7 +213,7 @@ Anthropic 模式只回传**本轮**的思考块，已经结束的轮次只保留
 - **ASR 字段与接口**：必填 `base_url`、`model`，`voice` 不需要。请求以 multipart 发到 `POST {base_url}/audio/transcriptions`，文件字段 `file`（保留真实扩展名，如 `.oga`、`.ogg`、`.mp3`、`.webm`）、`model`、`response_format: "verbose_json"`，不传 `language` 让服务端自动识别语言。音频上限 25 MB。开启后 Telegram 的 `voice` 消息、Discord 的语音消息附件与 Slack 的语音 clip 会被转写；普通以文件形式上传的音频不受影响。
 - **服务商兼容性**：需要服务商兼容 OpenAI 的 `/audio/speech`（返回 `audio/mpeg` 音频字节）与 `/audio/transcriptions`（返回带 `text` 字段的 JSON，`verbose_json` 形状）。Telegram 原生语音通常是 ogg/opus（`file_path` 后缀 `.oga`），所选的 ASR 服务商必须支持该扩展名，否则换支持 `.oga` 的服务或模型；Telegram 出站 MP3 直接交给 `sendVoice`，无需本地转码。
 - **测试按钮**：TTS 测试用表单里未保存的参数合成一句示例（可填自定义试听文本，留空用内置示例），直接在页面上用播放器试听；ASR 测试让你选一个本地音频文件上传转写并显示返回的 `text`。两者都不看 `enabled` 开关、不改动已保存配置；密钥留空时按继承规则补已存密钥。
-- **密钥继承**：与嵌入相同，界面只拿掩码，不回传明文 `api_key`。保存或测试时 `api_key` 留空，只有**对应子配置**（TTS 和 ASR 各自独立判断）的 `base_url` 没变才沿用已保存密钥；换了地址必须重填，防止把旧密钥发给另一家。`models.json` 权限为 0600，保存聊天提供商整档（`PUT /api/models`）不会动 `speech`。
+- **密钥继承**：与嵌入相同，界面只拿掩码，不回传明文 `api_key`。保存或测试时 `api_key` 留空，只有**对应子配置**（TTS 和 ASR 各自独立判断）的 `base_url` 没变才沿用已保存密钥。地址比较按解析后的 URL 判：scheme 与主机名忽略大小写、默认端口归一（`http:80` / `https:443`），**path 保持大小写敏感**并去尾部 `/`（`/TenantA` 与 `/tenanta` 算不同地址，不继承），query 与 fragment 不参与比较。换了地址必须重填，防止把旧密钥发给另一家。ASR 测试接口的非密钥字段始终以表单当前值为准，显式清空 `base_url` 会按空地址报 400 而不发请求。`models.json` 权限为 0600，保存聊天提供商整档（`PUT /api/models`）不会动 `speech`。
 - **保存即生效**：闭包每次调用现读配置，保存后不用重启、不用重开 `voice` 或 IM 插件。
 - **预算与用量入账**：TTS 与 ASR 调用前都先过月度预算闸门（被拦截时不发请求，返回预算上限提示）。TTS 接口只返回 MP3 音频字节、没有 token 用量回传，因此**不虚构 token 入账**；ASR 若返回了 `usage` 对象，则按 `helper` 类型记入用量账本（`provider` 取服务地址主机名），没返回 `usage` 则不记。设置页的语音测试与模型试连、嵌入测试一样不额外入账。
 

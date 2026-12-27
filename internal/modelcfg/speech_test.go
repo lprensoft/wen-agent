@@ -121,3 +121,27 @@ func TestSpeechValidationAndActive(t *testing.T) {
 		t.Fatal("Enabled=false 时 Active 必须为 false")
 	}
 }
+
+func TestSameSpeechBaseURLComparison(t *testing.T) {
+	cases := []struct {
+		name string
+		a, b string
+		want bool
+	}{
+		{"默认 https 端口与尾斜杠归一", "https://example.com:443/v1", "https://example.com/v1/", true},
+		{"默认 http 端口与主机大小写", "HTTP://EXAMPLE.com:80/v1", "http://example.com/v1", true},
+		{"路径大小写敏感不继承", "https://example.com/TenantA/v1", "https://example.com/tenanta/v1", false},
+		{"显式非默认端口不同", "https://example.com:8443/v1", "https://example.com/v1", false},
+		{"不同主机不继承", "https://a.example.com/v1", "https://b.example.com/v1", false},
+		{"不同 scheme 不继承", "http://example.com/v1", "https://example.com/v1", false},
+		{"query 与 fragment 不参与地址身份", "https://example.com/v1?x=1", "https://example.com/v1?x=2#f", true},
+		{"空地址或非法地址不继承", "", "", false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := sameSpeechBase(tc.a, tc.b); got != tc.want {
+				t.Fatalf("sameSpeechBase(%q, %q) = %v，期望 %v", tc.a, tc.b, got, tc.want)
+			}
+		})
+	}
+}

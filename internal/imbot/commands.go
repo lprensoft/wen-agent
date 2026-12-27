@@ -91,6 +91,7 @@ func (c *Core) chat(ctx context.Context, msg Message) {
 	tctx = withTurnSession(tctx, sid) // 分通道路由按会话裁决媒体出口
 	reacts := &reactState{}
 	tctx = plugin.WithReplyReaction(tctx, c.turnReactFunc(tctx, msg, sid, reacts))
+	tctx = withTurnVoiceDelivery(tctx, &turnVoiceDelivery{})
 	// 按配置转发过程通知：思考链、工具调用（仅名字）。同步发送保证与最终回复的顺序
 	if c.cfg.ShowThinking || c.cfg.ShowTools {
 		// 过程通知与最终回复走同一条出口：装了分通道路由时，思考链跟着回复一起
@@ -143,8 +144,9 @@ func (c *Core) chat(ctx context.Context, msg Message) {
 		return
 	}
 	if strings.TrimSpace(final) == "" {
-		// 已用表情回应过的一轮，没有文字是正常的：对方已经看到了回应，不再补一句
-		if reacts.reacted() {
+		// 已用表情回应过、或本轮已经通过 send_voice 把语音真实发到外部通道的轮次，
+		// 没有文字是正常的：对方已经收到了语音/回应，不再补「（本轮没有文本回复）」。
+		if reacts.reacted() || turnVoiceDelivered(tctx) {
 			return
 		}
 		final = i18n.T(c.cfg.Lang, "imbot.no_reply", "（本轮没有文本回复）")

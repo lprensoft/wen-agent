@@ -10,7 +10,7 @@
 | GET | `/api/sessions/{id}` | 会话历史消息（图片只给 `name` / `media_type` / `size`，文件与语音只给 `name` / `stored` / `media_type` / `size`，不含字节；助手发出去的语音在 `audio` 字段） |
 | PUT | `/api/sessions/{id}` | 修改会话的界面整理信息：`{"title","pinned","archived"}` 均可选，只改提供的项。`title` 去掉首尾空白后不能为空且不超过 80 字；返回更新后的会话 meta |
 | GET | `/api/sessions/{id}/images/{name}` | 返回会话里一张聊天图片的原始字节 |
-| GET | `/api/sessions/{id}/files/{name}` | 默认以附件下载方式返回会话里一份普通文件的原始字节；带 `?inline=1` 时不设 `Content-Disposition: attachment`，按扩展名给 `Content-Type`（`.mp3` → `audio/mpeg`）并经 `http.ServeContent` 支持 HTTP Range（拖动进度返回 206），供 `<audio>` 内联播放。路径名校验与默认下载一致，拒绝目录穿越 |
+| GET | `/api/sessions/{id}/files/{name}` | 默认以附件下载方式返回会话里一份普通文件的原始字节。`?inline=1` 内联播放严格只白名单放行 `.mp3`（`Content-Type: audio/mpeg`、不设 `Content-Disposition: attachment`，经 `http.ServeContent` 支持 HTTP Range 返回 206）；其它扩展名（含 `.html`、`.svg`、`.htm`）即使带 `inline=1` 也一律回落原 attachment 分支，防止同源脚本执行。路径名校验与默认下载一致，拒绝目录穿越 |
 | DELETE | `/api/sessions/{id}` | 删除会话 |
 | POST | `/api/sessions/cleanup-background` | 清理后台会话：请求 `{"ids":[id...]}` 为确认框列出的候选会话，服务端在会话轮次锁内重新核对「由插件创建、从未有真人交互、未归档」且会话里没有普通用户消息后才删除会话及附件，条件不满足或会话正在跑轮次的跳过；返回 `{"deleted":[id...],"failed":n}`，跳过的既不计入 `deleted` 也不计入 `failed` |
 | POST | `/api/chat` | `{"session_id","message","images","files","retry_of"}` → SSE 流（`delta` / `thinking` / `tool_start` / `tool_result` / `confirm_request` / `confirm_done` / `compact_*` / `done` / `error`）。`images` 可省略，每项是 `{"media_type","data"}`，`data` 为 base64；`files` 可省略，每项是 `{"name","media_type","data"}`，`data` 为 base64；`retry_of` 可省略，取自 `error` 帧给出的那条用户消息时间戳：服务端在轮次锁内确认它仍是会话末尾的普通用户消息后，复用原消息与原附件重跑，不删除历史也不重新落盘附件，此时请求里的消息、图片与文件被忽略。`error` 帧在失败前尚未执行工具且可安全重试时带 `retryable: true`，需要按原消息重试时同时给出 `retry_of`；原消息的附件已从磁盘丢失时返回不可重试的错误并提示重新发送，不会按缺少附件的请求重跑。附件保存或用户消息落盘失败时，本次新建的附件一并删除 |
@@ -37,7 +37,7 @@
 | GET | `/api/speech` | 语音服务配置，返回 `{tts:{enabled,type,base_url,api_key_masked,has_api_key,model,voice},asr:{enabled,type,base_url,api_key_masked,has_api_key,model},types:[...]}`；绝不包含明文 `api_key` |
 | PUT | `/api/speech` | 保存语音配置 `{"tts":{enabled,type,base_url,api_key,model,voice},"asr":{enabled,type,base_url,api_key,model}}`，立即生效。`api_key` 留空且对应 `base_url` 没变时沿用已存密钥；开启项必填缺失返回 400。响应同 GET（只含掩码） |
 | POST | `/api/speech/tts/test` | 用请求体里未保存的 `tts` 表单参数合成一句示例（可选 `text` 字段指定试听句，留空用本地化示例），不看 `enabled` 开关；成功返回 `200 audio/mpeg` 原始音频字节，失败返回 400 `{"error":"…"}`（错误已脱敏） |
-| POST | `/api/speech/asr/test` | `multipart/form-data` 上传 `file` 音频字段（上限 25 MB），可选表单字段 `type` / `base_url` / `model` / `api_key`（非空覆盖，密钥留空按继承规则补已存值；不看 `enabled`）。调用转写返回 `{"text":"…"}`，失败返回 400 `{"error":"…"}` |
+| POST | `/api/speech/asr/test` | `multipart/form-data` 上传 `file` 音频字段（上限 25 MB）+ 表单字段 `type` / `base_url` / `model` / `api_key`（不看 `enabled`）。候选配置只从表单构造：非密钥字段一律以表单当前值为准（`type` 空串默认 `openai_compat`；显式清空或省略 `base_url` 即视为空地址，返回 400 且不发任何转写请求），绝不从已存配置回填非密钥字段；`api_key` 省略或留空时**只有 `base_url` 与已存配置相同才继承已存密钥**，换了 `base_url` 绝不带旧密钥（远程强制密钥地址因此返回 400 且不发请求，本机无密钥服务则不带 `Authorization` 发出请求）。成功返回 `{"text":"…"}`，失败返回 400 `{"error":"…"}` |
 | GET | `/api/usage` | 某个自然月的用量报告，`month=YYYY-MM`（默认本月）：合计、按日、按来源与按模型（模型键是「提供商 / 模型」，与价格表逐行对得上），附当前预算状态与 `usage.json` 里的设置。`degraded`、`settings_error` 与 `settings_stale` 分别说明报告不完整、设置读不出来、磁盘上的设置与运行中的预算不一致；`degraded` 只表示这次运行没有接上账本或设置读不出来，某个分片读不完整不会置它——那种情况看合计行上的 `totals.skipped_files`，大于 0 时合计可能偏少 |
 | PUT | `/api/usage/settings` | 保存预算设置并立即生效；只提交改过的字段（缺省保持原值），未知键与 `null` 一律拒绝，未超过 64 KB。返回 `{"settings","budget"}`；`usage.json` 由更新的版本写过时返回 409 |
 | GET | `/api/auth/status` | 访问控制状态（是否已设口令、当前请求是否已认证、是否对外监听），登录前即可访问 |

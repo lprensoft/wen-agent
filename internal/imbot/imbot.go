@@ -70,9 +70,11 @@ type Message struct {
 	// Files 是随消息下载好的普通文件。与图片一样由通道负责鉴权与大小限制，
 	// 骨架交给会话层落盘并在正文里留下路径说明。
 	Files []llm.FilePart
-	// Audio 是待转写的语音消息音频，只在进程内传给骨架做 ASR；转写后清空，
-	// 绝不作为普通文件落盘，也绝不直接发给模型。普通音频文件仍走 Files。
-	Audio []llm.FilePart
+	// Audio 是待转写的语音消息音频，只在内存传给骨架做 ASR；转写后立即清空，
+	// 绝不作为普通文件或会话内容落盘，也绝不直接发给模型（故 json:"-"）。
+	// 唯一的例外是 busy_hold 忙时扣留：与图片/文件一样由 heldMsg 在 0600 的
+	// held.json 里暂存字节，重启放行后再转写。普通音频文件仍走 Files。
+	Audio []llm.FilePart `json:"-"`
 	// Note 是收到了正文之外的东西时给用户的提示（如「暂不支持该消息类型」）。
 	// Text 为空且 Note 非空时，骨架把 Note 回过去就结束，不进队列。
 	Note string

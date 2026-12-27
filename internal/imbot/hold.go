@@ -65,6 +65,7 @@ func (h heldMsg) MarshalJSON() ([]byte, error) {
 		Msg      Message     `json:"msg"`
 		Images   []heldImage `json:"images,omitempty"`
 		Files    []heldFile  `json:"files,omitempty"`
+		Audio    []heldFile  `json:"audio,omitempty"`
 		Arrived  time.Time   `json:"arrived"`
 		Activity string      `json:"activity,omitempty"`
 		Sleeping bool        `json:"sleeping,omitempty"`
@@ -72,6 +73,7 @@ func (h heldMsg) MarshalJSON() ([]byte, error) {
 	msg := h.Msg
 	msg.Images = nil
 	msg.Files = nil
+	msg.Audio = nil
 	images := make([]heldImage, 0, len(h.Msg.Images))
 	for _, img := range h.Msg.Images {
 		images = append(images, heldImage{Name: img.Name, MediaType: img.MediaType, Size: img.Size, Data: img.Data})
@@ -80,7 +82,11 @@ func (h heldMsg) MarshalJSON() ([]byte, error) {
 	for _, f := range h.Msg.Files {
 		files = append(files, heldFile{Name: f.Name, MediaType: f.MediaType, Size: f.Size, Data: f.Data})
 	}
-	return json.Marshal(wire{Msg: msg, Images: images, Files: files, Arrived: h.Arrived, Activity: h.Activity, Sleeping: h.Sleeping})
+	audio := make([]heldFile, 0, len(h.Msg.Audio))
+	for _, a := range h.Msg.Audio {
+		audio = append(audio, heldFile{Name: a.Name, MediaType: a.MediaType, Size: a.Size, Data: a.Data})
+	}
+	return json.Marshal(wire{Msg: msg, Images: images, Files: files, Audio: audio, Arrived: h.Arrived, Activity: h.Activity, Sleeping: h.Sleeping})
 }
 
 func (h *heldMsg) UnmarshalJSON(raw []byte) error {
@@ -88,6 +94,7 @@ func (h *heldMsg) UnmarshalJSON(raw []byte) error {
 		Msg      Message     `json:"msg"`
 		Images   []heldImage `json:"images,omitempty"`
 		Files    []heldFile  `json:"files,omitempty"`
+		Audio    []heldFile  `json:"audio,omitempty"`
 		Arrived  time.Time   `json:"arrived"`
 		Activity string      `json:"activity,omitempty"`
 		Sleeping bool        `json:"sleeping,omitempty"`
@@ -105,6 +112,12 @@ func (h *heldMsg) UnmarshalJSON(raw []byte) error {
 	for _, f := range w.Files {
 		w.Msg.Files = append(w.Msg.Files, llm.FilePart{
 			Name: f.Name, MediaType: f.MediaType, Size: f.Size, Data: f.Data,
+		})
+	}
+	w.Msg.Audio = make([]llm.FilePart, 0, len(w.Audio))
+	for _, a := range w.Audio {
+		w.Msg.Audio = append(w.Msg.Audio, llm.FilePart{
+			Name: a.Name, MediaType: a.MediaType, Size: a.Size, Data: a.Data,
 		})
 	}
 	*h = heldMsg{Msg: w.Msg, Arrived: w.Arrived, Activity: w.Activity, Sleeping: w.Sleeping}

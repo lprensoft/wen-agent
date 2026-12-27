@@ -52,25 +52,38 @@ func (p *Plugin) asrReady() bool {
 	p.mu.Lock()
 	tr, active := p.transcribe, p.asrActive
 	p.mu.Unlock()
-	return tr != nil && (active == nil || active())
+	return tr != nil && active != nil && active()
 }
 
 func (p *Plugin) inboundVoice(ctx context.Context, clips []slackFile) ([]llm.FilePart, string) {
 	var out []llm.FilePart
+	total, tooMany := 0, false
 	for _, f := range clips {
 		if f.IsExternal || f.Mode == "external" {
 			return out, i18n.T(p.langOf(), "plugin.slack_bot.msg.external_file",
 				"外部文件暂不支持下载，请直接上传到 Slack 或粘贴图片。")
 		}
+		if len(out) >= imbot.MaxFiles {
+			tooMany = true
+			break
+		}
 		if f.Size > imbot.MaxVoiceBytes {
 			return out, i18n.T(p.langOf(), "plugin.slack_bot.msg.voice_too_large",
 				"语音超过大小上限，请发短一些的语音或打字告诉我。")
+		}
+		if total+int(f.Size) > imbot.MaxFileTotal {
+			tooMany = true
+			break
 		}
 		data, err := p.downloadFile(ctx, f.URLPrivateDownload, f.URLPrivate, imbot.MaxVoiceBytes)
 		if err != nil {
 			i18n.Logf(p.langOf(), "log.slack.voice_failed", "slack_bot: 下载语音失败: %v", err)
 			return out, i18n.T(p.langOf(), "plugin.slack_bot.msg.voice_failed",
 				"语音下载失败，请重发或打字告诉我。")
+		}
+		if total+len(data) > imbot.MaxFileTotal {
+			tooMany = true
+			break
 		}
 		name := f.Name
 		if name == "" {
@@ -79,6 +92,11 @@ func (p *Plugin) inboundVoice(ctx context.Context, clips []slackFile) ([]llm.Fil
 		out = append(out, llm.FilePart{
 			Name: name, MediaType: f.Mimetype, Size: len(data), Data: data,
 		})
+		total += len(data)
+	}
+	if tooMany {
+		return out, i18n.Tf(p.langOf(), "plugin.slack_bot.msg.voice_limit",
+			"一次最多转写 %d 段语音且合计不超过 %d MB，超出的语音未转写。", imbot.MaxFiles, imbot.MaxFileTotal>>20)
 	}
 	return out, ""
 }

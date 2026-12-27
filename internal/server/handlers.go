@@ -388,10 +388,12 @@ func (s *Server) sessionImage(w http.ResponseWriter, r *http.Request) {
 	_, _ = w.Write(data)
 }
 
-// sessionFile 下载会话里的一份普通文件。落盘名由对话框随机生成，原始文件名
-// 由界面在 download 属性里给出；这里统一按附件返回，不让浏览器猜测类型执行。
+// sessionFile 默认按附件下载会话里的普通文件，不强制浏览器猜测执行。
+// 仅 `.mp3` 带 ?inline=1 时按音频内联返回（供语音气泡播放，支持 Range）。
 func (s *Server) sessionFile(w http.ResponseWriter, r *http.Request) {
-	if r.URL.Query().Get("inline") == "1" {
+	// inline 只放行固定出站的 .mp3 音频：其它扩展名（如 .html/.svg）若去掉 attachment
+	// 会构成同源脚本执行面，一律回落下面的 attachment 下载分支。
+	if r.URL.Query().Get("inline") == "1" && strings.EqualFold(filepath.Ext(r.PathValue("name")), ".mp3") {
 		// 内联播放（语音气泡的 <audio src>）：走 ServeContent 支持 HTTP Range 拖动进度，
 		// 不强制 attachment。文件名仍只走 FilePath 的白名单校验，拒绝目录穿越。
 		p, err := s.store.FilePath(r.PathValue("id"), r.PathValue("name"))

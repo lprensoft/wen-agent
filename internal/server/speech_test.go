@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 
 	"wen/internal/config"
@@ -236,4 +237,126 @@ func TestSessionAudioInlineRangeAndSerialization(t *testing.T) {
 	// 外部临时文件也不能经 ../ 读到
 	outside := filepath.Join(t.TempDir(), "outside.mp3")
 	_ = os.WriteFile(outside, []byte("secret"), 0o600)
+}
+
+func postASRTestMultipart(t *testing.T, s *Server, fields map[string]string, includeKey bool) (*httptest.ResponseRecorder, map[string]any) {
+	t.Helper()
+	var buf bytes.Buffer
+	mw := multipart.NewWriter(&buf)
+	fw, _ := mw.CreateFormFile("file", "note.oga")
+	_, _ = fw.Write([]byte("oga-bytes"))
+	for k, v := range fields {
+		if k == "api_key" && !includeKey {
+			continue
+		}
+		_ = mw.WriteField(k, v)
+	}
+	_ = mw.Close()
+	req := httptest.NewRequest(http.MethodPost, "/api/speech/asr/test", &buf)
+	req.Header.Set("Content-Type", mw.FormDataContentType())
+	rec := httptest.NewRecorder()
+	s.Handler().ServeHTTP(rec, req)
+	var out map[string]any
+	_ = json.Unmarshal(rec.Body.Bytes(), &out)
+	return rec, out
+}
+
+func TestSpeechASRTestNeverLeaksKeyToNewBaseURL(t *testing.T) {
+	var mu sync.Mutex
+	var auths []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		auths = append(auths, r.Header.Get("Authorization"))
+		mu.Unlock()
+		_, _ = w.Write([]byte(`{"text":"ok"}`))
+	}))
+	defer srv.Close()
+
+	s, _, _ := newSpeechServer(t)
+	_, err := s.models.SetSpeech("zh", modelcfg.Speech{
+		ASR: modelcfg.SpeechASR{Enabled: true, Type: "openai_compat", BaseURL: "https://saved.example.com/v1", APIKey: "saved-asr-secret-key", Model: "whisper-1"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// ① 换新 base_url 且完全省略 api_key 表单字段：本地服务请求也不带旧 key
+	rec, _ := postASRTestMultipart(t, s, map[string]string{
+		"type": "openai_compat", "base_url": srv.URL + "/v1", "model": "whisper-1", "api_key": "",
+	}, false)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("换地址测试应成功: %d %s", rec.Code, rec.Body.String())
+	}
+	mu.Lock()
+	if len(auths) != 1 || auths[0] != "" {
+		t.Fatalf("新地址不得携带已存密钥: %q", auths)
+	}
+	mu.Unlock()
+
+	// 远程强制密钥地址省略 api_key：返回 400 且不发 HTTP（请求数不变）
+	mu.Lock()
+	beforeCount := len(auths)
+	mu.Unlock()
+	rec, _ = postASRTestMultipart(t, s, map[string]string{
+		"base_url": "https://other-remote.example.com/v1", "model": "whisper-1",
+	}, false)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("换远程地址缺 key 应返回 400，得到 %d", rec.Code)
+	}
+	mu.Lock()
+	if len(auths) != beforeCount {
+		t.Fatal("校验失败不应发出任何转写请求")
+	}
+	mu.Unlock()
+
+	// ② 同 base_url 省略 api_key：经 InheritSpeechKeys 正常继承
+	_, err = s.models.SetSpeech("zh", modelcfg.Speech{
+		ASR: modelcfg.SpeechASR{Enabled: true, Type: "openai_compat", BaseURL: srv.URL + "/v1", APIKey: "same-url-key", Model: "whisper-1"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rec, _ = postASRTestMultipart(t, s, map[string]string{
+		"base_url": srv.URL + "/v1/", "model": "whisper-1",
+	}, false)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("同地址测试应成功: %d %s", rec.Code, rec.Body.String())
+	}
+	mu.Lock()
+	if got := auths[len(auths)-1]; got != "Bearer same-url-key" {
+		t.Fatalf("同地址省略 api_key 应继承已存 key，得到 %q", got)
+	}
+	mu.Unlock()
+
+	// ③ 表单显式清空 base_url：按文档语义视为空地址，返回 400 不发请求
+	mu.Lock()
+	beforeCount = len(auths)
+	mu.Unlock()
+	rec, _ = postASRTestMultipart(t, s, map[string]string{
+		"type": "openai_compat", "base_url": "", "model": "whisper-1", "api_key": "typed-key",
+	}, true)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("显式清空 base_url 应返回 400，得到 %d", rec.Code)
+	}
+	mu.Lock()
+	if len(auths) != beforeCount {
+		t.Fatal("清空 base_url 被 400 拦截后不得发出请求")
+	}
+	mu.Unlock()
+}
+
+func TestSessionFileInlineOnlyMP3Whitelist(t *testing.T) {
+	s, st, id := newSpeechServer(t)
+	for _, ext := range []string{".html", ".svg", ".htm"} {
+		stored, err := st.PutFile(id, "payload"+ext, []byte("<script>alert(1)</script>"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		req := httptest.NewRequest(http.MethodGet, "/api/sessions/"+id+"/files/"+stored+"?inline=1", nil)
+		rec := httptest.NewRecorder()
+		s.Handler().ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK || rec.Header().Get("Content-Disposition") != "attachment" {
+			t.Fatalf("%s?inline=1 必须回落 attachment 下载: code=%d headers=%v", ext, rec.Code, rec.Header())
+		}
+	}
 }

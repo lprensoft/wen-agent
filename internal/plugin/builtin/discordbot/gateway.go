@@ -419,18 +419,17 @@ type discordAttachment struct {
 // discordFlagVoiceMessage 是 Discord 附件标志位 IS_VOICE_MESSAGE（1 << 13）。
 const discordFlagVoiceMessage = int64(1) << 13
 
+// isDiscordVoiceAttachment 只认平台原生语音消息标志 IS_VOICE_MESSAGE（外加音频 MIME）。
+// 普通上传的音频文件可能也带 duration_secs 元数据，仅凭时长不能当成语音消息转写。
 func isDiscordVoiceAttachment(a discordAttachment) bool {
-	if a.URL == "" {
+	if a.URL == "" || a.Flags&discordFlagVoiceMessage == 0 {
 		return false
 	}
-	if a.ContentType != "" && !strings.HasPrefix(strings.ToLower(a.ContentType), "audio/") {
-		return false
-	}
-	return a.Flags&discordFlagVoiceMessage != 0 || a.DurationSecs != nil
+	return a.ContentType == "" || strings.HasPrefix(strings.ToLower(a.ContentType), "audio/")
 }
 
 // splitDiscordVoiceAttachments 把语音消息附件挑出来单独走 ASR；普通音频文件
-// （用户上传的 mp3/wav 等，不带语音消息标志或时长元数据）留在 rest 走原文件路径。
+// （用户上传的 mp3/wav 等，不带 IS_VOICE_MESSAGE 标志）留在 rest 走原文件路径。
 func splitDiscordVoiceAttachments(in []discordAttachment) (voices, rest []discordAttachment) {
 	for _, a := range in {
 		if isDiscordVoiceAttachment(a) {
@@ -446,21 +445,34 @@ func (p *Plugin) asrReady() bool {
 	p.mu.Lock()
 	tr, active := p.transcribe, p.asrActive
 	p.mu.Unlock()
-	return tr != nil && (active == nil || active())
+	return tr != nil && active != nil && active()
 }
 
 func (p *Plugin) inboundVoice(ctx context.Context, voices []discordAttachment) ([]llm.FilePart, string) {
 	var out []llm.FilePart
+	total, tooMany := 0, false
 	for _, a := range voices {
+		if len(out) >= imbot.MaxFiles {
+			tooMany = true
+			break
+		}
 		if a.Size > imbot.MaxVoiceBytes {
 			return out, i18n.T(p.langOf(), "plugin.discord_bot.msg.voice_too_large",
 				"语音超过大小上限，请发短一些的语音或打字告诉我。")
+		}
+		if total+int(a.Size) > imbot.MaxFileTotal {
+			tooMany = true
+			break
 		}
 		data, err := p.download(ctx, a.URL, imbot.MaxVoiceBytes)
 		if err != nil {
 			i18n.Logf(p.langOf(), "log.discord.voice_failed", "discord_bot: 下载语音失败: %v", err)
 			return out, i18n.T(p.langOf(), "plugin.discord_bot.msg.voice_failed",
 				"语音下载失败，请重发或打字告诉我。")
+		}
+		if total+len(data) > imbot.MaxFileTotal {
+			tooMany = true
+			break
 		}
 		name := a.Filename
 		if name == "" || filepath.Ext(name) == "" {
@@ -469,6 +481,11 @@ func (p *Plugin) inboundVoice(ctx context.Context, voices []discordAttachment) (
 		out = append(out, llm.FilePart{
 			Name: name, MediaType: a.ContentType, Size: len(data), Data: data,
 		})
+		total += len(data)
+	}
+	if tooMany {
+		return out, i18n.Tf(p.langOf(), "plugin.discord_bot.msg.voice_limit",
+			"一次最多转写 %d 段语音且合计不超过 %d MB，超出的语音未转写。", imbot.MaxFiles, imbot.MaxFileTotal>>20)
 	}
 	return out, ""
 }

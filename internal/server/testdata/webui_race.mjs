@@ -701,7 +701,7 @@ async function makeComboCtx(realDraft = false) {
   if (!realDraft) state.renderFailedDraft = () => {};
   state.imageSrc = (name) => "/img/" + encodeURIComponent(name);
   state.fileAudioSrc = (key) => "/file/" + encodeURIComponent(key) + "?inline=1";
-  state.addSummaryBlock = (text, files, images) => {
+  state.addSummaryBlock = (text, files, images, audios) => {
     const el = doc.createElement("details");
     el.className = "thinking-block";
     const summary = doc.createElement("summary");
@@ -715,6 +715,14 @@ async function makeComboCtx(realDraft = false) {
       img.className = "chat-image";
       img.src = src;
       div.appendChild(img);
+    }
+    for (const src of audios || []) {
+      const audio = doc.createElement("audio");
+      audio.className = "chat-audio";
+      audio.src = src;
+      audio.controls = true;
+      audio.preload = "none";
+      div.appendChild(audio);
     }
     for (const f of files || []) {
       const card = doc.createElement("div");
@@ -4287,7 +4295,7 @@ test("P2 historyMatchesDom 对可见块数量相同但文本、图片、附件�
 
 test("P2 非气泡可见历史块变化触发强制重画，完全一致时轻量校准", async () => {
   const baseline = [
-    { kind: "summary", content: "摘要", media: [{ name: "sum.png" }], files: [{ name: "sum.txt" }], ts: "t0" },
+    { kind: "summary", content: "摘要", media: [{ name: "sum.png" }], audio: [{ name: "v.mp3", stored: "sum-v.mp3" }], files: [{ name: "sum.txt" }], ts: "t0" },
     { kind: "notice", role: "system", content: "注记", ts: "t0a" },
     { kind: "ephemeral", role: "user", content: "后台唤醒", origin: "cron", ts: "t0b" },
     { role: "user", content: "心跳", origin: "heartbeat", ts: "t0c" },
@@ -4335,6 +4343,7 @@ test("P2 非气泡可见历史块变化触发强制重画，完全一致时轻�
     const { state, calls, clearsBefore } = await make(null);
     assert.equal(calls.length, 1, "一致时不得追加强制同步请求");
     assert.equal(state.clearCount, clearsBefore, "一致时不得整区重画");
+    assert.equal(state.messagesEl.querySelectorAll(".chat-audio").length, 1, "摘要上的语音播放器应已渲染在摘要块里");
     assert.equal(state.renderedFp, fp);
     assert.equal(state.redrawPending, false);
     assert.equal(state.markReadCalls.length, 1);
@@ -4345,6 +4354,7 @@ test("P2 非气泡可见历史块变化触发强制重画，完全一致时轻�
   const cases = [
     ["摘要内容", (msgs) => msgs.map((m, i) => (i === 0 ? { ...m, content: "新摘要" } : m))],
     ["摘要图片", (msgs) => msgs.map((m, i) => (i === 0 ? { ...m, media: [] } : m))],
+    ["摘要语音", (msgs) => msgs.map((m, i) => (i === 0 ? { ...m, audio: [] } : m))],
     ["摘要附件", (msgs) => msgs.map((m, i) => (i === 0 ? { ...m, files: [{ name: "x.txt" }] } : m))],
     ["notice 文本", (msgs) => msgs.map((m, i) => (i === 1 ? { ...m, content: "新注记" } : m))],
     ["ephemeral 来源行", (msgs) => msgs.map((m, i) => (i === 2 ? { ...m, origin: "other" } : m))],

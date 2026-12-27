@@ -94,6 +94,7 @@ func TestSlackVoiceInboundASRAndOrdinaryFile(t *testing.T) {
 	p := &Plugin{
 		lang: "en", botToken: "xoxb-test", client: client, core: c,
 		transcribe: func(context.Context, []byte, string) (string, error) { return "", nil },
+		asrActive:  func() bool { return true },
 	}
 
 	rawEvent := func(files []map[string]any) json.RawMessage {
@@ -162,5 +163,89 @@ func TestSlackVoiceInboundASRAndOrdinaryFile(t *testing.T) {
 		}
 	case <-time.After(3 * time.Second):
 		t.Fatal("ASR 关闭时未按原路径处理语音附件")
+	}
+}
+
+func TestSlackVoiceLimitsAndNilASRActive(t *testing.T) {
+	client := &http.Client{Transport: roundTripFuncVoice(func(r *http.Request) (*http.Response, error) {
+		return &http.Response{
+			StatusCode: 200, Header: http.Header{},
+			Body: io.NopCloser(strings.NewReader("x")), Request: r,
+		}, nil
+	})}
+	p := &Plugin{lang: "zh", botToken: "xoxb-test", client: client}
+	p.transcribe = func(context.Context, []byte, string) (string, error) { return "tr", nil }
+	p.asrActive = nil
+	if p.asrReady() {
+		t.Fatal("ASRActive 为 nil 时 asrReady 必须为 false")
+	}
+
+	p.asrActive = func() bool { return true }
+	var six []slackFile
+	for i := 0; i < 6; i++ {
+		six = append(six, slackFile{
+			Name: "audio_message.webm", Mimetype: "audio/webm", DurationMS: 1000, Size: 2, Mode: "hosted",
+			URLPrivate: "https://files.slack.com/files-pri/T1/a.webm",
+		})
+	}
+	out, note := p.inboundVoice(context.Background(), six)
+	if len(out) != 4 || note == "" {
+		t.Fatalf("Slack 语音条数上限不符: len=%d note=%q", len(out), note)
+	}
+
+	// 端到端：ASRActive 为 nil 时带 duration_ms 的音频附件仍走原普通文件路径，不转写
+	store, err := session.NewStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	trCh := make(chan string, 2)
+	fileCh := make(chan []llm.FilePart, 2)
+	c, err := imbot.New(imbot.Config{
+		PluginName: "slack_bot", Sender: &voiceSenderStub{}, StateDir: t.TempDir(), Lang: "en",
+		Allow: func(string) bool { return true },
+		TranscribeAudio: func(context.Context, []byte, string) (string, error) {
+			trCh <- "called"
+			return "tr", nil
+		},
+		RunTurn: func(_ context.Context, _, text string) (string, error) { return text, nil },
+		RunTurnMedia: func(_ context.Context, _, _ string, _ []llm.ImagePart, files []llm.FilePart) (string, error) {
+			fileCh <- files
+			return "ok", nil
+		},
+		NewSession: func() (string, error) { m, e := store.Create(); return m.ID, e },
+		Sessions:   store,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.Start(context.Background())
+	t.Cleanup(c.Stop)
+	p.core = c
+	p.asrActive = nil
+
+	raw, _ := json.Marshal(map[string]any{
+		"type": "event_callback", "event_id": "Ev-nil-probe",
+		"event": map[string]any{
+			"type": "message", "channel": "D1", "channel_type": "im", "user": "U1",
+			"ts": "1700000001.1", "subtype": "file_share",
+			"files": []map[string]any{{
+				"name": "audio_message.webm", "mimetype": "audio/webm", "duration_ms": 1500,
+				"size": 1, "mode": "hosted", "url_private": "https://files.slack.com/files-pri/T1/a.webm",
+			}},
+		},
+	})
+	p.handleEvent(context.Background(), raw, "env-nil")
+	select {
+	case files := <-fileCh:
+		if len(files) != 1 || files[0].Name != "audio_message.webm" {
+			t.Fatalf("ASRActive=nil 时 Slack 语音 clip 应走原文件路径: %+v", files)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("ASRActive=nil 时未走原文件路径")
+	}
+	select {
+	case <-trCh:
+		t.Fatal("ASRActive=nil 时不应触发转写")
+	case <-time.After(100 * time.Millisecond):
 	}
 }

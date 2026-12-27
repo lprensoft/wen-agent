@@ -174,7 +174,7 @@ func (p *Plugin) asrReady() bool {
 	p.mu.Lock()
 	tr, active := p.transcribe, p.asrActive
 	p.mu.Unlock()
-	return tr != nil && (active == nil || active())
+	return tr != nil && active != nil && active()
 }
 
 // inboundVoice 只在 ASR 已启用时把语音消息下载成待转写音频；普通 document 音频
