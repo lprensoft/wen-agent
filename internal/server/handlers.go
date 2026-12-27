@@ -391,6 +391,42 @@ func (s *Server) sessionImage(w http.ResponseWriter, r *http.Request) {
 // sessionFile 下载会话里的一份普通文件。落盘名由对话框随机生成，原始文件名
 // 由界面在 download 属性里给出；这里统一按附件返回，不让浏览器猜测类型执行。
 func (s *Server) sessionFile(w http.ResponseWriter, r *http.Request) {
+	if r.URL.Query().Get("inline") == "1" {
+		// 内联播放（语音气泡的 <audio src>）：走 ServeContent 支持 HTTP Range 拖动进度，
+		// 不强制 attachment。文件名仍只走 FilePath 的白名单校验，拒绝目录穿越。
+		p, err := s.store.FilePath(r.PathValue("id"), r.PathValue("name"))
+		if err != nil {
+			writeError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		f, err := os.Open(p)
+		if err != nil {
+			status := http.StatusInternalServerError
+			if os.IsNotExist(err) {
+				status = http.StatusNotFound
+			}
+			writeError(w, status, err.Error())
+			return
+		}
+		defer f.Close()
+		info, err := f.Stat()
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		ctype := mime.TypeByExtension(filepath.Ext(r.PathValue("name")))
+		if strings.EqualFold(filepath.Ext(r.PathValue("name")), ".mp3") {
+			ctype = "audio/mpeg"
+		}
+		if ctype == "" {
+			ctype = "application/octet-stream"
+		}
+		w.Header().Set("Content-Type", ctype)
+		w.Header().Set("X-Content-Type-Options", "nosniff")
+		w.Header().Set("Cache-Control", "private, max-age=3600")
+		http.ServeContent(w, r, info.Name(), info.ModTime(), f)
+		return
+	}
 	data, err := s.store.ReadFile(r.PathValue("id"), r.PathValue("name"))
 	if err != nil {
 		status := http.StatusInternalServerError

@@ -55,7 +55,9 @@ type Plugin struct {
 	format    string // formatMarkdown / formatPlain
 	proxy     *url.URL
 
-	client *http.Client
+	client     *http.Client
+	transcribe plugin.TranscribeAudioFunc
+	asrActive  func() bool
 
 	core  *imbot.Core
 	queue *imbot.OrderedQueue[callbackJob] // 入站消息 FIFO，保持读循环收到的顺序
@@ -181,6 +183,8 @@ func (p *Plugin) Init(ictx plugin.InitContext, cfg map[string]any) error {
 	p.whitelist = whitelist
 	p.format = plugin.CfgString(cfg, "format", formatMarkdown)
 	p.client = &http.Client{Timeout: apiTimeout, Transport: transport}
+	p.transcribe = ictx.TranscribeAudio
+	p.asrActive = ictx.ASRActive
 	p.mu.Unlock()
 
 	core, err := imbot.NewCore(imbot.CoreOptions{

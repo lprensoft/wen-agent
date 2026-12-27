@@ -51,6 +51,10 @@ func (c *Core) process(ctx context.Context, msg Message) {
 		}
 	}()
 
+	if !c.transcribeItems(ctx, &msg) {
+		return
+	}
+
 	text := strings.TrimSpace(msg.Text)
 	switch {
 	case text == "/help":

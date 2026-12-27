@@ -135,6 +135,7 @@ func mergeMessages(msgs []Message) Message {
 	for _, m := range msgs {
 		out.Images = append(out.Images, m.Images...)
 		out.Files = append(out.Files, m.Files...)
+		out.Audio = append(out.Audio, m.Audio...)
 	}
 	// 被扣过的消息与排在它后面的几条并成一轮时，「从何时起没回」按最早的那条算
 	for _, m := range msgs {

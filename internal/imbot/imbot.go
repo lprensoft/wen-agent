@@ -50,6 +50,12 @@ type FileSender interface {
 	SendFile(ctx context.Context, userID, replyTo string, f llm.FilePart) error
 }
 
+// VoiceSender 是 Sender 的可选能力：把一条语音消息发给指定用户（原生语音气泡，
+// 不是普通文件附件）。replyTo 的含义与 ImageSender 相同。只有 Telegram 实现它。
+type VoiceSender interface {
+	SendVoice(ctx context.Context, userID, replyTo string, v llm.FilePart) error
+}
+
 // Message 是一条已归一化的入站消息。
 type Message struct {
 	UserID  string // 通道内的用户标识（QQ openid / 微信 xxx@im.wechat / Telegram chat_id / 飞书 open_id）
@@ -64,6 +70,9 @@ type Message struct {
 	// Files 是随消息下载好的普通文件。与图片一样由通道负责鉴权与大小限制，
 	// 骨架交给会话层落盘并在正文里留下路径说明。
 	Files []llm.FilePart
+	// Audio 是待转写的语音消息音频，只在进程内传给骨架做 ASR；转写后清空，
+	// 绝不作为普通文件落盘，也绝不直接发给模型。普通音频文件仍走 Files。
+	Audio []llm.FilePart
 	// Note 是收到了正文之外的东西时给用户的提示（如「暂不支持该消息类型」）。
 	// Text 为空且 Note 非空时，骨架把 Note 回过去就结束，不进队列。
 	Note string
@@ -142,6 +151,9 @@ type Config struct {
 	// Notice 往会话里留一行只给人看的说明（不进模型上下文），用于报告转投失败
 	// 这类「事情发生在轮次之外、没有回复渠道」的情况。可为 nil。
 	Notice plugin.NoticeFunc
+	// TranscribeAudio 把语音消息音频转写成文字。为 nil 或返回
+	// plugin.ErrSpeechUnavailable 表示语音转写未启用，骨架走原有降级提示。
+	TranscribeAudio func(ctx context.Context, data []byte, filename string) (string, error)
 
 	RunTurn       plugin.RunTurnFunc
 	RunTurnImages plugin.RunTurnImagesFunc
@@ -320,7 +332,7 @@ func (c *Core) Handle(ctx context.Context, msg Message) {
 	}
 
 	text := strings.TrimSpace(msg.Text)
-	if text == "" && len(msg.Images) == 0 && len(msg.Files) == 0 {
+	if text == "" && len(msg.Images) == 0 && len(msg.Files) == 0 && len(msg.Audio) == 0 {
 		if msg.Note != "" {
 			c.send(ctx, msg, msg.Note)
 		}

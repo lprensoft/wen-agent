@@ -6,7 +6,9 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"path/filepath"
 	"strconv"
+	"strings"
 	"time"
 
 	"wen/internal/i18n"
@@ -110,6 +112,38 @@ func (p *Plugin) sendFile(ctx context.Context, chatID, replyTo string, f llm.Fil
 		fields["reply_parameters"] = rp
 	}
 	return p.apiCallMultipart(ctx, client, "sendDocument", fields, "document", f.FileName(), f.Data, nil)
+}
+
+// sendVoice 用 sendVoice 把 MP3 作为原生语音气泡发出（Telegram 的 sendVoice 接受 MP3）。
+// 上传大小取 imbot.MaxFileBytes（20 MB，比 Telegram 50 MB 上限保守）。非平台业务错误
+// （断连、响应丢失等）表示平台是否已收到不确定，映射为 ErrMediaDeliveryUnknown。
+func (p *Plugin) sendVoice(ctx context.Context, chatID, replyTo string, v llm.FilePart) error {
+	if len(v.Data) == 0 {
+		return fmt.Errorf("%s", i18n.T(p.langOf(), "plugin.telegram_bot.voice.empty", "语音内容为空，无法发送"))
+	}
+	if len(v.Data) > imbot.MaxFileBytes {
+		return fmt.Errorf("%s", i18n.T(p.langOf(), "plugin.telegram_bot.voice.too_large", "语音超过大小上限，无法发送"))
+	}
+	p.mu.Lock()
+	client := p.client
+	p.mu.Unlock()
+
+	name := v.FileName()
+	if strings.ToLower(filepath.Ext(name)) != ".mp3" {
+		name = strings.TrimSuffix(name, filepath.Ext(name)) + ".mp3"
+	}
+	fields := map[string]string{"chat_id": chatID}
+	if rp := replyParameters(replyTo); rp != "" {
+		fields["reply_parameters"] = rp
+	}
+	err := p.apiCallMultipart(ctx, client, "sendVoice", fields, "voice", name, v.Data, nil)
+	if err != nil {
+		var ae *apiError
+		if !errors.As(err, &ae) {
+			return fmt.Errorf("%w: %v", imbot.ErrMediaDeliveryUnknown, err)
+		}
+	}
+	return err
 }
 
 // replyParameters 把回复凭据转成 Bot API 的 reply_parameters；凭据不是数字时忽略。

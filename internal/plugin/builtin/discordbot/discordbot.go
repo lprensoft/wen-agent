@@ -49,8 +49,10 @@ type Plugin struct {
 	whitelist  map[string]bool
 	format     string // formatMarkdown / formatPlain
 
-	client *http.Client
-	core   *imbot.Core // 通道无关的分发、命令、会话绑定与确认代理
+	client     *http.Client
+	transcribe plugin.TranscribeAudioFunc
+	asrActive  func() bool
+	core       *imbot.Core // 通道无关的分发、命令、会话绑定与确认代理
 	// queue 把消息处理搬离网关读循环。附件下载可能很慢，留在读循环里会
 	// 让心跳 ACK 得不到处理，正常连接被误判为断线。
 	queue *imbot.OrderedQueue[gatewayFrame]
@@ -169,6 +171,8 @@ func (p *Plugin) Init(ictx plugin.InitContext, cfg map[string]any) error {
 	p.whitelist = whitelist
 	p.format = plugin.CfgString(cfg, "format", formatMarkdown)
 	p.client = &http.Client{Timeout: apiTimeout, Transport: transport}
+	p.transcribe = ictx.TranscribeAudio
+	p.asrActive = ictx.ASRActive
 	p.mu.Unlock()
 
 	core, err := imbot.NewCore(imbot.CoreOptions{

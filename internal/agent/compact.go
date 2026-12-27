@@ -245,6 +245,7 @@ func (a *Agent) compact(ctx context.Context, primary []ModelTarget, helper *Mode
 			Kind:    session.KindSummary,
 			Tag:     g.tag,
 			Media:   media,
+			Audio:   summaryAudioRefs(g.msgs),
 			TS:      now,
 		})
 		// 摘要预算装不下的图片，其原消息必须保留：图片里的信息还没有变成文字，
@@ -467,6 +468,27 @@ func (a *Agent) summaryMedia(sessionID, lang string, msgs []session.StoredMessag
 		}
 	}
 	return out, labels, retained, files, media
+}
+
+// summaryAudioRefs 把被压缩掉的助手消息里的出站语音引用搬到摘要消息上，
+// 避免压缩一次语音气泡就从会话里消失。引用不进模型上下文。
+func summaryAudioRefs(msgs []session.StoredMessage) []llm.FilePart {
+	var out []llm.FilePart
+	seen := make(map[string]bool)
+	for _, m := range msgs {
+		for _, f := range m.Audio {
+			key := f.Stored
+			if key == "" {
+				key = f.Name
+			}
+			if key == "" || seen[key] {
+				continue
+			}
+			seen[key] = true
+			out = append(out, f)
+		}
+	}
+	return out
 }
 
 func serializeHistoryWithLabels(lang string, msgs []session.StoredMessage, labels map[string]string) string {
