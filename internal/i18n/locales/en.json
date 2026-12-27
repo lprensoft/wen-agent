@@ -2814,6 +2814,7 @@
   "imbot.voice_empty_text": "I couldn't hear that voice message clearly. Handling your text message first.",
   "imbot.voice_failed": "I couldn't transcribe this voice message. Please try again later or type it to me.",
   "imbot.voice_failed_with_text": "This voice message could not be transcribed. Handling your text message first.",
+  "imbot.voice_partial": "Some voice clips could not be transcribed. Replying based on what I could hear.",
   "plugin.discord_bot.msg.voice_limit": "At most %d voice clips and %d MB in total can be transcribed at once. Clips beyond that limit were not transcribed.",
   "plugin.slack_bot.msg.voice_limit": "At most %d voice clips and %d MB in total can be transcribed at once. Clips beyond that limit were not transcribed.",
   "imbot.voice_prefix": "[Voice] ",
