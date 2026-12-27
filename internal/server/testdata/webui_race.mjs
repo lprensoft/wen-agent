@@ -41,7 +41,7 @@ const CHUNKS = {
   addImages: slice("function addImages(container, images, before = null) {", "// openImageViewer 打开一张原图"),
   bubbleParts: slice("function ensureBubbleMedia(bubble) {", "function addImages(container, images, before = null) {"),
   noticeDedupe: slice("// ---------- 会话注记去重 ----------", "function renderHistory(messages) {"),
-  scroll: slice("// 距底部多少像素内算「贴着底」：用户上翻阅读时不再把人拽回底部。", "function addBubble(role, text, images = [], files = []) {"),
+  scroll: slice("// 距底部多少像素内算「贴着底」：用户上翻阅读时不再把人拽回底部。", "function addBubble(role, text, images = [], files = [], audios = []) {"),
   confirmBlock: slice("// addConfirmBlock 渲染一次操作确认请求。", "// ---------- 会话注记去重 ----------"),
   emptyHint: slice("function fillEmptyHint(hint) {", "function clearMessages() {"),
   tabTitle: slice("// updateTabTitle 把未读会话数写进标签页标题", "function renderSessions() {"),
@@ -700,6 +700,7 @@ async function makeComboCtx(realDraft = false) {
   };
   if (!realDraft) state.renderFailedDraft = () => {};
   state.imageSrc = (name) => "/img/" + encodeURIComponent(name);
+  state.fileAudioSrc = (key) => "/file/" + encodeURIComponent(key) + "?inline=1";
   state.addSummaryBlock = (text, files, images) => {
     const el = doc.createElement("details");
     el.className = "thinking-block";
@@ -801,7 +802,7 @@ async function makeComboCtx(realDraft = false) {
     else state.messagesEl.appendChild(box);
     return { el: box, settle };
   };
-  state.addBubble = (role, text, images, files) => {
+  state.addBubble = (role, text, images, files, audios) => {
     state.hideHint();
     const wrap = doc.createElement("div");
     wrap.className = "msg " + role;
@@ -809,15 +810,21 @@ async function makeComboCtx(realDraft = false) {
     bubble.className = role === "assistant" ? "bubble md" : "bubble";
     if (role === "assistant") {
       bubble._rawText = text || "";
-      // 与生产的 addBubble 一致：图片容器在前、Markdown 正文容器在后。
-      if (images && images.length) {
+      // 与生产的 addBubble 一致：媒体容器在前、Markdown 正文容器在后。
+      if ((images && images.length) || (audios && audios.length)) {
         const media = doc.createElement("div");
         media.className = "bubble-media";
-        for (const src of images) {
+        for (const src of images || []) {
           const img = doc.createElement("img");
           img.className = "chat-image";
           img.src = src;
           media.appendChild(img);
+        }
+        for (const src of audios || []) {
+          const audio = doc.createElement("audio");
+          audio.className = "chat-audio";
+          audio.src = src;
+          media.appendChild(audio);
         }
         bubble.appendChild(media);
       }
@@ -924,8 +931,8 @@ async function makeComboCtx(realDraft = false) {
 function installStreamMediaProbe(state) {
   const probe = { img: null, wrap: null, removed: [], movedWrap: 0 };
   const baseAddBubble = state.addBubble;
-  state.addBubble = (role, text, images, files) => {
-    const bubble = baseAddBubble(role, text, images, files);
+  state.addBubble = (role, text, images, files, audios) => {
+    const bubble = baseAddBubble(role, text, images, files, audios);
     if (role === "assistant" && images && images.length && !probe.img) {
       probe.img = state.messagesEl.querySelectorAll(".chat-image")[0] || null;
       probe.wrap = bubble.parentElement || null;

@@ -65,10 +65,10 @@ providers:
     api_key: ${DEEPSEEK_API_KEY}
 ```
 
-插件的开关与配置**不在 config.yaml 里**：它们由设置页维护、只存 `<配置目录>/plugins.state.json`。首次运行时按各插件声明的默认参数启用，以下十八个除外：
+插件的开关与配置**不在 config.yaml 里**：它们由设置页维护、只存 `<配置目录>/plugins.state.json`。首次运行时按各插件声明的默认参数启用，以下十九个除外：
 
 - `read_file`、`exec_command`——能读任意文件、执行任意命令。这两样是「拿它当干活的 Agent」时才要的东西，要用就去设置页打开，那是个看得见的选择。
-- `dual_persona`（不填触发词就切不过去）、`weather`（要填城市，且要联网）、`web_search`（搜索词会发给第三方 Tavily；密钥可选，留空也能用免费额度）、`phone`（要填订阅源，且要联网）、`skills`（技能目录是空的，开着只多两个用不上的工具）、`bookshelf`（书架是空的，不放书就没有可读的）、`album`（相册初始为空，放入照片后再开启）。
+- `dual_persona`（不填触发词就切不过去）、`weather`（要填城市，且要联网）、`web_search`（搜索词会发给第三方 Tavily；密钥可选，留空也能用免费额度）、`phone`（要填订阅源，且要联网）、`skills`（技能目录是空的，开着只多两个用不上的工具）、`bookshelf`（书架是空的，不放书就没有可读的）、`album`（相册初始为空，放入照片后再开启）、`voice`（不配 TTS 服务没法工作，且开启后口播文字会发给第三方语音服务）。
 - `qq_bot`、`wechat_bot`、`wecom_bot`、`dingtalk_bot`、`feishu_bot`、`lark_bot`、`telegram_bot`、`discord_bot`、`slack_bot`——不填凭证或不扫码绑定就没法工作。
 
 其余全部默认启用，**包括整个角色演绎组与 `heartbeat`**——开箱就该是这个项目本来的样子，见[开箱形态](plugins/README.md)。心跳默认开着意味着装上即按固定节奏消耗额度，不需要就在设置页关掉它。插件自身的数据落在 `<配置目录>/plugins/<插件名>/`。
@@ -180,6 +180,42 @@ Anthropic 模式只回传**本轮**的思考块，已经结束的轮次只保留
 - 存在 `models.json` 的 `embedding` 段，权限与保存方式同聊天提供商（含明文密钥，不回写 config.yaml）。保存提供商不会动它。`wen config` 目前没有这一栏，在 Web UI 里改。
 
 嵌入请求失败时，用到它的功能一律退回不用向量的做法，几分钟内不再请求；它是默认关闭的增强，不该成为对话的故障点。
+
+### 语音服务（TTS 与 ASR）
+
+语音合成（TTS，文字变语音）与语音识别（ASR，语音消息变文字）同样是设置页「模型」栏目里**独立的一块**，与聊天模型互不绑定。两块各自有 `enabled` 开关，**默认关闭、必须显式开启**：TTS 会把角色说出口的文字发给语音服务商，ASR 会把收到的语音音频发给识别服务商。格式固定为 MP3（`response_format: "mp3"`），不开放 opus/wav 编码，也不依赖 ffmpeg。
+
+`models.json` 中的 `speech` 段形状如下（字段以 JSON 为准；`type` 目前只有 `openai_compat`）：
+
+```json
+{
+  "speech": {
+    "tts": {
+      "enabled": true,
+      "type": "openai_compat",
+      "base_url": "https://api.example.com/v1",
+      "api_key": "…",
+      "model": "gpt-4o-mini-tts",
+      "voice": "alloy"
+    },
+    "asr": {
+      "enabled": true,
+      "type": "openai_compat",
+      "base_url": "https://api.example.com/v1",
+      "api_key": "…",
+      "model": "whisper-1"
+    }
+  }
+}
+```
+
+- **TTS 字段与接口**：必填 `base_url`、`model`、`voice`（音色名，以服务方文档为准）。请求发到 `POST {base_url}/audio/speech`（`base_url` 末尾带不带 `/` 都可以，通常填到 `/v1` 为止），请求体为 `{model, voice, input, response_format: "mp3"}`，带 `Authorization: Bearer <key>`（本机无鉴权服务可不填 key）。单次口播上限 2000 字，音频响应上限 20 MB。原生语音气泡支持网页 UI 与 Telegram；`voice` 插件默认关闭，要一起打开才能用 `send_voice`。
+- **ASR 字段与接口**：必填 `base_url`、`model`，`voice` 不需要。请求以 multipart 发到 `POST {base_url}/audio/transcriptions`，文件字段 `file`（保留真实扩展名，如 `.oga`、`.ogg`、`.mp3`、`.webm`）、`model`、`response_format: "verbose_json"`，不传 `language` 让服务端自动识别语言。音频上限 25 MB。开启后 Telegram 的 `voice` 消息、Discord 的语音消息附件与 Slack 的语音 clip 会被转写；普通以文件形式上传的音频不受影响。
+- **服务商兼容性**：需要服务商兼容 OpenAI 的 `/audio/speech`（返回 `audio/mpeg` 音频字节）与 `/audio/transcriptions`（返回带 `text` 字段的 JSON，`verbose_json` 形状）。Telegram 原生语音通常是 ogg/opus（`file_path` 后缀 `.oga`），所选的 ASR 服务商必须支持该扩展名，否则换支持 `.oga` 的服务或模型；Telegram 出站 MP3 直接交给 `sendVoice`，无需本地转码。
+- **测试按钮**：TTS 测试用表单里未保存的参数合成一句示例（可填自定义试听文本，留空用内置示例），直接在页面上用播放器试听；ASR 测试让你选一个本地音频文件上传转写并显示返回的 `text`。两者都不看 `enabled` 开关、不改动已保存配置；密钥留空时按继承规则补已存密钥。
+- **密钥继承**：与嵌入相同，界面只拿掩码，不回传明文 `api_key`。保存或测试时 `api_key` 留空，只有**对应子配置**（TTS 和 ASR 各自独立判断）的 `base_url` 没变才沿用已保存密钥；换了地址必须重填，防止把旧密钥发给另一家。`models.json` 权限为 0600，保存聊天提供商整档（`PUT /api/models`）不会动 `speech`。
+- **保存即生效**：闭包每次调用现读配置，保存后不用重启、不用重开 `voice` 或 IM 插件。
+- **预算与用量入账**：TTS 与 ASR 调用前都先过月度预算闸门（被拦截时不发请求，返回预算上限提示）。TTS 接口只返回 MP3 音频字节、没有 token 用量回传，因此**不虚构 token 入账**；ASR 若返回了 `usage` 对象，则按 `helper` 类型记入用量账本（`provider` 取服务地址主机名），没返回 `usage` 则不记。设置页的语音测试与模型试连、嵌入测试一样不额外入账。
 
 
 ## 用量账本与预算

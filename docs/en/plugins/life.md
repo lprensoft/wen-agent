@@ -253,6 +253,22 @@ The character can call `collect_photo` to save a photo you sent in the current c
 | `max_inject_bytes` | 2048 | 512–8192 | Byte limit for the album list per turn |
 | `auto_caption` | off | on / off | Generate visual captions in the background for photos without one; sends photos to the model provider |
 
+## Voice (voice plugin)
+
+Lets the character say a line out loud when the moment fits, instead of reading her whole text reply aloud. Off by default, with `roleplay` as its only hard dependency (it does not depend on mood or body plugins; the prompt only mentions mood, physical state, and the occasion in general terms). Before turning it on, configure and enable text-to-speech (TTS) under Settings → Models → Speech services; see [Speech services](../configuration.md#speech-services-tts-and-asr). It is off by default for two reasons: it cannot work without a TTS service, and once on, the spoken text is sent to the third-party provider you configure.
+
+- **Prompt block `[Voice]`**: explains that voice is speech, complementary to the text reply. Good moments are good morning or good night, comfort and company, playful or emotional lines, short reactions, or when the other person asks for voice or just sent a voice message. It is not for code, links, lists or long explanations, not for times when the other person is in a meeting or busy, and never for flooding the chat.
+- **The `send_voice` tool**: takes a single `text` argument containing only natural spoken words. It strips `【...】` action and expression fragments and collapses line breaks into spaces. Empty results, unclosed brackets, or text over `max_chars` are rejected with a clear explanation — never silently truncated mid-sentence. Actions and expressions belong in the final text reply's `【】` blocks.
+- **Saved to the conversation first, then sent to the channel**: after synthesis produces MP3 bytes, the core's `ReplyAudio` callback saves the audio file to the session and pushes it to the web UI (`StoredMessage.Audio` is for display only and never enters the model context), where an `<audio controls>` bubble appears before the text. Only then is the clip sent through `imbot.SendTurnVoice`.
+- **Native voice bubbles on the web UI and Telegram**: Telegram sends it with `sendVoice` (Telegram accepts MP3 voice directly, so no ffmpeg transcoding is needed). Other chat channels do not implement `VoiceSender`; `send_voice` gets an "unsupported" result and tells the model to use text. A clip already saved to the session stays playable in the web conversation and is **never silently sent as an ordinary file**. A foreground web turn with no external IM outlet counts as delivered once recorded. When the platform does not confirm delivery (`ErrMediaDeliveryUnknown`), the model is told it may have arrived and must not resend it.
+- **Unconfigured and budget limits**: with TTS off or incomplete, the tool clearly asks the model to use text. At the monthly budget limit it reports the cap and says not to retry. TTS responses return audio bytes with no token usage, so no token usage is fabricated (the budget gate still runs before every call).
+- **Success receipt includes the wrap-up guard**: the tool reply states that the voice has been spoken, tells the model not to repeat the spoken words verbatim in its final reply, and tells it to wrap up briefly (or leave the body empty) without calling any more tools.
+
+| Setting | Default | Range | Description |
+|---|---|---|---|
+| `max_per_turn` | 1 | 1–3 | Maximum voice clips per turn (counted per session, cleared at turn end) |
+| `max_chars` | 500 | 50–2000 | Maximum characters per spoken clip; rejected rather than truncated |
+
 ## Body sense (body_sense plugin)
 
 The same touch should not draw the same reaction the first time and the twentieth, but the model has no count that survives a session, so it plays every one from zero. This plugin keeps a cumulative count per body part, divides it into stages of familiarity, and injects the state together with guidance on what each stage should incline toward. **The plugin supplies the mechanism and the state; it does not write the lines** — how any of it is played is decided by the character sheet. On by default, hard-depends on `roleplay`: without a character, a body has no owner.

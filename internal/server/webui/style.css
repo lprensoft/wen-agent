@@ -1513,6 +1513,12 @@ body {
 .embedding-actions { display: flex; justify-content: flex-end; gap: 8px; }
 .embedding-status { font-size: 12px; color: var(--text-dim); }
 .embedding-status.is-on { color: var(--ok); }
+.speech-group { border: 1px solid var(--border); border-radius: 10px; padding: 14px; display: flex; flex-direction: column; gap: 12px; }
+.speech-group-head { display: flex; align-items: center; gap: 8px; font-weight: 600; }
+.speech-test-row { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.speech-test-result audio, .speech-preview-audio { width: 100%; margin-top: 6px; }
+.chat-audio { display: block; width: min(280px, 100%); max-width: 100%; margin: 4px 0; accent-color: var(--accent, #4f7cff); }
+:root[data-theme="dark"] .chat-audio { color-scheme: dark; }
 #embedding-error { margin: 0; }
 /* ---------- 弹窗（插件配置 / 模型配置） ---------- */
 .modal-overlay {

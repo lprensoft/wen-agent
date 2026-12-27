@@ -65,10 +65,10 @@ providers:
     api_key: ${DEEPSEEK_API_KEY}
 ```
 
-**Plugin toggles and settings are not in config.yaml.** They are maintained from the settings page and stored only in `<config dir>/plugins.state.json`. On a first run every plugin is enabled with the defaults it declares, except for these eighteen:
+**Plugin toggles and settings are not in config.yaml.** They are maintained from the settings page and stored only in `<config dir>/plugins.state.json`. On a first run every plugin is enabled with the defaults it declares, except for these nineteen:
 
 - `read_file` and `exec_command` — they can read any file and run any command. You want them when you are using this as an agent that does work for you; turn them on from the settings page, where it is a visible choice.
-- `dual_persona` (without trigger phrases there is nothing to switch on), `weather` (it needs a city, and network access), `web_search` (search terms are sent to Tavily; the key is optional and leaving it empty still gets a free quota), `phone` (it needs feeds, and network access), `skills` (the skills directory is empty, so all it adds is two tools with nothing to do), `bookshelf` (the shelf is empty, so there is nothing to read), `album` (the album starts empty, so add photos before enabling it).
+- `dual_persona` (without trigger phrases there is nothing to switch on), `weather` (it needs a city, and network access), `web_search` (search terms are sent to Tavily; the key is optional and leaving it empty still gets a free quota), `phone` (it needs feeds, and network access), `skills` (the skills directory is empty, so all it adds is two tools with nothing to do), `bookshelf` (the shelf is empty, so there is nothing to read), `album` (the album starts empty, so add photos before enabling it), `voice` (it needs a TTS service to work, and once on, spoken text is sent to a third-party speech provider).
 - `qq_bot`, `wechat_bot`, `wecom_bot`, `dingtalk_bot`, `feishu_bot`, `lark_bot`, `telegram_bot`, `discord_bot`, `slack_bot` — they need credentials, or a code scanned, before they can do anything.
 
 Everything else is on, **the whole roleplay group and `heartbeat` included** — out of the box it should be what this project actually is; see [Out of the box](plugins/README.md). Heartbeat being on means it spends quota on a fixed rhythm from the moment you install it; turn it off on the settings page if you do not want that. Each plugin's own data lives in `<config dir>/plugins/<plugin>/`.
@@ -180,6 +180,42 @@ Embedding (turning text into vectors) is a separate matter from chat: Anthropic 
 - It lives in the `embedding` section of `models.json`, with the same permissions and handling as chat providers (plaintext key included, never written back to config.yaml). Saving providers does not touch it. `wen config` has no screen for it yet; use the web UI.
 
 When an embedding request fails, whatever uses it falls back to the approach without vectors and stops asking for a few minutes; it is an enhancement that is off by default and must never become a failure point of the conversation.
+
+### Speech services (TTS and ASR)
+
+Text-to-speech (TTS, turning spoken lines into audio) and speech recognition (ASR, turning voice messages into text) also live in their **own block** under Models in the settings page, independent of the chat model. Each has its own `enabled` switch, **off by default and requiring an explicit opt-in**: TTS sends the lines the character speaks aloud to your speech provider, and ASR sends incoming voice audio to your recognition provider. The format is fixed to MP3 (`response_format: "mp3"`); there is no opus/wav option and no ffmpeg dependency.
+
+The `speech` section in `models.json` has this shape (`type` is `openai_compat` only for now):
+
+```json
+{
+  "speech": {
+    "tts": {
+      "enabled": true,
+      "type": "openai_compat",
+      "base_url": "https://api.example.com/v1",
+      "api_key": "…",
+      "model": "gpt-4o-mini-tts",
+      "voice": "alloy"
+    },
+    "asr": {
+      "enabled": true,
+      "type": "openai_compat",
+      "base_url": "https://api.example.com/v1",
+      "api_key": "…",
+      "model": "whisper-1"
+    }
+  }
+}
+```
+
+- **TTS fields and endpoint**: `base_url`, `model` and `voice` are required (`voice` is the provider's voice name). Requests go to `POST {base_url}/audio/speech` (trailing slashes on `base_url` are trimmed; usually stop at `/v1`) with `{model, voice, input, response_format: "mp3"}` and `Authorization: Bearer <key>` when a key is set (local unauthenticated servers may leave it blank). Input is capped at 2000 characters and audio responses at 20 MB. Native voice bubbles work on the web UI and Telegram; the `voice` plugin is also off by default and must be enabled for `send_voice`.
+- **ASR fields and endpoint**: `base_url` and `model` are required (no `voice`). Requests are multipart `POST {base_url}/audio/transcriptions` with `file` (keeping its real extension such as `.oga`, `.ogg`, `.mp3` or `.webm`), `model` and `response_format: "verbose_json"`. `language` is omitted so the service detects the language automatically. Audio is capped at 25 MB. Once on, Telegram `voice` messages, Discord voice-message attachments and Slack voice clips are transcribed; ordinary audio uploaded as a file is untouched.
+- **Provider compatibility**: your provider needs OpenAI-compatible `/audio/speech` (returning `audio/mpeg` bytes) and `/audio/transcriptions` (returning JSON with a `text` field, in `verbose_json` form). Telegram voice notes are usually ogg/opus (`.oga` in `file_path`), so your ASR provider and model must accept `.oga`; pick one that does if yours rejects it. Outbound Telegram MP3 goes straight to `sendVoice` with no local transcoding.
+- **Test buttons**: the TTS test synthesizes a sample line with the unsaved form values (custom preview text or a built-in sample) and plays it right in the page. The ASR test takes a local audio file you pick and shows the returned `text`. Neither checks `enabled` nor changes saved settings; an empty API key field uses the inheritance rule below.
+- **Key inheritance**: like embedding, the UI only receives a mask, never the plaintext `api_key`. On save or test, a blank `api_key` reuses the saved one **only if the matching sub-configuration's** (`tts` and `asr` are checked independently) `base_url` is unchanged. Changing the address requires entering the key again so it is never sent to a different owner. `models.json` is written with mode 0600, and saving the whole chat-provider document (`PUT /api/models`) never touches `speech`.
+- **Saving takes effect immediately**: closures re-read the configuration on every call, so no restart or plugin toggle is needed.
+- **Budget and usage accounting**: both TTS and ASR pass through the monthly budget gate before calling out (blocked calls send no HTTP request and report the budget limit). TTS responses contain audio bytes with no token usage, so **no token usage is fabricated**; when ASR returns a `usage` object it is recorded as `helper` usage in the ledger (`provider` is the base URL's host). If ASR returns no `usage`, nothing is recorded. Speech test buttons on the settings page are not billed into the ledger, matching model and embedding connection tests.
 
 ## Usage ledger and budget
 
