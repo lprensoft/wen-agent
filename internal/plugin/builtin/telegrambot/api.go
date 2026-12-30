@@ -98,7 +98,7 @@ func (p *Plugin) apiCall(ctx context.Context, client *http.Client, method string
 	if rerr != nil {
 		return redactTokenErr(rerr, token)
 	}
-	return redactTokenErr(decodeAPIResult(method, raw, resp.StatusCode, out), token)
+	return decodeAPIResult(method, raw, resp.StatusCode, out, token)
 }
 
 // apiCallMultipart 以 multipart/form-data 调一次 Bot API（发送文件用）。
@@ -142,11 +142,19 @@ func (p *Plugin) apiCallMultipart(ctx context.Context, client *http.Client, meth
 	if rerr != nil {
 		return redactTokenErr(rerr, token)
 	}
-	return redactTokenErr(decodeAPIResult(method, raw, resp.StatusCode, out), token)
+	return decodeAPIResult(method, raw, resp.StatusCode, out, token)
 }
 
-// decodeAPIResult 解析 Bot API 的统一信封。
-func decodeAPIResult(method string, raw []byte, status int, out any) error {
+// decodeAPIResult 解析 Bot API 的统一信封。所有交给调用方的错误在源头就脱敏：
+// *apiError 以原生未包装类型返回（errors.As 取出的 Description 本身已脱敏），
+// 非 JSON 正文先对完整字符串替换 Token 再 truncate，杜绝 Token 横跨截断点露出前缀。
+func decodeAPIResult(method string, raw []byte, status int, out any, token string) error {
+	redact := func(s string) string {
+		if token == "" {
+			return s
+		}
+		return strings.ReplaceAll(s, token, "***")
+	}
 	var env struct {
 		OK          bool            `json:"ok"`
 		Result      json.RawMessage `json:"result"`
@@ -157,18 +165,18 @@ func decodeAPIResult(method string, raw []byte, status int, out any) error {
 		} `json:"parameters"`
 	}
 	if err := json.Unmarshal(raw, &env); err != nil {
-		return fmt.Errorf("%s 响应无法解析（HTTP %d）: %s", method, status, truncate(string(raw), 200))
+		return fmt.Errorf("%s 响应无法解析（HTTP %d）: %s", method, status, truncate(redact(string(raw)), 200))
 	}
 	if !env.OK {
 		code := env.ErrorCode
 		if code == 0 {
 			code = status
 		}
-		return &apiError{Code: code, Description: env.Description, RetryAfter: env.Parameters.RetryAfter}
+		return &apiError{Code: code, Description: redact(env.Description), RetryAfter: env.Parameters.RetryAfter}
 	}
 	if out != nil && len(env.Result) > 0 {
 		if err := json.Unmarshal(env.Result, out); err != nil {
-			return fmt.Errorf("%s 结果无法解析: %w", method, err)
+			return redactTokenErr(fmt.Errorf("%s 结果无法解析: %w", method, err), token)
 		}
 	}
 	return nil

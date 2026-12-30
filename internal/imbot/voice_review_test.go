@@ -623,13 +623,43 @@ func TestReviewVoiceFailureKeepsImagesAndFiles(t *testing.T) {
 						t.Fatal("普通文件附件在语音失败后被吞掉，未进入 RunTurnMedia")
 					}
 				}
+				expectedReply, expectedTotal := "处理了图片", 2
+				if kind == "file" {
+					expectedReply = "处理了文件"
+				}
 				if tc.wantMsg != "" {
 					if note := sender.expect(t); !strings.Contains(note.text, tc.wantMsg) {
 						t.Fatalf("语音提示措辞不应只特指文字或缺失: %q", note.text)
 					}
+					if reply := sender.expect(t); reply.text != expectedReply {
+						t.Fatalf("轮次回复不符: %+v，期望 %q", reply, expectedReply)
+					}
 				} else {
-					// budget 分支本地不发提示：随后只会有轮次自己的回复或预算提示，由轮次决定
-					time.Sleep(50 * time.Millisecond)
+					expectedTotal = 1
+					// budget 分支：gotImgs/gotFiles 已在 RunTurn 内触发，chat 随后同步经 sender 发出轮次回复。
+					// 用 channel 带超时确定性等待这条回复（RunTurn 返回值见上方 "处理了图片"/"处理了文件"）。
+					var reply sentMsg
+					select {
+					case reply = <-sender.ch:
+					case <-time.After(3 * time.Second):
+						t.Fatal("budget 分支等待轮次最终回复超时")
+					}
+					if reply.text != expectedReply || strings.Contains(reply.text, "额度已达上限") || strings.Contains(reply.text, "暂未转写") {
+						t.Fatalf("budget 分支应只发轮次回复文本 %q，实际收到 %+v", expectedReply, reply)
+					}
+				}
+				// 轮次回复已确认到达（chat 成功路径最后一步才发回复），之后不应再来任何多余消息。
+				// 非阻塞 drain 检查 + sent 总条数断言，不用 sleep 猜时序。
+				select {
+				case extra := <-sender.ch:
+					t.Fatalf("不应收到额外消息: %+v", extra)
+				default:
+				}
+				sender.mu.Lock()
+				totalSent := len(sender.sent)
+				sender.mu.Unlock()
+				if totalSent != expectedTotal {
+					t.Fatalf("消息总条数 = %d，期望恰好 %d（预算分支不多发本地提示）", totalSent, expectedTotal)
 				}
 			})
 		}
@@ -654,8 +684,8 @@ func TestReviewVoiceFailureKeepsImagesAndFiles(t *testing.T) {
 		return "", errors.New("fail")
 	}, nil)
 	pureC.Handle(context.Background(), Message{UserID: "u1", Audio: []llm.FilePart{{Name: "a.oga", Data: []byte("x")}}})
+	// 本地失败提示在 transcribeItems 返回 false 前同步发出，之后 process 直接返回、绝不会再调 RunTurn。
 	_ = pureSender.expect(t)
-	time.Sleep(50 * time.Millisecond)
 	if pureTurns.Load() != 0 {
 		t.Fatalf("纯语音失败仍不得进 RunTurn，实际 %d 次", pureTurns.Load())
 	}
