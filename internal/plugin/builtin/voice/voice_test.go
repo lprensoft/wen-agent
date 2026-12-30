@@ -3,6 +3,7 @@ package voice
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"regexp"
 	"strings"
 	"sync/atomic"
@@ -159,6 +160,22 @@ func TestSendVoiceResultMatrix(t *testing.T) {
 				t.Fatalf("文本 %q 应包含 %q", text, tc.wantSub)
 			}
 		})
+	}
+}
+
+func TestSendVoiceDeliverErrorNeverEchoesRawURLToModel(t *testing.T) {
+	const rawToken = "123456:TelegramBotTokenSecret"
+	p := initVoice(t, "zh", nil, func(context.Context, string) ([]byte, error) { return []byte("mp3"), nil })
+	tool := p.Tools()[0].(*sendVoiceTool)
+	tool.deliver = func(context.Context, llm.FilePart) error {
+		return errors.New(`Post "https://api.telegram.org/bot` + rawToken + `/sendVoice": connection refused`)
+	}
+	_, err := tool.Execute(context.Background(), json.RawMessage(`{"text":"语音一句话"}`))
+	if err == nil {
+		t.Fatal("投递失败应返回错误")
+	}
+	if strings.Contains(err.Error(), rawToken) {
+		t.Fatalf("工具回执不得把含 Bot Token 的原始投递错误带给模型: %v", err)
 	}
 }
 

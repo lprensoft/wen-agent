@@ -123,7 +123,7 @@ func TestASRMultipartUsageAndErrors(t *testing.T) {
 	if err != nil || text != "ok" || u != nil {
 		t.Fatalf("text=%q u=%v err=%v", text, u, err)
 	}
-	if gotModel != "whisper-1" || gotFormat != "verbose_json" || gotAuth != "Bearer asr-key" || string(fileBytes) != "oga-data" {
+	if gotModel != "whisper-1" || gotFormat != "json" || gotAuth != "Bearer asr-key" || string(fileBytes) != "oga-data" {
 		t.Fatalf("multipart 字段不符: model=%q fmt=%q auth=%q", gotModel, gotFormat, gotAuth)
 	}
 

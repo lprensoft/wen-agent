@@ -182,7 +182,9 @@ func (t *httpTranscriber) Transcribe(ctx context.Context, data []byte, filename 
 	if err := mw.WriteField("model", t.cfg.Model); err != nil {
 		return "", nil, err
 	}
-	if err := mw.WriteField("response_format", "verbose_json"); err != nil {
+	// 统一用 json：gpt-4o 系转写模型（gpt-4o-mini-transcribe / gpt-4o-transcribe）不支持
+	// verbose_json，whisper-1 也支持 json；usage 字段有则解析入账、无则忽略。
+	if err := mw.WriteField("response_format", "json"); err != nil {
 		return "", nil, err
 	}
 	fw, err := mw.CreateFormFile("file", name)

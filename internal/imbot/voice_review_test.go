@@ -100,9 +100,9 @@ func TestReviewVoiceFailureKeepsUserText(t *testing.T) {
 		localTextNote bool
 	}{
 		{"http_fail", func(context.Context, []byte, string) (string, error) { return "", errors.New("http 500") },
-			"没能转写成功，先处理你发来的文字", true},
+			"没能转写成功，先处理你发来的其他内容", true},
 		{"empty_text", func(context.Context, []byte, string) (string, error) { return "   ", nil },
-			"没听清这条语音，先处理你发来的文字", true},
+			"没听清这条语音，先处理你发来的其他内容", true},
 		{"budget", func(context.Context, []byte, string) (string, error) { return "", plugin.ErrBudgetExceeded },
 			"额度已达上限", false},
 	}
@@ -235,8 +235,12 @@ func TestReviewVoicePartialFailureAndPerItemTimeout(t *testing.T) {
 	if !strings.Contains(msg2.Text, "【语音】第一句成功") {
 		t.Fatalf("预算中断前成功的片段不应丢弃: %q", msg2.Text)
 	}
-	if n := sender.expect(t); !strings.Contains(n.text, "额度已达上限") {
-		t.Fatalf("预算提示未发: %q", n.text)
+	// 会进入模型轮次（有已成功片段）：本地预算提示一律不发，交由轮次预算闸门统一报
+	sender.mu.Lock()
+	localBudgetNotes := len(sender.sent)
+	sender.mu.Unlock()
+	if localBudgetNotes != 0 {
+		t.Fatalf("会进入轮次的预算中断不应在本地另发预算提示: %d", localBudgetNotes)
 	}
 }
 
@@ -463,14 +467,12 @@ func TestReviewVoicePartialFailureSendsSingleLightNotice(t *testing.T) {
 	if !c2.transcribeItems(context.Background(), &msg) {
 		t.Fatal("预算前有成功片段时应继续处理已转出的内容")
 	}
-	if n := sender2.expect(t); !strings.Contains(n.text, "额度已达上限") {
-		t.Fatalf("预算前已成功片段时仍应发一条预算提示: %q", n.text)
-	}
+	// 会进入模型轮次（有已成功片段）：本地既不发预算提示也不叠加部分失败轻提示
 	sender2.mu.Lock()
 	extra := len(sender2.sent)
 	sender2.mu.Unlock()
-	if extra != 1 {
-		t.Fatalf("预算分支不应叠加部分失败轻提示，消息数 %d", extra)
+	if extra != 0 {
+		t.Fatalf("会进入轮次的预算分支不应发本地提示，消息数 %d", extra)
 	}
 }
 
@@ -548,5 +550,208 @@ func TestReviewVoiceOverBlockAllSingleBudgetNotice(t *testing.T) {
 	time.Sleep(60 * time.Millisecond)
 	if runs.Load() != 1 {
 		t.Fatalf("纯语音预算拦截不应进入模型轮次，runs=%d", runs.Load())
+	}
+}
+
+// P2-4：语音转写失败/空/预算拦截时，同批的图片与普通文件和文字一样保留并进轮次，不被一起丢掉。
+func TestReviewVoiceFailureKeepsImagesAndFiles(t *testing.T) {
+	cases := []struct {
+		name    string
+		tr      func(context.Context, []byte, string) (string, error)
+		wantMsg string
+	}{
+		{"fail", func(context.Context, []byte, string) (string, error) { return "", errors.New("http 502") }, "其他内容"},
+		{"empty", func(context.Context, []byte, string) (string, error) { return "", nil }, "其他内容"},
+		{"budget", func(context.Context, []byte, string) (string, error) { return "", plugin.ErrBudgetExceeded }, ""},
+	}
+	for _, tc := range cases {
+		for _, kind := range []string{"image", "file"} {
+			t.Run(tc.name+"_"+kind, func(t *testing.T) {
+				var seq atomic.Int32
+				gotFiles := make(chan []llm.FilePart, 2)
+				gotImgs := make(chan []llm.ImagePart, 2)
+				sender := newFakeSender()
+				c, err := New(Config{
+					PluginName: "voice_attach_keep", Sender: sender, StateDir: t.TempDir(),
+					Allow:           func(string) bool { return true },
+					TranscribeAudio: tc.tr,
+					RunTurn:         func(context.Context, string, string) (string, error) { return "unexpected text turn", nil },
+					RunTurnImages: func(_ context.Context, _, text string, imgs []llm.ImagePart) (string, error) {
+						if text != "" {
+							return "", errors.New("无文字图片测试不应拼入文字")
+						}
+						gotImgs <- imgs
+						return "处理了图片", nil
+					},
+					RunTurnMedia: func(_ context.Context, _, _ string, _ []llm.ImagePart, files []llm.FilePart) (string, error) {
+						gotFiles <- files
+						return "处理了文件", nil
+					},
+					NewSession: func() (string, error) { return fmt.Sprintf("s%d", seq.Add(1)), nil },
+					Sessions:   fakeSessions{},
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				c.Start(context.Background())
+				t.Cleanup(c.Stop)
+
+				in := Message{UserID: "u1", Audio: []llm.FilePart{{Name: "a.oga", Data: []byte("a")}}}
+				if kind == "image" {
+					in.Images = []llm.ImagePart{{Name: "p.png", MediaType: "image/png", Size: 4, Data: []byte("png!")}}
+				} else {
+					in.Files = []llm.FilePart{{Name: "doc.pdf", MediaType: "application/pdf", Size: 5, Data: []byte("pdf!!")}}
+				}
+				c.Handle(context.Background(), in)
+
+				if kind == "image" {
+					select {
+					case imgs := <-gotImgs:
+						if len(imgs) != 1 || string(imgs[0].Data) != "png!" {
+							t.Fatalf("图片附件丢失: %+v", imgs)
+						}
+					case <-time.After(3 * time.Second):
+						t.Fatal("图片附件在语音失败后被吞掉，未进入 RunTurnImages")
+					}
+				} else {
+					select {
+					case files := <-gotFiles:
+						if len(files) != 1 || files[0].Name != "doc.pdf" {
+							t.Fatalf("普通文件附件丢失: %+v", files)
+						}
+					case <-time.After(3 * time.Second):
+						t.Fatal("普通文件附件在语音失败后被吞掉，未进入 RunTurnMedia")
+					}
+				}
+				if tc.wantMsg != "" {
+					if note := sender.expect(t); !strings.Contains(note.text, tc.wantMsg) {
+						t.Fatalf("语音提示措辞不应只特指文字或缺失: %q", note.text)
+					}
+				} else {
+					// budget 分支本地不发提示：随后只会有轮次自己的回复或预算提示，由轮次决定
+					time.Sleep(50 * time.Millisecond)
+				}
+			})
+		}
+	}
+
+	// TranscribeAudio == nil（未配置）但带图片时同样保留附件继续处理
+	cNil, err := New(Config{
+		PluginName: "voice_nil_tr", Sender: newFakeSender(), StateDir: t.TempDir(),
+		Allow: func(string) bool { return true }, RunTurn: func(context.Context, string, string) (string, error) { return "ok", nil },
+		NewSession: func() (string, error) { return "s1", nil }, Sessions: fakeSessions{},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	msg := Message{Audio: []llm.FilePart{{Name: "a.oga", Data: []byte("x")}}, Images: []llm.ImagePart{{Name: "a.png"}}}
+	if !cNil.transcribeItems(context.Background(), &msg) || len(msg.Images) != 1 {
+		t.Fatal("TranscribeAudio 为 nil 时也不应丢掉同批图片")
+	}
+
+	// 纯语音（无文字、无图、无文件）失败仍只回提示不进 RunTurn
+	pureC, pureSender, pureTurns := newVoiceInCore(t, "zh", func(context.Context, []byte, string) (string, error) {
+		return "", errors.New("fail")
+	}, nil)
+	pureC.Handle(context.Background(), Message{UserID: "u1", Audio: []llm.FilePart{{Name: "a.oga", Data: []byte("x")}}})
+	_ = pureSender.expect(t)
+	time.Sleep(50 * time.Millisecond)
+	if pureTurns.Load() != 0 {
+		t.Fatalf("纯语音失败仍不得进 RunTurn，实际 %d 次", pureTurns.Load())
+	}
+}
+
+// P2-5：多段纯语音第 1 段成功、第 2 段超预算时，OverBlockAll 下只收到轮次预算闸门的统一报错；
+// 第 1 段即超预算（未转出任何内容）时只收到恰好 1 条本地 voice_budget 提示且不进 RunTurn。
+func TestReviewVoiceBudgetMidBatchPureVoiceSinglePrompt(t *testing.T) {
+	ledger, err := usage.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := ledger.Append(usage.Entry{TS: time.Now(), Kind: usage.KindTurn, Prompt: 20}); err != nil {
+		t.Fatal(err)
+	}
+	s := usage.DefaultSettings()
+	s.MonthlyTokens = 10
+	s.Over = usage.OverBlockAll
+	b := usage.NewBudget(s, ledger, nil, time.Now())
+
+	// ① 第 1 段成功（桩返回非空文本），第 2 段预算错误；模型轮次入口按真实预算拦截
+	sender := newFakeSender()
+	var asrCalls, runs atomic.Int32
+	var seq atomic.Int32
+	c, err := New(Config{
+		PluginName: "mid_budget_block_all", Sender: sender, StateDir: t.TempDir(), Lang: "zh",
+		TurnTimeout: 5 * time.Second,
+		Allow:       func(string) bool { return true },
+		TranscribeAudio: func(context.Context, []byte, string) (string, error) {
+			n := asrCalls.Add(1)
+			if n == 1 {
+				return "第一段已经听到", nil
+			}
+			return "", plugin.ErrBudgetExceeded
+		},
+		RunTurn: func(ctx context.Context, _, text string) (string, error) {
+			runs.Add(1)
+			if _, blocked := b.Blocked(time.Now(), plugin.IsInteractive(ctx)); blocked {
+				return "", errors.New("本月用量已达上限（已用 20 / 上限 10 tokens）")
+			}
+			return "ok", nil
+		},
+		NewSession: func() (string, error) { return fmt.Sprintf("s%d", seq.Add(1)), nil },
+		Sessions:   fakeSessions{},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.Start(context.Background())
+	t.Cleanup(c.Stop)
+
+	c.Handle(context.Background(), Message{UserID: "u1", Audio: []llm.FilePart{
+		{Name: "1.oga", Data: []byte("1")}, {Name: "2.oga", Data: []byte("2")}, {Name: "3.oga", Data: []byte("3")},
+	}})
+	only := sender.expect(t)
+	if !strings.Contains(only.text, "本月用量已达上限") || strings.Contains(only.text, "暂未转写") || strings.Contains(only.text, "也可以打字告诉我") {
+		t.Fatalf("应只收到模型轮次预算闸门的统一报错，得到 %q", only.text)
+	}
+	time.Sleep(60 * time.Millisecond)
+	sender.mu.Lock()
+	sentCount := len(sender.sent)
+	sender.mu.Unlock()
+	if sentCount != 1 || asrCalls.Load() != 2 || runs.Load() != 1 {
+		t.Fatalf("期望预算只报 1 次、ASR 在预算处停止、轮次跑一次: sent=%d asr=%d runs=%d", sentCount, asrCalls.Load(), runs.Load())
+	}
+
+	// ② 第 1 段直接预算失败：本地发恰好 1 条 voice_budget，不进 RunTurn
+	sender2 := newFakeSender()
+	var runs2 atomic.Int32
+	seq2 := atomic.Int32{}
+	c2, err := New(Config{
+		PluginName: "first_budget_fail", Sender: sender2, StateDir: t.TempDir(), Lang: "zh",
+		TurnTimeout: 5 * time.Second,
+		Allow:       func(string) bool { return true },
+		TranscribeAudio: func(context.Context, []byte, string) (string, error) {
+			return "", plugin.ErrBudgetExceeded
+		},
+		RunTurn:    func(context.Context, string, string) (string, error) { runs2.Add(1); return "ok", nil },
+		NewSession: func() (string, error) { return fmt.Sprintf("t%d", seq2.Add(1)), nil },
+		Sessions:   fakeSessions{},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	c2.Start(context.Background())
+	t.Cleanup(c2.Stop)
+	c2.Handle(context.Background(), Message{UserID: "u1", Audio: []llm.FilePart{{Name: "1.oga", Data: []byte("1")}}})
+	notice := sender2.expect(t)
+	if !strings.Contains(notice.text, "额度已达上限") || !strings.Contains(notice.text, "暂未转写") {
+		t.Fatalf("纯失败应发本地预算提示 voice_budget: %q", notice.text)
+	}
+	time.Sleep(60 * time.Millisecond)
+	sender2.mu.Lock()
+	n2 := len(sender2.sent)
+	sender2.mu.Unlock()
+	if n2 != 1 || runs2.Load() != 0 {
+		t.Fatalf("应只收到 1 条本地预算提示且不进轮次: sent=%d runs=%d", n2, runs2.Load())
 	}
 }

@@ -17,7 +17,8 @@ const asrTurnTimeout = 90 * time.Second
 
 // transcribeItems 在按用户串行处理阶段把待转写语音转成文字并拼进正文。
 // 返回 false 表示这条消息已经在本地给出回执、不再进入模型轮次；返回 true 时
-// msg.Text 已合并所有成功转出的片段与原文字，失败的片段不会把成功片段或文字吞掉。
+// msg.Text 已合并所有成功转出的片段与原文字，且原 msg.Images / msg.Files 原样保留，
+// 失败的片段不会把成功片段或用户发来的其它内容吞掉。
 // 顺序约定：正文始终是「原 msg.Text（非空时）+ 换行 + 按到达顺序拼接的成功转写片段」。
 // 无论哪条分支离开，msg.Audio 都被清空：正常路径只在内存流转，不进会话、不发给模型。
 func (c *Core) transcribeItems(ctx context.Context, msg *Message) bool {
@@ -27,8 +28,10 @@ func (c *Core) transcribeItems(ctx context.Context, msg *Message) bool {
 		return true
 	}
 	lang := c.cfg.Lang
+	// 除了原文字，同批的图片与普通文件也算「还有其它内容」：语音没转出来时不能连它们一起丢。
+	hasOtherContent := strings.TrimSpace(msg.Text) != "" || len(msg.Images) > 0 || len(msg.Files) > 0
 	if c.cfg.TranscribeAudio == nil {
-		if strings.TrimSpace(msg.Text) == "" {
+		if !hasOtherContent {
 			c.send(ctx, *msg, i18n.T(lang, "imbot.voice_unsupported", "暂不支持语音消息，请发文字。"))
 			return false
 		}
@@ -38,7 +41,6 @@ func (c *Core) transcribeItems(ctx context.Context, msg *Message) bool {
 	// 对面是真人发来的语音：预算闸门必须按交互判定（如 skip_background 策略只停后台时
 	// 不能误拦真人语音）。只改局部变量派生的 ctx，不改变调用方后续普通逻辑的标记。
 	actxParent := plugin.WithInteractive(ctx)
-	hasUserText := strings.TrimSpace(msg.Text) != ""
 	var (
 		transcripts    []string
 		sawFailure     bool
@@ -65,13 +67,9 @@ func (c *Core) transcribeItems(ctx context.Context, msg *Message) bool {
 			case errors.Is(err, plugin.ErrSpeechUnavailable):
 				unavailableHit = true
 			case errors.Is(err, plugin.ErrBudgetExceeded):
-				// 额度已到：不再继续烧后续片段。纯语音（不会有文字轮次）在这里给本地预算提示；
-				// 带用户文字时留给模型轮次自己的预算闸门给出统一准确的超限说明，避免两条提示打架。
+				// 只置标志并停止后续片段：本地预算提示延后到确认不会进入模型轮次时再发一次，
+				// 避免「本地发一条 + 模型轮次闸门再发一条」的重复预算提示。
 				budgetHit = true
-				if !hasUserText {
-					c.send(ctx, *msg, i18n.T(lang, "imbot.voice_budget",
-						"本月额度已达上限，这条语音暂未转写，请调整预算或稍后再试，也可以打字告诉我。"))
-				}
 			default:
 				sawFailure = true
 				sawPartial = true
@@ -91,24 +89,26 @@ func (c *Core) transcribeItems(ctx context.Context, msg *Message) bool {
 
 	voiceText := strings.Join(transcripts, "\n")
 	if voiceText == "" {
-		if hasUserText {
+		if hasOtherContent {
+			// 本地预算提示只放在「不会跑模型轮次」的分支里；返回 true 一律由轮次预算闸门负责。
 			if !budgetHit && !unavailableHit {
-				// 失败与空转写各只发一次提示，再继续处理用户文字。预算拦截时不另发提示，
-				// 由模型轮次入口的预算闸门给出统一的超限说明（ErrSpeechUnavailable 不提示）。
+				// 失败与空转写各只发一次提示（措辞不特指文字，兼容只有图片/文件的情况），
+				// ErrSpeechUnavailable 不发提示，随后保留原文字与全部图片/文件继续进轮次。
 				if sawFailure {
 					c.send(ctx, *msg, i18n.T(lang, "imbot.voice_failed_with_text",
-						"这条语音没能转写成功，先处理你发来的文字。"))
+						"这条语音没能转写成功，先处理你发来的其他内容。"))
 				} else {
 					c.send(ctx, *msg, i18n.T(lang, "imbot.voice_empty_text",
-						"没听清这条语音，先处理你发来的文字。"))
+						"没听清这条语音，先处理你发来的其他内容。"))
 				}
 			}
 			return true
 		}
-		// 纯语音且一段都没转出来：只回对应提示一次，不进模型轮次。
+		// 不会进入模型轮次：本地各分支只回一次提示（预算提示唯一的发送点在这里）。
 		switch {
 		case budgetHit:
-			return false // 预算提示已在循环里发过
+			c.send(ctx, *msg, i18n.T(lang, "imbot.voice_budget",
+				"本月额度已达上限，这条语音暂未转写，请调整预算或稍后再试，也可以打字告诉我。"))
 		case unavailableHit:
 			c.send(ctx, *msg, i18n.T(lang, "imbot.voice_unsupported", "暂不支持语音消息，请发文字。"))
 		case sawFailure:
@@ -120,8 +120,8 @@ func (c *Core) transcribeItems(ctx context.Context, msg *Message) bool {
 		return false
 	}
 
-	// 至少转出了一段：部分片段没转出来时只补一条轻提示，避免用户误以为故意忽略；
-	// 预算已发过提示时不重复发部分提示。随后照常合并成功文本进入后续轮次。
+	// 至少转出了一段、确定会进入模型轮次：本地预算提示一律不发（轮次若被预算拦截会统一报）；
+	// 非预算的部分片段没转出来时补一条轻提示。随后照常合并成功文本并保留图片/文件。
 	if sawPartial && !budgetHit {
 		c.send(ctx, *msg, i18n.T(lang, "imbot.voice_partial",
 			"有几段语音没能转出来，先按听到的内容回复。"))

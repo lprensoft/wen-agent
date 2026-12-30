@@ -347,6 +347,7 @@ func (p *Plugin) handleMessageCreate(ctx context.Context, frame gatewayFrame) {
 		ChannelID string `json:"channel_id"`
 		GuildID   string `json:"guild_id"`
 		Content   string `json:"content"`
+		Flags     int64  `json:"flags"`
 		Author    struct {
 			ID       string `json:"id"`
 			Bot      bool   `json:"bot"`
@@ -377,7 +378,7 @@ func (p *Plugin) handleMessageCreate(ctx context.Context, frame gatewayFrame) {
 	var audio []llm.FilePart
 	var voiceNote string
 	if p.asrReady() {
-		voices, rest := splitDiscordVoiceAttachments(d.Attachments)
+		voices, rest := splitDiscordVoiceAttachments(d.Flags, d.Attachments)
 		fileAtts = rest
 		audio, voiceNote = p.inboundVoice(ctx, voices)
 	}
@@ -412,27 +413,27 @@ type discordAttachment struct {
 	ContentType  string   `json:"content_type"`
 	Size         int64    `json:"size"`
 	URL          string   `json:"url"`
-	Flags        int64    `json:"flags"`
 	DurationSecs *float64 `json:"duration_secs"`
 }
 
-// discordFlagVoiceMessage 是 Discord 附件标志位 IS_VOICE_MESSAGE（1 << 13）。
+// discordFlagVoiceMessage 是 Discord 消息对象顶层标志位 IS_VOICE_MESSAGE（1 << 13）。
 const discordFlagVoiceMessage = int64(1) << 13
 
-// isDiscordVoiceAttachment 只认平台原生语音消息标志 IS_VOICE_MESSAGE（外加音频 MIME）。
-// 普通上传的音频文件可能也带 duration_secs 元数据，仅凭时长不能当成语音消息转写。
-func isDiscordVoiceAttachment(a discordAttachment) bool {
-	if a.URL == "" || a.Flags&discordFlagVoiceMessage == 0 {
+// isDiscordVoiceAttachment 只认消息顶层标志位 IS_VOICE_MESSAGE（外加音频附件与音频 MIME）。
+// 原生语音消息的 IS_VOICE_MESSAGE 挂在消息对象顶层 flags，不在附件上；普通音频文件
+// 即使带 duration_secs 元数据，没有消息级标志也不当成语音消息。
+func isDiscordVoiceAttachment(msgFlags int64, a discordAttachment) bool {
+	if a.URL == "" || msgFlags&discordFlagVoiceMessage == 0 {
 		return false
 	}
 	return a.ContentType == "" || strings.HasPrefix(strings.ToLower(a.ContentType), "audio/")
 }
 
-// splitDiscordVoiceAttachments 把语音消息附件挑出来单独走 ASR；普通音频文件
-// （用户上传的 mp3/wav 等，不带 IS_VOICE_MESSAGE 标志）留在 rest 走原文件路径。
-func splitDiscordVoiceAttachments(in []discordAttachment) (voices, rest []discordAttachment) {
+// splitDiscordVoiceAttachments 把语音消息里的音频附件挑出来单独走 ASR；非语音消息
+// 或非音频附件（如图片、视频文件）留在 rest 走原文件/图片路径。
+func splitDiscordVoiceAttachments(msgFlags int64, in []discordAttachment) (voices, rest []discordAttachment) {
 	for _, a := range in {
-		if isDiscordVoiceAttachment(a) {
+		if isDiscordVoiceAttachment(msgFlags, a) {
 			voices = append(voices, a)
 		} else {
 			rest = append(rest, a)

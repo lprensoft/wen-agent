@@ -42,6 +42,27 @@ func (e *apiError) isParseError() bool {
 // 永远收不到消息，必须让用户知道原因而不是干等。
 func (e *apiError) isConflict() bool { return e.Code == 409 }
 
+// tokenRedactedError 把错误字符串里的 Bot Token 替换成 ***，同时用 Unwrap 保留
+// 原始错误链（errors.As / errors.Is 仍能找到 *url.Error、*apiError 与底层哨兵，
+// Timeout() 等接口经 errors.As 沿链查找也不受影响）。
+type tokenRedactedError struct {
+	err   error
+	token string
+}
+
+func (e *tokenRedactedError) Error() string { return strings.ReplaceAll(e.err.Error(), e.token, "***") }
+
+func (e *tokenRedactedError) Unwrap() error { return e.err }
+
+// redactTokenErr 在 Telegram 网络边界统一脱敏：URL 形如 /bot<token>/ 或 /file/bot<token>/，
+// 传输失败时 *url.Error 会把完整 URL 拼进字符串。只在字符串真的含 token 时才包装。
+func redactTokenErr(err error, token string) error {
+	if err == nil || token == "" || !strings.Contains(err.Error(), token) {
+		return err
+	}
+	return &tokenRedactedError{err: err, token: token}
+}
+
 // apiCall 调一次 Bot API。out 为 nil 时丢弃 result。
 // client 分开传：长轮询要用超时更长的那个。
 func (p *Plugin) apiCall(ctx context.Context, client *http.Client, method string, params, out any) error {
@@ -63,18 +84,21 @@ func (p *Plugin) apiCall(ctx context.Context, client *http.Client, method string
 	url := base + "/bot" + token + "/" + method
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, rd)
 	if err != nil {
-		return err
+		return redactTokenErr(err, token)
 	}
 	if params != nil {
 		req.Header.Set("Content-Type", "application/json")
 	}
 	resp, err := client.Do(req)
 	if err != nil {
-		return err
+		return redactTokenErr(err, token)
 	}
 	defer resp.Body.Close()
-	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 8<<20))
-	return decodeAPIResult(method, raw, resp.StatusCode, out)
+	raw, rerr := io.ReadAll(io.LimitReader(resp.Body, 8<<20))
+	if rerr != nil {
+		return redactTokenErr(rerr, token)
+	}
+	return redactTokenErr(decodeAPIResult(method, raw, resp.StatusCode, out), token)
 }
 
 // apiCallMultipart 以 multipart/form-data 调一次 Bot API（发送文件用）。
@@ -106,16 +130,19 @@ func (p *Plugin) apiCallMultipart(ctx context.Context, client *http.Client, meth
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, base+"/bot"+token+"/"+method, &buf)
 	if err != nil {
-		return err
+		return redactTokenErr(err, token)
 	}
 	req.Header.Set("Content-Type", mw.FormDataContentType())
 	resp, err := client.Do(req)
 	if err != nil {
-		return err
+		return redactTokenErr(err, token)
 	}
 	defer resp.Body.Close()
-	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 8<<20))
-	return decodeAPIResult(method, raw, resp.StatusCode, out)
+	raw, rerr := io.ReadAll(io.LimitReader(resp.Body, 8<<20))
+	if rerr != nil {
+		return redactTokenErr(rerr, token)
+	}
+	return redactTokenErr(decodeAPIResult(method, raw, resp.StatusCode, out), token)
 }
 
 // decodeAPIResult 解析 Bot API 的统一信封。
@@ -213,11 +240,11 @@ func (p *Plugin) downloadFileWithPath(ctx context.Context, fileID string, limit 
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet,
 		base+"/file/bot"+token+"/"+info.FilePath, nil)
 	if err != nil {
-		return nil, "", err
+		return nil, "", redactTokenErr(err, token)
 	}
 	resp, err := client.Do(req)
 	if err != nil {
-		return nil, "", err
+		return nil, "", redactTokenErr(err, token)
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
@@ -225,7 +252,7 @@ func (p *Plugin) downloadFileWithPath(ctx context.Context, fileID string, limit 
 	}
 	data, err := io.ReadAll(io.LimitReader(resp.Body, limit+1))
 	if err != nil {
-		return nil, "", err
+		return nil, "", redactTokenErr(err, token)
 	}
 	if int64(len(data)) > limit {
 		return nil, "", fmt.Errorf("文件超过 %d MB", limit>>20)
