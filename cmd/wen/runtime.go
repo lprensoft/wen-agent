@@ -156,16 +156,20 @@ func buildRuntime(cfg *config.Config, ov runtimeOverrides) (*runtime, error) {
 	budget = newUsageBudget(ledger, writable, usageSettings, lang, now, models.Price)
 
 	embed, embedModel := embedFuncs(lang, func() *modelcfg.Store { return models })
+	synthSpeech, transcribeSpeech, asrActive := speechFuncs(lang, func() *modelcfg.Store { return models }, func() *agent.Agent { return ag.Load() })
 	ictx := plugin.InitContext{
-		Workdir:    workdir,
-		Lang:       lang,
-		Ready:      ready,
-		Sessions:   store,
-		SessionDir: sessionDir,
-		Clock:      ov.Clock,
-		ManualTime: ov.ManualTime,
-		Embed:      embed,
-		EmbedModel: embedModel,
+		Workdir:          workdir,
+		Lang:             lang,
+		Ready:            ready,
+		Sessions:         store,
+		SessionDir:       sessionDir,
+		Clock:            ov.Clock,
+		ManualTime:       ov.ManualTime,
+		Embed:            embed,
+		EmbedModel:       embedModel,
+		SynthesizeSpeech: synthSpeech,
+		TranscribeAudio:  transcribeSpeech,
+		ASRActive:        asrActive,
 		Complete: func(ctx context.Context, prompt string) (string, error) {
 			a, err := pluginAgent(ag.Load(), tr("cli.err.no_model", "模型尚未就绪"))
 			if err != nil {

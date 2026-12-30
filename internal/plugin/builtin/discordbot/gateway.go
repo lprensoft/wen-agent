@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"path/filepath"
 	"runtime"
 	"strings"
 	"sync"
@@ -346,6 +347,7 @@ func (p *Plugin) handleMessageCreate(ctx context.Context, frame gatewayFrame) {
 		ChannelID string `json:"channel_id"`
 		GuildID   string `json:"guild_id"`
 		Content   string `json:"content"`
+		Flags     int64  `json:"flags"`
 		Author    struct {
 			ID       string `json:"id"`
 			Bot      bool   `json:"bot"`
@@ -372,9 +374,17 @@ func (p *Plugin) handleMessageCreate(ctx context.Context, frame gatewayFrame) {
 
 	text := strings.TrimSpace(d.Content)
 	images, imageNote := p.inboundImages(ctx, d.Attachments)
-	files, fileNote := p.inboundFiles(ctx, d.Attachments)
-	note := joinNotes(imageNote, fileNote)
-	if text == "" && len(images) == 0 && len(files) == 0 && note == "" {
+	fileAtts := d.Attachments
+	var audio []llm.FilePart
+	var voiceNote string
+	if p.asrReady() {
+		voices, rest := splitDiscordVoiceAttachments(d.Flags, d.Attachments)
+		fileAtts = rest
+		audio, voiceNote = p.inboundVoice(ctx, voices)
+	}
+	files, fileNote := p.inboundFiles(ctx, fileAtts)
+	note := joinNotes(joinNotes(imageNote, fileNote), voiceNote)
+	if text == "" && len(images) == 0 && len(files) == 0 && len(audio) == 0 && note == "" {
 		note = i18n.T(p.langOf(), "plugin.discord_bot.msg.unsupported",
 			"暂不支持该消息类型，请发文字。")
 	}
@@ -392,16 +402,93 @@ func (p *Plugin) handleMessageCreate(ctx context.Context, frame gatewayFrame) {
 		Text:    text,
 		Images:  images,
 		Files:   files,
+		Audio:   audio,
 		Note:    note,
 	})
 }
 
 type discordAttachment struct {
-	ID          string `json:"id"`
-	Filename    string `json:"filename"`
-	ContentType string `json:"content_type"`
-	Size        int64  `json:"size"`
-	URL         string `json:"url"`
+	ID           string   `json:"id"`
+	Filename     string   `json:"filename"`
+	ContentType  string   `json:"content_type"`
+	Size         int64    `json:"size"`
+	URL          string   `json:"url"`
+	DurationSecs *float64 `json:"duration_secs"`
+}
+
+// discordFlagVoiceMessage 是 Discord 消息对象顶层标志位 IS_VOICE_MESSAGE（1 << 13）。
+const discordFlagVoiceMessage = int64(1) << 13
+
+// isDiscordVoiceAttachment 只认消息顶层标志位 IS_VOICE_MESSAGE（外加音频附件与音频 MIME）。
+// 原生语音消息的 IS_VOICE_MESSAGE 挂在消息对象顶层 flags，不在附件上；普通音频文件
+// 即使带 duration_secs 元数据，没有消息级标志也不当成语音消息。
+func isDiscordVoiceAttachment(msgFlags int64, a discordAttachment) bool {
+	if a.URL == "" || msgFlags&discordFlagVoiceMessage == 0 {
+		return false
+	}
+	return a.ContentType == "" || strings.HasPrefix(strings.ToLower(a.ContentType), "audio/")
+}
+
+// splitDiscordVoiceAttachments 把语音消息里的音频附件挑出来单独走 ASR；非语音消息
+// 或非音频附件（如图片、视频文件）留在 rest 走原文件/图片路径。
+func splitDiscordVoiceAttachments(msgFlags int64, in []discordAttachment) (voices, rest []discordAttachment) {
+	for _, a := range in {
+		if isDiscordVoiceAttachment(msgFlags, a) {
+			voices = append(voices, a)
+		} else {
+			rest = append(rest, a)
+		}
+	}
+	return voices, rest
+}
+
+func (p *Plugin) asrReady() bool {
+	p.mu.Lock()
+	tr, active := p.transcribe, p.asrActive
+	p.mu.Unlock()
+	return tr != nil && active != nil && active()
+}
+
+func (p *Plugin) inboundVoice(ctx context.Context, voices []discordAttachment) ([]llm.FilePart, string) {
+	var out []llm.FilePart
+	total, tooMany := 0, false
+	for _, a := range voices {
+		if len(out) >= imbot.MaxFiles {
+			tooMany = true
+			break
+		}
+		if a.Size > imbot.MaxVoiceBytes {
+			return out, i18n.T(p.langOf(), "plugin.discord_bot.msg.voice_too_large",
+				"语音超过大小上限，请发短一些的语音或打字告诉我。")
+		}
+		if total+int(a.Size) > imbot.MaxFileTotal {
+			tooMany = true
+			break
+		}
+		data, err := p.download(ctx, a.URL, imbot.MaxVoiceBytes)
+		if err != nil {
+			i18n.Logf(p.langOf(), "log.discord.voice_failed", "discord_bot: 下载语音失败: %v", err)
+			return out, i18n.T(p.langOf(), "plugin.discord_bot.msg.voice_failed",
+				"语音下载失败，请重发或打字告诉我。")
+		}
+		if total+len(data) > imbot.MaxFileTotal {
+			tooMany = true
+			break
+		}
+		name := a.Filename
+		if name == "" || filepath.Ext(name) == "" {
+			name = "voice.ogg"
+		}
+		out = append(out, llm.FilePart{
+			Name: name, MediaType: a.ContentType, Size: len(data), Data: data,
+		})
+		total += len(data)
+	}
+	if tooMany {
+		return out, i18n.Tf(p.langOf(), "plugin.discord_bot.msg.voice_limit",
+			"一次最多转写 %d 段语音且合计不超过 %d MB，超出的语音未转写。", imbot.MaxFiles, imbot.MaxFileTotal>>20)
+	}
+	return out, ""
 }
 
 func (p *Plugin) inboundImages(ctx context.Context, attachments []discordAttachment) ([]llm.ImagePart, string) {

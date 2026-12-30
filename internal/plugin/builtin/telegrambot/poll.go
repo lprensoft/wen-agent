@@ -141,8 +141,13 @@ func (p *Plugin) dispatch(ctx context.Context, u update) {
 	}
 	images, imageNote := p.inboundImages(ctx, m)
 	files, fileNote := p.inboundFiles(ctx, m)
-	note := joinNotes(imageNote, fileNote)
-	if text == "" && len(images) == 0 && len(files) == 0 && note == "" {
+	var audio []llm.FilePart
+	var voiceNote string
+	if p.asrReady() && m.Voice != nil {
+		audio, voiceNote = p.inboundVoice(ctx, m)
+	}
+	note := joinNotes(joinNotes(imageNote, fileNote), voiceNote)
+	if text == "" && len(images) == 0 && len(files) == 0 && len(audio) == 0 && note == "" {
 		note = i18n.T(p.langOf(), "plugin.telegram_bot.msg.unsupported",
 			"暂不支持该消息类型，请发文字。")
 	}
@@ -160,8 +165,42 @@ func (p *Plugin) dispatch(ctx context.Context, u update) {
 		Text:    text,
 		Images:  images,
 		Files:   files,
+		Audio:   audio,
 		Note:    note,
 	})
+}
+
+func (p *Plugin) asrReady() bool {
+	p.mu.Lock()
+	tr, active := p.transcribe, p.asrActive
+	p.mu.Unlock()
+	return tr != nil && active != nil && active()
+}
+
+// inboundVoice 只在 ASR 已启用时把语音消息下载成待转写音频；普通 document 音频
+// 仍走 inboundFiles，不会进这里。
+func (p *Plugin) inboundVoice(ctx context.Context, m *updateMessage) ([]llm.FilePart, string) {
+	v := m.Voice
+	if v == nil || v.FileID == "" {
+		return nil, ""
+	}
+	if v.FileSize > imbot.MaxVoiceBytes {
+		return nil, i18n.T(p.langOf(), "plugin.telegram_bot.msg.voice_too_large",
+			"语音超过大小上限，请发短一些的语音或打字告诉我。")
+	}
+	data, path, err := p.downloadFileWithPath(ctx, v.FileID, imbot.MaxVoiceBytes)
+	if err != nil {
+		i18n.Logf(p.langOf(), "log.telegram.voice_failed", "telegram_bot: 下载语音失败: %v", err)
+		return nil, i18n.T(p.langOf(), "plugin.telegram_bot.msg.voice_failed",
+			"语音下载失败，请重发或打字告诉我。")
+	}
+	ext := strings.ToLower(filepath.Ext(path))
+	if len(ext) < 2 || len(ext) > 10 {
+		ext = ".oga"
+	}
+	return []llm.FilePart{{
+		Name: "voice" + ext, MediaType: v.MimeType, Size: len(data), Data: data,
+	}}, ""
 }
 
 // inboundImages 下载一张图片。photo 里挑不超限的最大尺寸；没有 photo 时接受

@@ -1523,12 +1523,17 @@ function userAnchorSig(wrap) {
     ? wrap.querySelector(".bubble") : null) || wrap;
   let text = "";
   let images = 0;
+  let audios = 0;
   const files = [];
   const visit = (node) => {
     if (!node) return;
     const cls = node.classList;
     if (cls && cls.contains("chat-image")) {
       images++;
+      return;
+    }
+    if (cls && cls.contains("chat-audio")) {
+      audios++;
       return;
     }
     if (cls && cls.contains("chat-file")) {
@@ -1548,12 +1553,12 @@ function userAnchorSig(wrap) {
   const kids = (bubble && bubble.children) || [];
   for (const c of kids) visit(c);
   files.sort();
-  return { text: normalizeAnchorText(text), images, files };
+  return { text: normalizeAnchorText(text), images, files, audios };
 }
 
 function sameAnchorSig(a, b) {
   if (!a || !b) return false;
-  if (a.text !== b.text || a.images !== b.images) return false;
+  if (a.text !== b.text || a.images !== b.images || (a.audios || 0) !== (b.audios || 0)) return false;
   if (a.files.length !== b.files.length) return false;
   for (let i = 0; i < a.files.length; i++) {
     if (a.files[i] !== b.files[i]) return false;
@@ -1694,11 +1699,12 @@ function restorePromptBlocks(entries) {
 
 // makeBlockSig 生成消息区可见历史块的统一签名：按 renderHistory 的渲染顺序逐块
 // 与 DOM 比对，覆盖气泡、摘要、注记、一次性/心跳来源行、思考块与工具调用块。
-function makeBlockSig(kind, text, images, files) {
+function makeBlockSig(kind, text, images, files, audios = 0) {
   return {
     kind,
     text: normalizeAnchorText(text),
     images: images || 0,
+    audios: audios || 0,
     files: files || [],
     toolName: "",
     toolArgs: "",
@@ -1731,6 +1737,7 @@ function nodeChildren(n) {
 function contentSig(container) {
   let text = "";
   let images = 0;
+  let audios = 0;
   const files = [];
   const walk = (n) => {
     if (!n) return;
@@ -1741,6 +1748,10 @@ function contentSig(container) {
     const cls = n.classList;
     if (cls && cls.contains("chat-image")) {
       images++;
+      return;
+    }
+    if (cls && cls.contains("chat-audio")) {
+      audios++;
       return;
     }
     if (cls && cls.contains("chat-file")) {
@@ -1755,7 +1766,7 @@ function contentSig(container) {
   };
   walk(container);
   files.sort();
-  return { text: normalizeAnchorText(text), images, files };
+  return { text: normalizeAnchorText(text), images, files, audios };
 }
 
 // bubbleSigFromNode 从一条 .msg 气泡提取可比对签名：角色、原始文本（助手用
@@ -1764,12 +1775,12 @@ function bubbleSigFromNode(node) {
   const user = !!(node.classList && node.classList.contains("user"));
   const sig = userAnchorSig(node);
   if (user) {
-    return makeBlockSig("user", sig.text, sig.images, sig.files);
+    return makeBlockSig("user", sig.text, sig.images, sig.files, sig.audios);
   }
   const bubble = (typeof node.querySelector === "function" ? node.querySelector(".bubble") : null) || node;
   let text = sig.text;
   if (bubble && typeof bubble._rawText === "string") text = normalizeAnchorText(bubble._rawText);
-  return makeBlockSig("assistant", text, sig.images, []);
+  return makeBlockSig("assistant", text, sig.images, [], sig.audios);
 }
 
 // toolSigFromNode 从工具块提取名字、参数与结果：运行中（只有运行中标签）的结果记
@@ -1862,7 +1873,7 @@ function domHistorySigs() {
         out.push(makeBlockSig("thinking", sig.text, 0, []));
       } else if (!kind) {
         const sig = contentSig(content || node);
-        out.push(makeBlockSig("summary", sig.text, sig.images, sig.files));
+        out.push(makeBlockSig("summary", sig.text, sig.images, sig.files, sig.audios));
       }
       // data-kind 为其它值（如流内自动压缩进度块）的是纯 UI 节点。
       continue;
@@ -1884,7 +1895,8 @@ function historyBlockSigs(messages) {
     if (!m) continue;
     if (m.kind === "summary") {
       const images = (m.media || []).filter((img) => img && img.name).length;
-      out.push(makeBlockSig("summary", m.content, images, normalizeFileNames(m.files)));
+      const audios = (m.audio || []).filter((a) => a && (a.stored || a.name)).length;
+      out.push(makeBlockSig("summary", m.content, images, normalizeFileNames(m.files), audios));
     } else if (m.kind === "notice") {
       out.push(makeBlockSig("notice", m.content, 0, []));
     } else if (m.role === "user" && (m.kind === "ephemeral" || m.origin === "heartbeat")) {
@@ -1900,8 +1912,9 @@ function historyBlockSigs(messages) {
         out.push(makeBlockSig("thinking", m.reasoning_content, 0, []));
       }
       const images = (m.media || []).filter((img) => img && img.name).length;
-      if (m.content || images) {
-        out.push(makeBlockSig("assistant", m.content, images, []));
+      const audios = (m.audio || []).filter((a) => a && (a.stored || a.name)).length;
+      if (m.content || images || audios) {
+        out.push(makeBlockSig("assistant", m.content, images, [], audios));
       }
       for (const tc of m.tool_calls || []) {
         const sig = makeBlockSig("tool", "", 0, []);
@@ -1934,7 +1947,7 @@ function sameStringList(a, b) {
 // 工具名/参数/结果（null 表示尚未返回）。
 function sameBubbleSig(a, b) {
   if (!a || !b) return false;
-  if (a.kind !== b.kind || a.text !== b.text || a.images !== b.images) return false;
+  if (a.kind !== b.kind || a.text !== b.text || a.images !== b.images || (a.audios || 0) !== (b.audios || 0)) return false;
   if ((a.toolName || "") !== (b.toolName || "")) return false;
   if ((a.toolArgs || "") !== (b.toolArgs || "")) return false;
   const ra = a.toolResult === undefined ? null : a.toolResult;
@@ -2598,7 +2611,7 @@ messagesEl.addEventListener("scroll", () => {
   if (followStick) hideScrollLatest();
 });
 
-function addBubble(role, text, images = [], files = []) {
+function addBubble(role, text, images = [], files = [], audios = []) {
   hideHint();
   const wrap = document.createElement("div");
   wrap.className = `msg ${role}`;
@@ -2606,9 +2619,13 @@ function addBubble(role, text, images = [], files = []) {
   bubble.className = "bubble";
   if (role === "assistant") {
     bubble.classList.add("md");
-    // 图片容器与 Markdown 正文容器分离：流式增量只刷新正文，图片节点保持不变。
-    // 图片是在工具执行中发出去的，接着才是这一轮的话：图片容器排在正文之前。
-    if (images && images.length) addImages(ensureBubbleMedia(bubble), images);
+    // 图片与语音容器和 Markdown 正文容器分离：流式增量只刷新正文，媒体节点保持不变。
+    // 媒体是在工具执行中发出去的，接着才是这一轮的话：媒体容器排在正文之前。
+    if ((images && images.length) || (audios && audios.length)) {
+      const box = ensureBubbleMedia(bubble);
+      addImages(box, images);
+      addAudios(box, audios);
+    }
     renderMarkdown(ensureBubbleBody(bubble), text);
   } else {
     addImages(bubble, images);
@@ -2647,6 +2664,11 @@ function imageSrc(name) {
   return `/api/sessions/${encodeURIComponent(currentSession)}/images/${encodeURIComponent(name)}`;
 }
 
+// fileAudioSrc 语音附件的内联播放地址（支持 Range 拖动进度，不触发下载）。
+function fileAudioSrc(storedOrName) {
+  return `/api/sessions/${encodeURIComponent(currentSession)}/files/${encodeURIComponent(storedOrName)}?inline=1`;
+}
+
 // ensureBubbleMedia 取/建助手气泡里的图片容器。图片容器固定在正文容器之前，
 // 流式增量只重建正文，图片节点（及图片查看器的焦点）因此跨 delta 保持同一份。
 function ensureBubbleMedia(bubble) {
@@ -2660,6 +2682,26 @@ function ensureBubbleMedia(bubble) {
   if (body) bubble.insertBefore(media, body);
   else bubble.appendChild(media);
   return media;
+}
+
+// addAudios 把一组语音播放器塞进容器。audio 标签不带文本节点，不干扰气泡文本签名。
+function addAudios(container, audios) {
+  if (!audios || audios.length === 0) return;
+  const frag = document.createDocumentFragment();
+  for (const src of audios) {
+    if (!src) continue;
+    const el = document.createElement("audio");
+    el.className = "chat-audio";
+    el.src = src;
+    el.controls = true;
+    el.preload = "none";
+    el.setAttribute("controls", "");
+    el.setAttribute("preload", "none");
+    el.setAttribute("aria-label", t("chat.voiceMessage"));
+    el.title = t("chat.voiceMessage");
+    frag.appendChild(el);
+  }
+  container.appendChild(frag);
 }
 
 // ensureBubbleBody 取/建助手气泡里的 Markdown 正文容器。
@@ -2784,7 +2826,7 @@ function addSysBlock(text, kind, ts) {
   return div;
 }
 
-function addSummaryBlock(text, files = [], images = []) {
+function addSummaryBlock(text, files = [], images = [], audios = []) {
   hideHint();
   const details = document.createElement("details");
   details.className = "thinking-block";
@@ -2796,6 +2838,7 @@ function addSummaryBlock(text, files = [], images = []) {
   div.textContent = text;
   // 压缩后原来的消息行被物理删除，她发过的照片靠引用搬到摘要上，否则一压缩就没了
   addImages(div, images);
+  addAudios(div, audios);
   addFileCards(div, files);
   details.appendChild(div);
   messagesEl.appendChild(details);
@@ -3315,7 +3358,8 @@ function renderHistory(messages) {
     if (m.kind === "summary") {
       const files = (m.files || []).filter((file) => file.name || file.stored);
       const media = (m.media || []).filter((img) => img.name).map((img) => imageSrc(img.name));
-      addSummaryBlock(m.content, files, media);
+      const audios = (m.audio || []).filter((a) => a && (a.stored || a.name)).map((a) => fileAudioSrc(a.stored || a.name));
+      addSummaryBlock(m.content, files, media, audios);
     } else if (m.kind === "notice") {
       // 会话注记：只给人看的一行，模型从来看不到它
       addSysBlock(m.content, "notice", m.ts);
@@ -3341,9 +3385,10 @@ function renderHistory(messages) {
       if (wrap && wrap.dataset) wrap.dataset.fromHistory = "1";
     } else if (m.role === "assistant") {
       if (m.reasoning_content) addThinkingBlock(m.reasoning_content, false);
-      // 她发出去的图片挂在 assistant 消息上（m.media），只给界面看
+      // 她发出去的图片与语音挂在 assistant 消息上（m.media / m.audio），只给界面看
       const images = (m.media || []).filter((img) => img.name).map((img) => imageSrc(img.name));
-      if (m.content || images.length) addBubble("assistant", m.content, images);
+      const audios = (m.audio || []).filter((a) => a && (a.stored || a.name)).map((a) => fileAudioSrc(a.stored || a.name));
+      if (m.content || images.length || audios.length) addBubble("assistant", m.content, images, [], audios);
       for (const tc of m.tool_calls || []) {
         toolBlocks[tc.id] = { el: addToolBlock(tc.name, tc.arguments), args: tc.arguments };
       }
@@ -3824,15 +3869,18 @@ async function sendMessageNow(targetSession, retry = null) {
         // done 收尾时定稿为正式图片气泡。
         finishBubble();
         finishThinking();
-        const images = (ev.media || []).filter((img) => img.name).map((img) => imageSrc(img.name));
-        if (images.length) {
+        const images = (ev.media || []).filter((img) => img && img.name).map((img) => imageSrc(img.name));
+        const audios = (ev.audio || []).filter((a) => a && (a.stored || a.name)).map((a) => fileAudioSrc(a.stored || a.name));
+        if (images.length || audios.length) {
           sawMedia = true;
           if (!pendingMediaBubble) {
-            pendingMediaBubble = addBubble("assistant", "", images);
+            pendingMediaBubble = addBubble("assistant", "", images, [], audios);
             const wrap = pendingMediaBubble.parentElement;
             if (wrap && wrap.dataset) wrap.dataset.streamTemp = "1";
           } else {
-            addImages(ensureBubbleMedia(pendingMediaBubble), images);
+            const box = ensureBubbleMedia(pendingMediaBubble);
+            addImages(box, images);
+            addAudios(box, audios);
           }
           followBottom();
         }
@@ -4309,6 +4357,7 @@ async function openSettings() {
   setAppInert(true);
   loadModels();
   loadEmbedding();
+  loadSpeech();
   // 关闭设置不会重置当前栏目：再次打开时若还停在角色状态，要重新取快照，
   // 否则刚聊完的记忆与现场会一直是上次打开时的那一份。先于插件列表启动：
   // 切换人格后重开设置时，旧人格的时间线与状态不该留在屏幕上等插件清单请求完成。
@@ -7242,6 +7291,269 @@ async function testEmbedding() {
   }
 }
 
+// ---------- 语音服务（TTS / ASR） ----------
+// 与嵌入服务一样独立于聊天模型保存，保存即生效。两组密钥框都只显示掩码，
+// 留空提交时由服务端在地址未变的前提下沿用旧密钥。
+
+const speechFormEl = $("#speech-form");
+const speechErrorEl = $("#speech-error");
+const speechStatusEl = $("#speech-status");
+let speechInputs = null;
+let speechBusy = { save: false, tts: false, asr: false };
+let speechPreviewURL = "";
+
+async function loadSpeech() {
+  try {
+    const res = await fetch(withLang("/api/speech"));
+    if (!res.ok) throw new Error("HTTP " + res.status);
+    renderSpeech(await res.json());
+  } catch (e) {
+    showSpeechMsg(t("speech.loadFailed", { msg: errText(e) }));
+  }
+}
+
+function showSpeechMsg(msg, kind) {
+  if (!speechErrorEl) return;
+  speechErrorEl.textContent = msg;
+  speechErrorEl.classList.toggle("hidden", !msg);
+  speechErrorEl.classList.toggle("is-info", kind === "info");
+  speechErrorEl.classList.toggle("is-ok", kind === "ok");
+}
+
+function speechTypeSelect(doc, current) {
+  const sel = document.createElement("select");
+  for (const ty of doc.types || []) {
+    const opt = document.createElement("option");
+    opt.value = ty.value;
+    opt.textContent = ty.label;
+    sel.appendChild(opt);
+  }
+  sel.value = current || ((doc.types || [])[0] || {}).value || "openai_compat";
+  return sel;
+}
+
+function speechSecretInput(hasKey, masked) {
+  const input = textInput("");
+  input.type = "password";
+  input.placeholder = hasKey ? t("provider.apiKeyPlaceholder", { masked }) : "";
+  return input;
+}
+
+function speechGroupBox(title, enabled, fields) {
+  const box = document.createElement("div");
+  box.className = "speech-group";
+  const head = document.createElement("div");
+  head.className = "speech-group-head";
+  const name = document.createElement("span");
+  name.textContent = title;
+  const status = document.createElement("span");
+  status.className = "embedding-status" + (enabled ? " is-on" : "");
+  status.textContent = enabled ? t("embedding.on") : t("embedding.off");
+  head.append(name, status);
+  box.appendChild(head);
+  for (const f of fields) box.appendChild(f);
+  return box;
+}
+
+function renderSpeech(doc) {
+  showSpeechMsg("");
+  const ttsDoc = doc.tts || {};
+  const asrDoc = doc.asr || {};
+  const anyOn = !!(ttsDoc.enabled || asrDoc.enabled);
+  speechStatusEl.textContent = anyOn ? t("embedding.on") : t("embedding.off");
+  speechStatusEl.classList.toggle("is-on", anyOn);
+  speechFormEl.textContent = "";
+
+  const ttsEnabled = switchInput(ttsDoc.enabled);
+  const ttsType = speechTypeSelect(doc, ttsDoc.type);
+  const ttsURL = textInput(ttsDoc.base_url);
+  const ttsKey = speechSecretInput(ttsDoc.has_api_key, ttsDoc.api_key_masked);
+  const ttsModel = textInput(ttsDoc.model);
+  const ttsVoice = textInput(ttsDoc.voice);
+  const ttsSample = textInput("");
+  ttsSample.placeholder = t("speech.ttsTestTextPlaceholder");
+  const ttsTestBtn = document.createElement("button");
+  ttsTestBtn.type = "button";
+  ttsTestBtn.className = "btn-ghost";
+  ttsTestBtn.textContent = t("speech.ttsTest");
+  const ttsResult = document.createElement("div");
+  ttsResult.className = "speech-test-result";
+  const ttsTestRow = document.createElement("div");
+  ttsTestRow.className = "speech-test-row";
+  ttsTestRow.appendChild(ttsTestBtn);
+
+  ttsTestBtn.addEventListener("click", testSpeechTTS);
+  const ttsFields = [
+    fieldEl(t("speech.enableTTS"), ttsEnabled.wrap, t("speech.ttsEnableDesc")),
+    fieldEl(t("embedding.type"), ttsType),
+    fieldEl(t("speech.baseUrl"), ttsURL, t("speech.baseUrlDesc")),
+    fieldEl(t("embedding.apiKey"), ttsKey, t("embedding.apiKeyDesc")),
+    fieldEl(t("embedding.model"), ttsModel, t("speech.modelTTSDesc")),
+    fieldEl(t("speech.voice"), ttsVoice, t("speech.voiceDesc")),
+    fieldEl(t("speech.ttsTestText"), ttsSample),
+    ttsTestRow,
+    ttsResult,
+  ];
+
+  const asrEnabled = switchInput(asrDoc.enabled);
+  const asrType = speechTypeSelect(doc, asrDoc.type);
+  const asrURL = textInput(asrDoc.base_url);
+  const asrKey = speechSecretInput(asrDoc.has_api_key, asrDoc.api_key_masked);
+  const asrModel = textInput(asrDoc.model);
+  const asrFile = document.createElement("input");
+  asrFile.type = "file";
+  asrFile.accept = "audio/*";
+  const asrTestBtn = document.createElement("button");
+  asrTestBtn.type = "button";
+  asrTestBtn.className = "btn-ghost";
+  asrTestBtn.textContent = t("speech.asrTest");
+  const asrResult = document.createElement("div");
+  asrResult.className = "speech-test-result field-desc";
+  const asrTestRow = document.createElement("div");
+  asrTestRow.className = "speech-test-row";
+  asrTestRow.appendChild(asrTestBtn);
+  asrTestBtn.addEventListener("click", testSpeechASR);
+  const asrFields = [
+    fieldEl(t("speech.enableASR"), asrEnabled.wrap, t("speech.asrEnableDesc")),
+    fieldEl(t("embedding.type"), asrType),
+    fieldEl(t("speech.baseUrl"), asrURL, t("speech.baseUrlDesc")),
+    fieldEl(t("embedding.apiKey"), asrKey, t("embedding.apiKeyDesc")),
+    fieldEl(t("embedding.model"), asrModel, t("speech.modelASRDesc")),
+    fieldEl(t("speech.asrPickFile"), asrFile),
+    asrTestRow,
+    asrResult,
+  ];
+
+  speechInputs = {
+    tts: { enabled: ttsEnabled.input, type: ttsType, base_url: ttsURL, api_key: ttsKey,
+      model: ttsModel, voice: ttsVoice, sample: ttsSample, testBtn: ttsTestBtn, resultEl: ttsResult },
+    asr: { enabled: asrEnabled.input, type: asrType, base_url: asrURL, api_key: asrKey,
+      model: asrModel, file: asrFile, testBtn: asrTestBtn, resultEl: asrResult },
+  };
+  speechFormEl.append(
+    speechGroupBox(t("speech.ttsTitle"), !!ttsDoc.enabled, ttsFields),
+    speechGroupBox(t("speech.asrTitle"), !!asrDoc.enabled, asrFields),
+  );
+}
+
+function speechGroupPayload(g, withVoice) {
+  const out = {
+    enabled: g.enabled.checked,
+    type: g.type.value,
+    base_url: g.base_url.value.trim(),
+    api_key: g.api_key.value.trim(),
+    model: g.model.value.trim(),
+  };
+  if (withVoice) out.voice = g.voice.value.trim();
+  return out;
+}
+
+async function saveSpeech() {
+  if (!speechInputs || speechBusy.save) return;
+  speechBusy.save = true;
+  const saveBtn = $("#btn-speech-save");
+  saveBtn.disabled = true;
+  try {
+    const body = { tts: speechGroupPayload(speechInputs.tts, true), asr: speechGroupPayload(speechInputs.asr, false) };
+    const res = await fetch(withLang("/api/speech"), {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    });
+    if (!res.ok) {
+      const err = await res.json().catch(() => ({}));
+      throw new Error(err.error || "HTTP " + res.status);
+    }
+    renderSpeech(await res.json());
+    showSpeechMsg(t("embedding.saved"), "ok");
+  } catch (e) {
+    showSpeechMsg(t("speech.saveFailed", { msg: errText(e) }));
+  } finally {
+    speechBusy.save = false;
+    saveBtn.disabled = false;
+  }
+}
+
+async function testSpeechTTS() {
+  if (!speechInputs || speechBusy.tts) return;
+  speechBusy.tts = true;
+  const g = speechInputs.tts;
+  g.testBtn.disabled = true;
+  const origLabel = g.testBtn.textContent;
+  g.testBtn.textContent = t("speech.ttsTesting");
+  showSpeechMsg("");
+  try {
+    const payload = speechGroupPayload(g, true);
+    payload.enabled = true;
+    payload.text = g.sample.value.trim();
+    const res = await fetch(withLang("/api/speech/tts/test"), {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ tts: payload }),
+    });
+    if (!res.ok) {
+      const err = await res.json().catch(() => ({}));
+      throw new Error(err.error || "HTTP " + res.status);
+    }
+    const blob = await res.blob();
+    if (speechPreviewURL) URL.revokeObjectURL(speechPreviewURL);
+    speechPreviewURL = URL.createObjectURL(blob);
+    g.resultEl.textContent = "";
+    const note = document.createElement("div");
+    note.className = "field-desc";
+    note.textContent = t("speech.ttsTestOk");
+    const audio = document.createElement("audio");
+    audio.className = "speech-preview-audio";
+    audio.controls = true;
+    audio.preload = "auto";
+    audio.src = speechPreviewURL;
+    audio.setAttribute("aria-label", t("chat.voiceMessage"));
+    g.resultEl.append(note, audio);
+    audio.play().catch(() => {});
+  } catch (e) {
+    showSpeechMsg(errText(e));
+  } finally {
+    speechBusy.tts = false;
+    g.testBtn.disabled = false;
+    g.testBtn.textContent = origLabel;
+  }
+}
+
+async function testSpeechASR() {
+  if (!speechInputs || speechBusy.asr) return;
+  const g = speechInputs.asr;
+  const file = g.file.files && g.file.files[0];
+  if (!file) {
+    showSpeechMsg(t("speech.asrNoFile"));
+    return;
+  }
+  speechBusy.asr = true;
+  g.testBtn.disabled = true;
+  const origLabel = g.testBtn.textContent;
+  g.testBtn.textContent = t("speech.asrTesting");
+  showSpeechMsg("");
+  try {
+    const fd = new FormData();
+    fd.append("file", file);
+    const p = speechGroupPayload(g, false);
+    fd.append("type", p.type);
+    fd.append("base_url", p.base_url);
+    fd.append("model", p.model);
+    fd.append("api_key", p.api_key);
+    const res = await fetch(withLang("/api/speech/asr/test"), { method: "POST", body: fd });
+    const out = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(out.error || "HTTP " + res.status);
+    g.resultEl.textContent = t("speech.asrTestResult", { text: out.text || "" });
+    showSpeechMsg(t("speech.asrTestResult", { text: out.text || "" }), "ok");
+  } catch (e) {
+    showSpeechMsg(errText(e));
+  } finally {
+    speechBusy.asr = false;
+    g.testBtn.disabled = false;
+    g.testBtn.textContent = origLabel;
+  }
+}
+
 // ---------- 预置提供商 ----------
 
 const presetModal = $("#preset-modal");
@@ -8312,6 +8624,7 @@ function budgetCost(raw) {
 $("#btn-add-provider").addEventListener("click", openPresetModal);
 $("#btn-add-fallback").addEventListener("click", addFallback);
 $("#btn-embedding-save").addEventListener("click", saveEmbedding);
+$("#btn-speech-save").addEventListener("click", saveSpeech);
 $("#btn-embedding-test").addEventListener("click", testEmbedding);
 $("#btn-preset-cancel").addEventListener("click", closePresetModal);
 $("#btn-preset-close").addEventListener("click", closePresetModal);
@@ -8455,6 +8768,7 @@ function retranslate() {
     loadSettingsPlugins();
     loadModels();
     loadEmbedding();
+    loadSpeech();
     const nav = $(".settings-nav-item.active");
     if (nav && nav.dataset.section === "access") loadAccessState();
     if (nav && nav.dataset.section === "state") loadState();

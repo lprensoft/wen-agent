@@ -21,7 +21,7 @@
 - 依赖（`Requires`）是硬性的：依赖未满足时拒绝启用（校验在 `Init` **之前**）；被依赖者无法在依赖方仍启用时关闭。`Register` 只登记，依赖未就绪的插件不会当场 `Init`；`Manager.Resolve()` 在**全部 `Register` 之后**统一校验，先强制关闭依赖未满足者（已初始化过的先 `Stop`），再按依赖顺序补 `Init`，并检出依赖环。强制关闭记在 `entry.forcedOff`，不直接改 `enabled`。冲突（`Conflicts`）只告警不阻止。
 - **插件之间的直接 Go 依赖只在三条同时满足时允许**：只读、接口窄到只答一个问题、双方用 `Requires` 绑定启用状态。先例是 `people.Lookup`。超出这三条的需求回到共享基础设施或核心通用机制。
 - **核心对插件的回调一律在锁外进行**，每次调用过 `safely` 兜住 panic。例外只有 `Init` 与依赖/冲突推算，两者留在锁内：因此 `Init` 内不得反向调用 `Manager`，`Requires` / `Conflicts` 必须是静态声明。
-- **加进核心的必须是通用机制，不是具体功能。** 已有的 36 处扩展点与各自的约束见 [插件核心边界与配置](docs/decisions/plugin-core.md)；新增一处要过同一判据。核心代码里不得出现下列概念：「记忆」「检索」「召回」「人格」「场景」「现场」「持有物」「人物」「日程」「关系」「心里话」「天气」「身体」「健康」「心情」「文风」「危险命令」「心跳」「定时」「技能」「QQ」「微信」「飞书」「Lark」「Telegram」或「更新」。
+- **加进核心的必须是通用机制，不是具体功能。** 已有的 39 处扩展点与各自的约束见 [插件核心边界与配置](docs/decisions/plugin-core.md)；新增一处要过同一判据。核心代码里不得出现下列概念：「记忆」「检索」「召回」「人格」「场景」「现场」「持有物」「人物」「日程」「关系」「心里话」「天气」「身体」「健康」「心情」「文风」「危险命令」「心跳」「定时」「技能」「QQ」「微信」「飞书」「Lark」「Telegram」或「更新」。
 - 核心扩展点的硬约束（序号与 [插件核心边界与配置](docs/decisions/plugin-core.md) 一致；判据与理由在那一篇）：
   1. `StateDir`：为空则 `Init` 拒绝启用，不退化到进程目录。
   2. `Sessions` / `SessionDir`：按最窄的一档取。
@@ -59,6 +59,9 @@
   34. `DayTimelineReporter`：只读、不写盘、不调模型、不发网络请求，自己加锁；内容绝不进模型上下文。`DayEvents(q)` 按本地自然日过滤，无时刻条目（`At` 零值，如日记）作为当日摘要，核心只收集、排序与限幅；`Ref` 只指回状态页可修改的那一行，服务端不据此写任何东西。
   35. `InitContext.CompleteImages`：与 `Complete` 同契约的带图辅助调用，模型选取、`KindHelper` 记账与预算闸门一致；图片外发给模型服务，插件须默认关闭、由用户显式开启后才调用，nil 表示降级。
   36. `FileActionable` 与 `ActionDef.Accept` / `Confirm`：文件上传走通用 multipart 流（上限 `MaxFileActionBodyBytes`），核心不认识插件包或压缩格式；`StartFileAction` 必须在返回前把 `r` 读完或落盘（流随 HTTP 请求关闭）；`Confirm` 只是界面确认提示，不替代插件内部校验。
+  37. `InitContext.SynthesizeSpeech`：始终非 nil、每次现读 `models.json` 的 `speech.tts`，未启用或配置不完整返回 `ErrSpeechUnavailable`（常态，插件降级文字不报错）；先过 `budgetBlocked` 预算闸门再调 TTS。输出固定 MP3；音频响应无 token 用量回传，不虚构 token 入账。语音配置集中在核心、由用户在设置页显式启用，插件不得各存一份密钥。
+  38. `InitContext.TranscribeAudio` 与 `InitContext.ASRActive`：同样始终非 nil（探针为 nil 视为 false）、每次现读 `speech.asr`、先过预算闸门（入站语音转写按真人交互标记判定）；服务端返回 `usage` 时按 `KindHelper` 入账，未返回不虚构。通道只在 `ASRActive()` 为 true 时下载语音消息交给 `imbot` 转写（`Message.Audio` 正常路径只在内存流转、转写后清空，不进会话也不发给模型；`busy_hold` 忙时扣留时与图片/文件一样把字节暂存在 0600 的 `held.json` 里，重启放行后再转写；普通音频文件仍走 `Files`），保证 ASR 关闭时不额外联网、行为与从前一致。转写提示契约：部分片段未转出但已有成功片段时只补一条轻提示再跑轮次；只要消息还带文字或图片/文件附件等其他内容（`hasOtherContent`）或转出了文字就会进入轮次，预算拦截一律不在本地发预算提示、交由模型轮次预算闸门统一报；只有不进入轮次的纯语音预算拦截才发一次本地预算提示；`ErrSpeechUnavailable` 在 `hasOtherContent` 时不提示、保留其余内容直接处理。
+  39. `WithReplyAudio` / `ReplyAudioFrom` 与出站语音：与第 28 条同形。核心把 MP3 落盘成会话文件，引用（不带 `Data`）攒到**下一条** assistant 的 `StoredMessage.Audio`（只给界面看，不进模型上下文），并经 `EventMedia` 的 `Audio` 字段推给前台；轮次未走完只记日志不造空消息。通道侧只有实现 `imbot.VoiceSender` 的原生语音通道（Telegram）才发原生语音气泡，其余通道 `SendTurnVoice` 返回 `ErrMediaUnsupported`，不静默降级成普通文件；`SendTurnVoice` 真实投递成功（返回 nil）才记轮次投递标记，`chat` 在该标记下收到空正文不再补「本轮没有文本回复」。
 - 同一协议的不同租户域做成两个插件（`feishu_bot` / `lark_bot`），判据是「凭证不通用且要能同时连」。域**不做成配置项**。
 - 角色成长（`growth`）与程序自更新（`self_update`）的规矩，见 [角色成长与程序自更新](docs/decisions/growth-and-selfupdate.md)。要点：
   - `growth`：角色设定是用户写的配置，成长只叠在上面一层，批准后的大变化**不写回设定**。两个改动工具只在反思轮次（`plugin.TurnOriginFrom(ctx) == "growth"`）放行。批准只在设置页，不做成模型判断对方答应了。反思落在哪个人格上由那一轮自己认领。
@@ -164,7 +167,7 @@
 
 ## 用量与预算约定
 
-- 用量账本在 `<配置目录>/usage/YYYY-MM-DD.jsonl`（只追加，一行一次带回实测用量的调用）。**限额的唯一来源**是 `<配置目录>/usage.json`。单价只来自 models.json 的模型条目；没填价格的用量计「未定价」，不算成 0 元。模型试连与嵌入调用不入账。
+- 用量账本在 `<配置目录>/usage/YYYY-MM-DD.jsonl`（只追加，一行一次带回实测用量的调用）。**限额的唯一来源**是 `<配置目录>/usage.json`。单价只来自 models.json 的模型条目；没填价格的用量计「未定价」，不算成 0 元。模型试连与嵌入调用不入账；TTS 响应只有音频字节没有 token 用量回传，不虚构入账（调用前仍过预算闸门），ASR 返回实测 `usage` 时按 `helper` 入账。
 - **所有带回实测用量的模型调用都要入账**，唯一入口是 `Agent.recordUsage`。新增绕过 Agent 直接调 provider 的路径，等于让「这个月花了多少」悄悄少一块。
 - 账本故障的后果分档：运行中追加失败只记日志，仍计入已用、照常拦，不能让对话失败。启动时探活或首次扫描失败进降级一律放行，恢复靠一次成功的整月重扫（由下一次 `Status` 触发）。
 - `usage.json` 运行中被改坏时只报 `settings_error`，限额仍按上次加载的值拦；启动时读不出则按不设限跑。金额按预算币种用纳单位整数累加。

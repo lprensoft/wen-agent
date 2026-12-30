@@ -53,6 +53,7 @@ type Event struct {
 	Error      string          `json:"error,omitempty"`
 	Prompt     json.RawMessage `json:"prompt,omitempty"` // EventPrompt 专用：序列化后的请求体
 	Media      []llm.ImagePart `json:"media,omitempty"`  // EventMedia 专用：已落盘的图片引用
+	Audio      []llm.FilePart  `json:"audio,omitempty"`  // EventMedia 专用：已落盘的语音引用
 	// Retryable 与 RetryOf 只用于 EventError：失败前没执行过工具、且会话末尾
 	// 仍是失败那一轮的用户消息时，界面可以据此安全重试。RetryOf 是那条用户
 	// 消息的时间戳（RFC3339Nano），为空表示原消息还没落盘，可按原请求重发。
@@ -629,12 +630,34 @@ func (a *Agent) run(ctx context.Context, sessionID string, in turnInput, attempt
 		emit(Event{Type: EventMedia, Media: []llm.ImagePart{ref}})
 		return nil
 	})
-	// 轮次没走完（护栏终止、模型报错）就没有下一条 assistant 可挂，图片已在
+	// 出站语音与图片同形：工具执行中发出，落盘后攒着附到下一条 assistant 消息。
+	var pendingAudio []llm.FilePart
+	audioSent := false
+	ctx = plugin.WithReplyAudio(ctx, func(f llm.FilePart) error {
+		stored, err := a.store.PutFile(sessionID, f.FileName(), f.Data)
+		if err != nil {
+			return err
+		}
+		mt := f.MediaType
+		if mt == "" {
+			mt = "audio/mpeg"
+		}
+		ref := llm.FilePart{Name: f.FileName(), Stored: stored, MediaType: mt, Size: len(f.Data)}
+		pendingAudio = append(pendingAudio, ref)
+		audioSent = true
+		emit(Event{Type: EventMedia, Audio: []llm.FilePart{ref}})
+		return nil
+	})
+	// 轮次没走完（护栏终止、模型报错）就没有下一条 assistant 可挂，图片与语音已在
 	// 消息通道送出去了，只是进不了会话——留一行日志，不为此造一条空消息。
 	defer func() {
 		if len(pendingMedia) > 0 {
 			i18n.Logf(a.opts.Lang, "log.agent.media_unrecorded",
 				"agent: 本轮发出的 %d 张图片没能记进会话（轮次未收尾）", len(pendingMedia))
+		}
+		if len(pendingAudio) > 0 {
+			i18n.Logf(a.opts.Lang, "log.agent.audio_unrecorded",
+				"agent: 本轮发出的 %d 条语音没能记进会话（轮次未收尾）", len(pendingAudio))
 		}
 	}()
 
@@ -945,7 +968,7 @@ func (a *Agent) run(ctx context.Context, sessionID string, in turnInput, attempt
 			Origin:      origin,
 			Interactive: plugin.IsInteractive(ctx),
 			UserInput:   userInput,
-			HasMedia:    mediaSent,
+			HasMedia:    mediaSent || audioSent,
 			ToolsRan:    toolsRan,
 			Err:         runErr,
 			StartedAt:   startedAt,
@@ -966,18 +989,19 @@ func (a *Agent) run(ctx context.Context, sessionID string, in turnInput, attempt
 			// 演成一句走神）。转译成功即按正常轮次收尾，原始错误进会话注记。
 			// 本轮已经发出去的图片要挂在转译出来的那条 assistant 消息上，
 			// 否则图片一路送到了、会话里却没有它。
-			text, ok := a.translateFailure(ctx, sessionID, scope.Write, origin, r.content, err, pendingMedia, emit)
+			text, ok := a.translateFailure(ctx, sessionID, scope.Write, origin, r.content, err, pendingMedia, pendingAudio, emit)
 			if !ok {
 				return "", err
 			}
 			pendingMedia = nil
+			pendingAudio = nil
 			a.endTurn(ctx, plugin.TurnEndEvent{
 				SessionID:   sessionID,
 				Origin:      origin,
 				Interactive: true, // 转译只发生在真人在场的轮次
 				UserInput:   userInput,
 				FinalText:   text,
-				HasMedia:    mediaSent,
+				HasMedia:    mediaSent || audioSent,
 				StartedAt:   startedAt,
 				EndedAt:     clock.Now(ctx),
 			})
@@ -1008,13 +1032,15 @@ func (a *Agent) run(ctx context.Context, sessionID string, in turnInput, attempt
 			ResponsesOrigin: r.rawOrigin,
 			ToolCalls:       r.toolCalls,
 		}
-		// 本轮已经发出去的图片挂在 assistant 消息上：只给界面看，不进模型上下文
+		// 本轮已经发出去的图片与语音挂在 assistant 消息上：只给界面看，不进模型上下文
 		media := pendingMedia
 		pendingMedia = nil
+		audio := pendingAudio
+		pendingAudio = nil
 		// 落盘用脱敏后的副本：含只应在当轮出现的内容的工具只在当轮把原文给模型，
 		// 后续轮次从历史里读到的是替身。当轮内存里的 assistant 保持原文。
 		storedAssistant := a.redactStoredAssistant(ctx, assistant)
-		if err := a.appendMedia(ctx, sessionID, storedAssistant, scope.Write, origin, media); err != nil {
+		if err := a.appendMedia(ctx, sessionID, storedAssistant, scope.Write, origin, media, audio); err != nil {
 			return "", err
 		}
 		msgs = append(msgs, assistant)
@@ -1044,7 +1070,7 @@ func (a *Agent) run(ctx context.Context, sessionID string, in turnInput, attempt
 				Interactive: plugin.IsInteractive(ctx),
 				UserInput:   userInput,
 				FinalText:   r.content,
-				HasMedia:    mediaSent,
+				HasMedia:    mediaSent || audioSent,
 				StartedAt:   startedAt,
 				EndedAt:     clock.Now(ctx),
 			})
@@ -1276,7 +1302,7 @@ func (a *Agent) streamOne(ctx context.Context, provider llm.Provider, opts Optio
 //
 // media 是本轮在失败前已经发出去的图片：转译既然把这一轮按成功收尾，图片就得
 // 跟着落进会话，否则消息通道收到了、网页界面却看不到。
-func (a *Agent) translateFailure(ctx context.Context, sessionID, tag, origin, partial string, cause error, media []llm.ImagePart, emit func(Event)) (string, bool) {
+func (a *Agent) translateFailure(ctx context.Context, sessionID, tag, origin, partial string, cause error, media []llm.ImagePart, audio []llm.FilePart, emit func(Event)) (string, bool) {
 	if !plugin.IsInteractive(ctx) || ctx.Err() != nil {
 		return "", false
 	}
@@ -1289,7 +1315,7 @@ func (a *Agent) translateFailure(ctx context.Context, sessionID, tag, origin, pa
 		out = "\n\n" + text
 	}
 	emit(Event{Type: EventDelta, Content: out})
-	if err := a.appendMedia(ctx, sessionID, llm.Message{Role: llm.RoleAssistant, Content: text}, tag, origin, media); err != nil {
+	if err := a.appendMedia(ctx, sessionID, llm.Message{Role: llm.RoleAssistant, Content: text}, tag, origin, media, audio); err != nil {
 		// 落不了盘就退回原始错误：界面已经流出的台词与历史会不一致，
 		// 但那是磁盘故障级别的场景，一致性让位于把问题报出来。
 		return "", false
@@ -1605,9 +1631,9 @@ func (a *Agent) append(ctx context.Context, sessionID string, msg llm.Message, t
 
 // appendMedia 落盘一条带出站图片的消息。media 是助手这一轮发出去的图片引用，
 // 只给界面看（见 session.StoredMessage.Media），不随历史进入模型上下文。
-func (a *Agent) appendMedia(ctx context.Context, sessionID string, msg llm.Message, tag, origin string, media []llm.ImagePart) error {
+func (a *Agent) appendMedia(ctx context.Context, sessionID string, msg llm.Message, tag, origin string, media []llm.ImagePart, audio []llm.FilePart) error {
 	return a.store.Append(sessionID, session.StoredMessage{
-		Message: msg, Tag: tag, Origin: origin, Media: media, TS: clock.Now(ctx),
+		Message: msg, Tag: tag, Origin: origin, Media: media, Audio: audio, TS: clock.Now(ctx),
 	})
 }
 

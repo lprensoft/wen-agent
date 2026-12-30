@@ -16,6 +16,8 @@ const (
 	MaxFiles     = 4
 	MaxFileBytes = 20 << 20
 	MaxFileTotal = 40 << 20
+	// MaxVoiceBytes 是入站语音送 ASR 的字节上限（与 ASR 客户端一致）。
+	MaxVoiceBytes = 25 << 20
 )
 
 // FileFromBytes 校验并归一化一个入站文件。与图片不同，不检查内容能否解析：

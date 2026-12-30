@@ -81,5 +81,8 @@ type StoredMessage struct {
 	// 否则组装历史时要么把图片塞进 assistant 消息（Anthropic 不接受），
 	// 要么得在每处组装点再加一次过滤。
 	Media []llm.ImagePart `json:"media,omitempty"`
-	TS    time.Time       `json:"ts"`
+	// Audio 是助手这一轮发出去的语音，只给界面看：与 Media 一样绝不进入
+	// 模型上下文（Data 也不会序列化进 JSONL，只存会话附件引用）。
+	Audio []llm.FilePart `json:"audio,omitempty"`
+	TS    time.Time      `json:"ts"`
 }

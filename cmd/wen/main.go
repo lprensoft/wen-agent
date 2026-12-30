@@ -59,6 +59,7 @@ import (
 	"wen/internal/plugin/builtin/stylewatch"
 	"wen/internal/plugin/builtin/telegrambot"
 	"wen/internal/plugin/builtin/unspoken"
+	"wen/internal/plugin/builtin/voice"
 	"wen/internal/plugin/builtin/weather"
 	"wen/internal/plugin/builtin/webfetch"
 	"wen/internal/plugin/builtin/websearch"
@@ -353,6 +354,7 @@ var defaultOffPlugins = map[string]bool{
 	"skills":       true, // 技能目录是空的，开着只会多两个用不上的工具
 	"bookshelf":    true, // 书架是空的，不放书就没有可读的
 	"album":        true, // 相册初始为空，放入照片后再开启
+	"voice":        true, // 不配 TTS 服务没法工作，且会把口播文字发给第三方服务
 
 	"qq_bot":       true, // 不填 AppID/AppSecret 没法工作
 	"wechat_bot":   true, // 不扫码绑定没法工作
@@ -441,7 +443,7 @@ func builtinPlugins(lang string, cfg *config.Config, restart selfupdate.RestartF
 		// 它的 [当下状态] 排在本轮状态块的最后，离生成位置最近；
 		// style_watch 跟在 presence 之后：它不注入任何提示词，只观察轮次结束，放在
 		// 角色演绎这组的末尾是为了设置页上与 mood、presence 同节展示
-		roleplay.New(), dualpersona.New(), growth.New(), scene.New(), weather.New(), festival.New(), belongings.New(), bodysense.New(), health.New(), mood.New(), pp, agenda.New(pp), relationship.New(), unspoken.New(), bookshelf.New(), phone.New(), album.New(), lifeevent.New(), presence.New(),
+		roleplay.New(), dualpersona.New(), growth.New(), scene.New(), weather.New(), festival.New(), belongings.New(), bodysense.New(), health.New(), mood.New(), pp, agenda.New(pp), relationship.New(), unspoken.New(), bookshelf.New(), phone.New(), album.New(), voice.New(), lifeevent.New(), presence.New(),
 		stylewatch.New(),
 		// memory 与 session_search 排在角色演绎那组之后。它们注入的是「什么该记下来」
 		// 这类能力判据，与 scene / mood / weather 的判据同一类，挨在一起模型才会同等对待。

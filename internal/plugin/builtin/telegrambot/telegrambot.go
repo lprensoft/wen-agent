@@ -56,6 +56,9 @@ type Plugin struct {
 	client     *http.Client
 	pollClient *http.Client
 
+	transcribe plugin.TranscribeAudioFunc
+	asrActive  func() bool
+
 	core *imbot.Core // 通道无关的分发、命令、会话绑定与确认代理
 
 	ctx    context.Context
@@ -168,6 +171,8 @@ func (p *Plugin) Init(ictx plugin.InitContext, cfg map[string]any) error {
 	p.format = plugin.CfgString(cfg, "format", formatMarkdown)
 	p.mdOff = map[string]time.Time{}
 	p.stateDir = ictx.StateDir
+	p.transcribe = ictx.TranscribeAudio
+	p.asrActive = ictx.ASRActive
 	p.client = &http.Client{Timeout: apiTimeout, Transport: transport}
 	// 长轮询这个的超时要盖过服务端的等待窗口，否则每一轮都会在客户端先断
 	p.pollClient = &http.Client{Timeout: longPollTimeout + 30*time.Second, Transport: transport}
@@ -272,6 +277,10 @@ func (s sender) SendImage(ctx context.Context, userID, replyTo string, img llm.I
 
 func (s sender) SendFile(ctx context.Context, userID, replyTo string, f llm.FilePart) error {
 	return s.p.sendFile(ctx, userID, replyTo, f)
+}
+
+func (s sender) SendVoice(ctx context.Context, userID, replyTo string, v llm.FilePart) error {
+	return s.p.sendVoice(ctx, userID, replyTo, v)
 }
 
 func (s sender) React(ctx context.Context, userID, replyTo, reaction string) error {

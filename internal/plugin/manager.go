@@ -224,8 +224,10 @@ func (m *Manager) fieldsFor(p Plugin, source string) []ConfigField {
 
 // initCtxFor 返回该插件专属的运行环境：在公共 InitContext 上补一个按插件名隔离的持久化目录。
 // 未配置状态文件时 StateDir 留空，由插件自行决定是否拒绝启用。
-// RunTurn、Complete、Compact 与 Notice 被包一层自动注入发起方标记——发起方由
-// Manager 裁定，插件无法伪装成前台。
+// RunTurn、Complete、TranscribeAudio、Compact 与 Notice 被包一层自动注入发起方标记——
+// 发起方由 Manager 裁定，插件无法伪装成前台。TranscribeAudio 复用该标记只影响账本
+// Origin 归属，不改变轮次门禁与 IsInteractive 交互预算标记；SynthesizeSpeech 在对话
+// 工具里调用，保留工具所在轮次已有的发起方，不在此处覆盖。
 func (m *Manager) initCtxFor(name string) InitContext {
 	ictx := m.ictx
 	switch {
@@ -259,6 +261,13 @@ func (m *Manager) initCtxFor(name string) InitContext {
 	if base := m.ictx.CompleteImages; base != nil {
 		ictx.CompleteImages = func(ctx context.Context, prompt string, images []llm.ImagePart) (string, error) {
 			return base(WithTurnOrigin(ctx, name), prompt, images)
+		}
+	}
+	if base := m.ictx.TranscribeAudio; base != nil {
+		// 与 Complete 一样直接以插件名覆盖发起方键（不叠加旧值）：IM 通道把 ictx.TranscribeAudio
+		// 传给骨架做转写，账本里记的是这条通道插件，而不是空串（网页前台）。
+		ictx.TranscribeAudio = func(ctx context.Context, data []byte, filename string) (string, error) {
+			return base(WithTurnOrigin(ctx, name), data, filename)
 		}
 	}
 	if base := m.ictx.Compact; base != nil {

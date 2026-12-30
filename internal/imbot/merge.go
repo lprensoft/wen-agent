@@ -135,6 +135,7 @@ func mergeMessages(msgs []Message) Message {
 	for _, m := range msgs {
 		out.Images = append(out.Images, m.Images...)
 		out.Files = append(out.Files, m.Files...)
+		out.Audio = append(out.Audio, m.Audio...)
 	}
 	// 被扣过的消息与排在它后面的几条并成一轮时，「从何时起没回」按最早的那条算
 	for _, m := range msgs {
@@ -145,14 +146,17 @@ func mergeMessages(msgs []Message) Message {
 	return out
 }
 
-// splitByMediaBudget 按图片与文件的预算把连发消息拆成几轮。合并窗口只该合并
-// 「还能一起发给模型」的消息；附件超限时若只丢掉附件、留下依赖它的文字，模型会
+// splitByMediaBudget 按图片、文件与待转写语音的预算把连发消息拆成几轮。合并窗口只该合并
+// 「还能一起发给模型/一起转写」的消息；附件超限时若只丢掉附件、留下依赖它的文字，模型会
 // 看到一句不知所云的「和这张比呢」。拆批让每条消息的正文始终和它的附件待在一起。
+// 待转写语音按条数 MaxFiles 与总量 MaxFileTotal 限批，所有 mergeMessages 生产调用点
+// 都先经过这里拆批，因此合并结果里的 Audio 同样受这组预算约束。
 func splitByMediaBudget(msgs []Message) [][]Message {
 	var out [][]Message
 	var cur []Message
 	count, total := 0, 0
 	fileCount, fileTotal := 0, 0
+	audioCount, audioTotal := 0, 0
 	for _, m := range msgs {
 		addCount, addBytes := 0, 0
 		for _, img := range m.Images {
@@ -172,17 +176,29 @@ func splitByMediaBudget(msgs []Message) [][]Message {
 				addFileBytes += f.Size
 			}
 		}
+		addAudio, addAudioBytes := 0, 0
+		for _, a := range m.Audio {
+			addAudio++
+			if n := len(a.Data); n > 0 {
+				addAudioBytes += n
+			} else {
+				addAudioBytes += a.Size
+			}
+		}
 		if len(cur) > 0 && (count+addCount > MaxImages || total+addBytes > MaxImageTotal ||
-			fileCount+addFiles > MaxFiles || fileTotal+addFileBytes > MaxFileTotal) {
+			fileCount+addFiles > MaxFiles || fileTotal+addFileBytes > MaxFileTotal ||
+			audioCount+addAudio > MaxFiles || audioTotal+addAudioBytes > MaxFileTotal) {
 			out = append(out, cur)
 			cur = nil
-			count, total, fileCount, fileTotal = 0, 0, 0, 0
+			count, total, fileCount, fileTotal, audioCount, audioTotal = 0, 0, 0, 0, 0, 0
 		}
 		cur = append(cur, m)
 		count += addCount
 		total += addBytes
 		fileCount += addFiles
 		fileTotal += addFileBytes
+		audioCount += addAudio
+		audioTotal += addAudioBytes
 	}
 	if len(cur) > 0 {
 		out = append(out, cur)

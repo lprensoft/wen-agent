@@ -39,6 +39,9 @@ type File struct {
 	// Embedding 是嵌入服务配置，见 embedding.go。它不属于「整档提交」的范围：
 	// Save 沿用已保存的值，只有 SetEmbedding 能改它，否则每次保存提供商都会把它抹掉。
 	Embedding *Embedding `json:"embedding,omitempty"`
+	// Speech 是语音合成与识别配置，与 Embedding 一样由 SetSpeech 单独维护，
+	// Store.Save 整档提交时保留原值。
+	Speech *Speech `json:"speech,omitempty"`
 }
 
 type Provider struct {
@@ -458,6 +461,7 @@ func (s *Store) Save(lang string, next File) (File, error) {
 	normalize(&own)
 	own.Version = 1
 	own.Embedding = s.own.Embedding
+	own.Speech = s.own.Speech
 	// 先校验提交的文档本身（重名、非法字段），再算坠碑与「未接管」条目
 	if err := validateDoc(lang, own); err != nil {
 		return File{}, err

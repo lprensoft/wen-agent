@@ -123,6 +123,17 @@ type InitContext struct {
 	// EmbedModel 返回当前嵌入服务的向量身份，未启用时为空串。它廉价、无副作用，
 	// 供插件在不发请求的前提下判断「现在能不能用向量」。
 	EmbedModel EmbedModelFunc
+	// SynthesizeSpeech 把口播文字合成为 MP3 音频。配置由用户在设置页显式启用，
+	// 始终非 nil；未启用或配置不完整时返回 ErrSpeechUnavailable，每次调用现读配置。
+	// 调用前过预算闸门；TTS 音频响应没有 token 用量回传，因此不虚构 token 入账。
+	SynthesizeSpeech SynthesizeSpeechFunc
+	// TranscribeAudio 把语音消息音频转写成文字，filename 带真实扩展名。
+	// 始终非 nil、每次调用现读配置；未启用或配置不完整时返回 ErrSpeechUnavailable。
+	// 调用前过预算闸门；服务端返回实测 usage 时记 KindHelper 入账。
+	TranscribeAudio TranscribeAudioFunc
+	// ASRActive 廉价报告语音识别当前是否已启用且配置完整，供消息通道在不下载
+	// 音频、不发任何请求的前提下决定是否分流语音消息。未配置时为 nil 视为 false。
+	ASRActive func() bool
 }
 
 // StatusInfo 是当前模型配置与会话用量的快照。

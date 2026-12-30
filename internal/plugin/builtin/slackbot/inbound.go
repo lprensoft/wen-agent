@@ -35,11 +35,70 @@ type eventPayload struct {
 type slackFile struct {
 	Name               string `json:"name"`
 	Mimetype           string `json:"mimetype"`
+	Filetype           string `json:"filetype"`
 	Size               int64  `json:"size"`
+	DurationMS         int64  `json:"duration_ms"` // Slack 录制的语音 clip 带毫秒时长；普通上传音频没有或为空
 	IsExternal         bool   `json:"is_external"`
 	Mode               string `json:"mode"` // hosted / external / snippet
 	URLPrivate         string `json:"url_private"`
 	URLPrivateDownload string `json:"url_private_download"`
+}
+
+func isSlackVoiceClip(f slackFile) bool {
+	return strings.HasPrefix(strings.ToLower(f.Mimetype), "audio/") && f.DurationMS > 0
+}
+
+func (p *Plugin) asrReady() bool {
+	p.mu.Lock()
+	tr, active := p.transcribe, p.asrActive
+	p.mu.Unlock()
+	return tr != nil && active != nil && active()
+}
+
+func (p *Plugin) inboundVoice(ctx context.Context, clips []slackFile) ([]llm.FilePart, string) {
+	var out []llm.FilePart
+	total, tooMany := 0, false
+	for _, f := range clips {
+		if f.IsExternal || f.Mode == "external" {
+			return out, i18n.T(p.langOf(), "plugin.slack_bot.msg.external_file",
+				"外部文件暂不支持下载，请直接上传到 Slack 或粘贴图片。")
+		}
+		if len(out) >= imbot.MaxFiles {
+			tooMany = true
+			break
+		}
+		if f.Size > imbot.MaxVoiceBytes {
+			return out, i18n.T(p.langOf(), "plugin.slack_bot.msg.voice_too_large",
+				"语音超过大小上限，请发短一些的语音或打字告诉我。")
+		}
+		if total+int(f.Size) > imbot.MaxFileTotal {
+			tooMany = true
+			break
+		}
+		data, err := p.downloadFile(ctx, f.URLPrivateDownload, f.URLPrivate, imbot.MaxVoiceBytes)
+		if err != nil {
+			i18n.Logf(p.langOf(), "log.slack.voice_failed", "slack_bot: 下载语音失败: %v", err)
+			return out, i18n.T(p.langOf(), "plugin.slack_bot.msg.voice_failed",
+				"语音下载失败，请重发或打字告诉我。")
+		}
+		if total+len(data) > imbot.MaxFileTotal {
+			tooMany = true
+			break
+		}
+		name := f.Name
+		if name == "" {
+			name = "voice.webm"
+		}
+		out = append(out, llm.FilePart{
+			Name: name, MediaType: f.Mimetype, Size: len(data), Data: data,
+		})
+		total += len(data)
+	}
+	if tooMany {
+		return out, i18n.Tf(p.langOf(), "plugin.slack_bot.msg.voice_limit",
+			"一次最多转写 %d 段语音且合计不超过 %d MB，超出的语音未转写。", imbot.MaxFiles, imbot.MaxFileTotal>>20)
+	}
+	return out, ""
 }
 
 // slackFileURLTrusted 只允许 https 的 Slack 自有域名。文件对象里的地址是远端
@@ -189,9 +248,25 @@ func (p *Plugin) handleEvent(ctx context.Context, raw json.RawMessage, envelopeI
 	}
 	text := strings.TrimSpace(decodeSlackText(payload.Event.Text))
 	images, imageNote := p.inboundImages(ctx, payload.Event.Files)
-	files, fileNote := p.inboundFiles(ctx, payload.Event.Files)
-	note := joinNotes(imageNote, fileNote)
-	if len(payload.Event.Files) > 0 && text == "" && len(images) == 0 && len(files) == 0 && note == "" {
+	fileItems := payload.Event.Files
+	var audio []llm.FilePart
+	var voiceNote string
+	if p.asrReady() {
+		var clips []slackFile
+		var rest []slackFile
+		for _, f := range fileItems {
+			if isSlackVoiceClip(f) {
+				clips = append(clips, f)
+			} else {
+				rest = append(rest, f)
+			}
+		}
+		fileItems = rest
+		audio, voiceNote = p.inboundVoice(ctx, clips)
+	}
+	files, fileNote := p.inboundFiles(ctx, fileItems)
+	note := joinNotes(joinNotes(imageNote, fileNote), voiceNote)
+	if len(payload.Event.Files) > 0 && text == "" && len(images) == 0 && len(files) == 0 && len(audio) == 0 && note == "" {
 		note = i18n.T(p.langOf(), "plugin.slack_bot.msg.unsupported", "暂不支持该消息类型，请发文字。")
 	}
 
@@ -217,6 +292,7 @@ func (p *Plugin) handleEvent(ctx context.Context, raw json.RawMessage, envelopeI
 		Text:    text,
 		Images:  images,
 		Files:   files,
+		Audio:   audio,
 		Note:    note,
 	})
 }

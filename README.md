@@ -29,8 +29,8 @@
 - **[会主动开口，也知道什么时候该闭嘴](docs/plugins/background.md)**：心跳按间隔唤醒模型在最近活跃的会话上说话，下次开口的时机由角色自己在对话里定——聊到兴头上挪近，你说要去睡就暂停到早上；外面刚下起雨这类事会成为开口的理由。定时任务可以在对话中创建，到点后台执行并把结果写回会话
 - **[远程使用](docs/plugins/im.md)**：QQ、微信、企业微信、钉钉、飞书、Lark、Telegram、Discord、Slack 九条通道，各自映射一套私聊会话，支持 `/new` `/status` `/compact` `/help` 与危险操作的远程确认；启用 `reaction` 插件后还能在对方的消息上加表情，支持 Telegram、Discord、Slack、飞书与 Lark（QQ、微信、企业微信、钉钉暂不支持）；后台轮次产生的回复会主动推送到远端
 - **[相册与收藏](docs/plugins/life.md)**：角色在合适的时候从本地相册分享照片，也能把你发来的照片收进自己的相册；收藏按人格可见域隔离，可选后台自动生成画面说明（默认关）
-- **[收发图片、文件与语音](docs/plugins/im.md)**：九条通道都能在私聊里收图片与文件，图片交给模型理解、文件存进会话附件目录供 `read_file` 读取；启用 `media` 插件后模型还能把图片与文件发回对话，消息通道与心跳、定时任务这类后台轮次都可以，图片同时留在会话与网页界面（QQ 暂不支持发送文件）。QQ、企业微信、钉钉、微信用平台自带的语音转写听懂语音，零额外成本
-- **[插件化架构](docs/architecture.md)**：精简核心（agent 循环 / session / server / llm）+ 插件扩展，四十二个内置插件按功能分组呈现，可在设置页随时开关与配置，改动即时生效；插件列表支持按名称搜索与按状态筛选，有插件初始化失败时会在栏目上显示失败数量，关闭有未保存改动的配置前会先确认。核心只认识通用机制，不知道「记忆」「人格」「心情」这些具体功能的存在
+- **[收发图片、文件与语音](docs/plugins/im.md)**：九条通道都能在私聊里收图片与文件，图片交给模型理解、文件存进会话附件目录供 `read_file` 读取；启用 `media` 插件后模型还能把图片与文件发回对话，消息通道与心跳、定时任务这类后台轮次都可以，图片同时留在会话与网页界面（QQ 暂不支持发送文件）。QQ、企业微信、钉钉、微信用平台自带的语音转写听懂语音，零额外成本；开启语音服务（ASR / TTS）后，Telegram、Discord、Slack 的语音消息也能转写，角色还能通过 `voice` 插件用语音回复（原生语音气泡支持网页与 Telegram）
+- **[插件化架构](docs/architecture.md)**：精简核心（agent 循环 / session / server / llm）+ 插件扩展，四十三个内置插件按功能分组呈现，可在设置页随时开关与配置，改动即时生效；插件列表支持按名称搜索与按状态筛选，有插件初始化失败时会在栏目上显示失败数量，关闭有未保存改动的配置前会先确认。核心只认识通用机制，不知道「记忆」「人格」「心情」这些具体功能的存在
 - **[模型可配置](docs/configuration.md)**：提供商与模型在设置页增删改并热切换，下一次请求即生效；新增提供商时可从一张预置列表里挑（DeepSeek、智谱、Kimi、通义千问、豆包、MiniMax、硅基流动、OpenAI、Anthropic、Gemini、xAI、OpenRouter、Ollama，国内与国际站各一条），地址与常用模型都已填好，只需补一个 API Key；支持 OpenAI 兼容协议与 Anthropic Messages API，可选 Responses API 以更好支持推理模型，主模型临时故障时自动切到备用链
 - **[用量与预算](docs/usage.md)**：提供商返回了用量的每次模型调用记一行账，心跳与定时任务这类后台轮次也在内；按你填的单价把 token 折成金额，设置页按自然月看请求、token、缓存命中与估算花费；可设每月 token 或金额上限，到限默认只停后台、前台照常
 - **[命令执行有人把关](docs/plugins/tools.md)**：`exec_command` 采取执行前拦截并交人确认，极高危命令直接拒绝，不做那种能被轻易绕过的路径沙箱
@@ -57,7 +57,7 @@ go run ./cmd/wen
 
 向导里的提供商来自一张预置列表，地址、思考参数方言与常用模型都已填好，你只需要补一个 API Key。之后想换模型或加提供商，去设置页或用 `wen config models`；想重走一遍向导就运行 `wen onboard`。
 
-打开之后不需要配置任何东西：四十二个插件里默认开着二十四个，角色、记忆、日程、心情、心跳都在里面，对面是一个有性格、有生活、会主动开口的人。默认关着的十八个，要么得先填点什么（触发词、城市、机器人凭据、书架上的书、相册里的照片、订阅源），要么会把内容发给第三方（`web_search` 的搜索词会发给 Tavily），要么权限过大——`read_file` 能读任意文件、`exec_command` 能执行任意命令，那是「拿它当干活的 Agent」时才要的东西，去设置页打开。
+打开之后不需要配置任何东西：四十三个插件里默认开着二十四个，角色、记忆、日程、心情、心跳都在里面，对面是一个有性格、有生活、会主动开口的人。默认关着的十九个，要么得先填点什么（触发词、城市、机器人凭据、书架上的书、相册里的照片、订阅源、语音服务），要么会把内容发给第三方（`web_search` 的搜索词会发给 Tavily），要么权限过大——`read_file` 能读任意文件、`exec_command` 能执行任意命令，那是「拿它当干活的 Agent」时才要的东西，去设置页打开。
 
 界面语言在设置页右上角选；**发给模型的提示词、日志与命令行输出跟着 config.yaml 的 `lang:` 走**，没写则跟随系统区域；向导里选了与系统区域不同的语言时，会替你把它写进 `config.yaml`（见[配置与模型](docs/configuration.md#语言)）。
 
@@ -93,14 +93,14 @@ wen update [--check] [-y]  检查并安装新版本
 
 ## 插件
 
-四十二个内置插件，按功能分组，都能在设置页里开关与配置。逐个的说明与配置项见[插件总览](docs/plugins/README.md)。
+四十三个内置插件，按功能分组，都能在设置页里开关与配置。逐个的说明与配置项见[插件总览](docs/plugins/README.md)。
 
 | 分组 | 插件 |
 |---|---|
 | [基础工具](docs/plugins/tools.md) | `read_file` `media` `web_fetch` `web_search` `exec_command` |
 | [记忆与检索](docs/plugins/memory.md) | `memory` `session_search` `skills` |
 | [角色演绎](docs/plugins/roleplay.md) | `roleplay` `dual_persona` `growth` |
-| [角色的生活](docs/plugins/life.md) | `scene` `weather` `festival` `belongings` `people` `agenda` `life_event` `relationship` `unspoken` `bookshelf` `phone` `album` `body_sense` `mood` `health` `presence` `style_watch` |
+| [角色的生活](docs/plugins/life.md) | `scene` `weather` `festival` `belongings` `people` `agenda` `life_event` `relationship` `unspoken` `bookshelf` `phone` `album` `voice` `body_sense` `mood` `health` `presence` `style_watch` |
 | [后台任务](docs/plugins/background.md) | `heartbeat` `scheduler` |
 | [消息通道](docs/plugins/im.md) | `qq_bot` `wechat_bot` `wecom_bot` `dingtalk_bot` `feishu_bot` `lark_bot` `telegram_bot` `discord_bot` `slack_bot` `reaction` |
 | [程序维护](docs/plugins/self-update.md) | `self_update` |
@@ -111,7 +111,7 @@ wen update [--check] [-y]  检查并安装新版本
 - [命令行](docs/cli.md) —— 各子命令，以及远程机器上怎么改插件配置
 - [配置与模型](docs/configuration.md) —— 首次运行向导、config.yaml 的各项、提供商与模型管理
 - [用量与预算](docs/usage.md) —— 账本记什么、单价怎么折成金额、上限到了之后拦谁
-- [插件总览](docs/plugins/README.md) —— 四十二个插件的说明与配置项，以及开箱默认开着哪些
+- [插件总览](docs/plugins/README.md) —— 四十三个插件的说明与配置项，以及开箱默认开着哪些
 - [部署与访问控制](docs/deployment.md) —— 认证模型、启停脚本与 systemd
 - [容器部署（Docker）](docs/docker.md) —— 构建镜像、compose 变量、数据卷与升级
 - [备份与恢复](docs/backup.md) —— `wen export` / `wen import` 的备份范围与安全边界

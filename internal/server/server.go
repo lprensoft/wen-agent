@@ -121,6 +121,10 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/embedding", s.getEmbedding)
 	mux.HandleFunc("PUT /api/embedding", s.saveEmbedding)
 	mux.HandleFunc("POST /api/embedding/test", s.testEmbedding)
+	mux.HandleFunc("GET /api/speech", s.getSpeech)
+	mux.HandleFunc("PUT /api/speech", s.saveSpeech)
+	mux.HandleFunc("POST /api/speech/tts/test", s.testSpeechTTS)
+	mux.HandleFunc("POST /api/speech/asr/test", s.testSpeechASR)
 	// 用量与预算：GET 读报告，PUT 存预算设置（保存后热更新到运行中的那份预算）。
 	// 认证与同源保护由最外层的 guard 统一处理，这里不另开旁路。
 	mux.HandleFunc("GET /api/usage", s.usageReport)
