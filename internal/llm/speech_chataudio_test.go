@@ -155,3 +155,66 @@ func TestChatAudioErrorsAndRedaction(t *testing.T) {
 		t.Fatal("空文本应在发请求前报错")
 	}
 }
+
+func TestChatAudioFinishReasonAndFailureUsage(t *testing.T) {
+	partialB64 := base64.StdEncoding.EncodeToString([]byte("partial-mp3"))
+	usageObj := map[string]any{"prompt_tokens": 4, "completion_tokens": 9, "total_tokens": 13}
+	cases := []struct {
+		name      string
+		finish    string
+		audioData *string
+		withUsage bool
+		wantErr   bool
+	}{
+		{"stop_full", "stop", strPtrForTest(partialB64), true, false},
+		{"empty_finish_compat", "", strPtrForTest(partialB64), true, false},
+		{"length_partial_audio", "length", strPtrForTest(partialB64), true, true},
+		{"content_filter_partial_audio", "content_filter", strPtrForTest(partialB64), true, true},
+		{"other_non_stop", "tool_calls", strPtrForTest(partialB64), true, true},
+		{"missing_audio_with_usage", "stop", nil, true, true},
+		{"empty_audio_with_usage", "stop", strPtrForTest(""), true, true},
+		{"bad_b64_with_usage", "stop", strPtrForTest("!!!bad-b64"), true, true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			choiceMsg := map[string]any{"content": "文字"}
+			if tc.audioData != nil {
+				choiceMsg["audio"] = map[string]any{"data": *tc.audioData}
+			}
+			respBody := map[string]any{"choices": []map[string]any{{"finish_reason": tc.finish, "message": choiceMsg}}}
+			if tc.withUsage {
+				respBody["usage"] = usageObj
+			}
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				_ = json.NewEncoder(w).Encode(respBody)
+			}))
+			defer srv.Close()
+			syn, err := NewSynthesizer(TTSConfig{Type: SpeechTypeChatAudio, BaseURL: srv.URL, Model: "gpt-audio-1.5", Voice: "alloy", Lang: "zh"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			data, u, err := syn.Synthesize(context.Background(), "你好")
+			if tc.wantErr {
+				if err == nil || len(data) != 0 {
+					t.Fatalf("应失败且不返回音频，得到 data=%q err=%v", data, err)
+				}
+				if tc.finish == "length" || tc.finish == "content_filter" {
+					if !strings.Contains(err.Error(), tc.finish) {
+						t.Fatalf("错误应指明 finish_reason=%s: %v", tc.finish, err)
+					}
+				}
+			} else if err != nil || string(data) != "partial-mp3" {
+				t.Fatalf("正常完成应成功: data=%q err=%v", data, err)
+			}
+			if tc.withUsage {
+				if u == nil || u.PromptTokens != 4 || u.CompletionTokens != 9 || u.TotalTokens != 13 {
+					t.Fatalf("无论成功失败都应返回实测 13 tokens 用量，得到 %+v (err=%v)", u, err)
+				}
+			} else if u != nil {
+				t.Fatalf("未返回 usage 时应为 nil，得到 %+v", u)
+			}
+		})
+	}
+}
+
+func strPtrForTest(s string) *string { return &s }

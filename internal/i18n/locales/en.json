@@ -2829,6 +2829,7 @@
   "llm.err.tts_bad_response": "The speech synthesis service returned an invalid audio response",
   "llm.err.tts_bad_type": "Unsupported speech synthesis API type %q",
   "llm.err.tts_empty_text": "Text to synthesize cannot be empty",
+  "llm.err.tts_incomplete_finish": "Speech synthesis did not finish completely (finish_reason=%s); incomplete audio was discarded",
   "llm.err.tts_no_base_url": "Text-to-speech base URL is required",
   "llm.err.tts_no_model": "Text-to-speech model is required",
   "llm.err.tts_no_voice": "Text-to-speech voice is required",
