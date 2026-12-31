@@ -68,12 +68,14 @@ func newLifeAgent(t *testing.T, p llm.Provider, clk *clock.Manual, stateRoot str
 		t.Fatal(err)
 	}
 	ag.SetUsageLedger(ledger)
+	// 种子账与预算基准必须跟虚拟时钟同一月份：用真实 time.Now() 跨月后，按虚拟时钟月份重扫会读不到种子用量。
+	now := clk.Now()
 	if spent > 0 {
-		if err := ledger.Append(usage.Entry{TS: time.Now(), Kind: usage.KindTurn, Prompt: spent}); err != nil {
+		if err := ledger.Append(usage.Entry{TS: now, Kind: usage.KindTurn, Prompt: spent}); err != nil {
 			t.Fatal(err)
 		}
 	}
-	ag.SetUsageBudget(usage.NewBudget(budget, ledger, nil, time.Now()))
+	ag.SetUsageBudget(usage.NewBudget(budget, ledger, nil, now))
 	return ag, hb, life, sid
 }
 

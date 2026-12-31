@@ -27,7 +27,10 @@ func TestTTSRequestAndResponse(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	data, err := syn.Synthesize(context.Background(), "你好")
+	data, usage, err := syn.Synthesize(context.Background(), "你好")
+	if usage != nil {
+		t.Fatalf("/audio/speech 无 token 用量回传，应返回 nil usage，得到 %+v", usage)
+	}
 	if err != nil || string(data) != "mp3-bytes" {
 		t.Fatalf("data=%q err=%v", data, err)
 	}
@@ -63,13 +66,13 @@ func TestTTSErrors(t *testing.T) {
 	defer srv.Close()
 
 	syn, _ := NewSynthesizer(TTSConfig{BaseURL: srv.URL, APIKey: key, Model: "m", Voice: "v", Lang: "zh"})
-	if _, err := syn.Synthesize(context.Background(), "  "); err == nil {
+	if _, _, err := syn.Synthesize(context.Background(), "  "); err == nil {
 		t.Fatal("空文本应报错")
 	}
-	if _, err := syn.Synthesize(context.Background(), strings.Repeat("字", speechMaxInputRunes+1)); err == nil {
+	if _, _, err := syn.Synthesize(context.Background(), strings.Repeat("字", speechMaxInputRunes+1)); err == nil {
 		t.Fatal("超字数应报错")
 	}
-	_, err := syn.Synthesize(context.Background(), "你好")
+	_, _, err := syn.Synthesize(context.Background(), "你好")
 	var ae *APIError
 	if !errors.As(err, &ae) || ae.Status != 400 {
 		t.Fatalf("应返回 APIError: %v", err)

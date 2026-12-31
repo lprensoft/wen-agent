@@ -12,7 +12,8 @@ import (
 // 语音服务（TTS 与 ASR）配置，落在 models.json 的 speech 段。与嵌入服务同理：
 // 与聊天提供商分开保存、保存即热生效，不随 Store.Save 整档保存被覆盖。
 
-// SpeechTTS 是语音合成服务配置。输出格式固定为 MP3，不开放格式选择。
+// SpeechTTS 是语音合成服务配置。Type 支持 openai_compat（/audio/speech）与
+// openai_chat_audio（/chat/completions 音频模型），输出格式固定为 MP3。
 type SpeechTTS struct {
 	Enabled bool   `json:"enabled"`
 	Type    string `json:"type"`
@@ -39,12 +40,12 @@ type Speech struct {
 
 // LLMConfig 转成构造 Synthesizer 的参数。
 func (c SpeechTTS) LLMConfig(lang string) llm.TTSConfig {
-	return llm.TTSConfig{BaseURL: c.BaseURL, APIKey: c.APIKey, Model: c.Model, Voice: c.Voice, Lang: lang}
+	return llm.TTSConfig{Type: c.Type, BaseURL: c.BaseURL, APIKey: c.APIKey, Model: c.Model, Voice: c.Voice, Lang: lang}
 }
 
 // Active 回答「现在要不要用 TTS」：显式开启且必填项完整、接口类型受支持。
 func (c SpeechTTS) Active() bool {
-	return c.Enabled && llm.IsKnownSpeechType(c.Type) && c.BaseURL != "" && c.Model != "" && c.Voice != ""
+	return c.Enabled && llm.IsKnownTTSType(c.Type) && c.BaseURL != "" && c.Model != "" && c.Voice != ""
 }
 
 // LLMConfig 转成构造 Transcriber 的参数。
@@ -54,7 +55,7 @@ func (c SpeechASR) LLMConfig(lang string) llm.ASRConfig {
 
 // Active 回答「现在要不要用 ASR」。
 func (c SpeechASR) Active() bool {
-	return c.Enabled && llm.IsKnownSpeechType(c.Type) && c.BaseURL != "" && c.Model != ""
+	return c.Enabled && llm.IsKnownASRType(c.Type) && c.BaseURL != "" && c.Model != ""
 }
 
 // NormalizeSpeech 规整用户输入：去首尾空白、去地址末尾斜杠。
@@ -81,9 +82,9 @@ func ValidateSpeech(lang string, s Speech) error {
 }
 
 func validateSpeechTTS(lang string, e SpeechTTS) error {
-	if e.Type != "" && !llm.IsKnownSpeechType(e.Type) {
+	if e.Type != "" && !llm.IsKnownTTSType(e.Type) {
 		return fmt.Errorf(i18n.T(lang, "modelcfg.err.speech_bad_type", "语音接口 %q 不支持（可选：%s）"),
-			e.Type, strings.Join(llm.KnownSpeechTypes, " / "))
+			e.Type, strings.Join(llm.KnownTTSTypes, " / "))
 	}
 	if e.BaseURL != "" {
 		if err := validateBaseURL(lang, e.BaseURL); err != nil {
@@ -93,7 +94,7 @@ func validateSpeechTTS(lang string, e SpeechTTS) error {
 	if !e.Enabled {
 		return nil
 	}
-	if !llm.IsKnownSpeechType(e.Type) {
+	if !llm.IsKnownTTSType(e.Type) {
 		return fmt.Errorf("%s", i18n.T(lang, "modelcfg.err.tts_no_type", "请选择语音合成接口"))
 	}
 	if e.BaseURL == "" {
@@ -112,9 +113,9 @@ func validateSpeechTTS(lang string, e SpeechTTS) error {
 }
 
 func validateSpeechASR(lang string, e SpeechASR) error {
-	if e.Type != "" && !llm.IsKnownSpeechType(e.Type) {
+	if e.Type != "" && !llm.IsKnownASRType(e.Type) {
 		return fmt.Errorf(i18n.T(lang, "modelcfg.err.speech_bad_type", "语音接口 %q 不支持（可选：%s）"),
-			e.Type, strings.Join(llm.KnownSpeechTypes, " / "))
+			e.Type, strings.Join(llm.KnownASRTypes, " / "))
 	}
 	if e.BaseURL != "" {
 		if err := validateBaseURL(lang, e.BaseURL); err != nil {
@@ -124,7 +125,7 @@ func validateSpeechASR(lang string, e SpeechASR) error {
 	if !e.Enabled {
 		return nil
 	}
-	if !llm.IsKnownSpeechType(e.Type) {
+	if !llm.IsKnownASRType(e.Type) {
 		return fmt.Errorf("%s", i18n.T(lang, "modelcfg.err.asr_no_type", "请选择语音识别接口"))
 	}
 	if e.BaseURL == "" {
@@ -221,11 +222,20 @@ func (s *Store) SetSpeech(lang string, next Speech) (Speech, error) {
 	return next, nil
 }
 
-// SpeechTypeOptions 返回界面下拉需要的语音接口候选。
-func SpeechTypeOptions(lang string) []map[string]string {
-	out := make([]map[string]string, 0, len(llm.KnownSpeechTypes))
-	for _, t := range llm.KnownSpeechTypes {
+func speechTypeOptions(lang string, types []string) []map[string]string {
+	out := make([]map[string]string, 0, len(types))
+	for _, t := range types {
 		out = append(out, map[string]string{"value": t, "label": llm.SpeechTypeLabel(lang, t)})
 	}
 	return out
+}
+
+// TTSTypeOptions 返回界面 TTS 下拉需要的接口候选。
+func TTSTypeOptions(lang string) []map[string]string {
+	return speechTypeOptions(lang, llm.KnownTTSTypes)
+}
+
+// ASRTypeOptions 返回界面 ASR 下拉需要的接口候选。
+func ASRTypeOptions(lang string) []map[string]string {
+	return speechTypeOptions(lang, llm.KnownASRTypes)
 }

@@ -7320,16 +7320,23 @@ function showSpeechMsg(msg, kind) {
   speechErrorEl.classList.toggle("is-ok", kind === "ok");
 }
 
-function speechTypeSelect(doc, current) {
+function speechTypeSelect(doc, current, listKey) {
   const sel = document.createElement("select");
-  for (const ty of doc.types || []) {
+  const types = (listKey && doc[listKey]) || doc.types || [];
+  for (const ty of types) {
     const opt = document.createElement("option");
     opt.value = ty.value;
     opt.textContent = ty.label;
     sel.appendChild(opt);
   }
-  sel.value = current || ((doc.types || [])[0] || {}).value || "openai_compat";
+  sel.value = current || (types[0] || {}).value || "openai_compat";
   return sel;
+}
+
+function isRetiringOpenAITTSModel(model) {
+  const m = (model || "").trim().toLowerCase();
+  return m === "tts-1" || m === "tts-1-hd" || m === "gpt-4o-mini-tts" ||
+    m.startsWith("tts-1-") || m.startsWith("gpt-4o-mini-tts-");
 }
 
 function speechSecretInput(hasKey, masked) {
@@ -7365,11 +7372,25 @@ function renderSpeech(doc) {
   speechFormEl.textContent = "";
 
   const ttsEnabled = switchInput(ttsDoc.enabled);
-  const ttsType = speechTypeSelect(doc, ttsDoc.type);
+  const ttsType = speechTypeSelect(doc, ttsDoc.type, "tts_types");
   const ttsURL = textInput(ttsDoc.base_url);
   const ttsKey = speechSecretInput(ttsDoc.has_api_key, ttsDoc.api_key_masked);
   const ttsModel = textInput(ttsDoc.model);
   const ttsVoice = textInput(ttsDoc.voice);
+  const ttsTypeNote = document.createElement("div");
+  ttsTypeNote.className = "field-desc";
+  const syncTTSNote = () => {
+    ttsTypeNote.textContent = t(ttsType.value === "openai_chat_audio" ? "speech.chatAudioNote" : "speech.ttsCompatNote");
+  };
+  ttsType.addEventListener("change", () => {
+    if (ttsType.value === "openai_chat_audio") {
+      if (!ttsURL.value.trim()) ttsURL.value = "https://api.openai.com/v1";
+      if (!ttsModel.value.trim() || isRetiringOpenAITTSModel(ttsModel.value)) ttsModel.value = "gpt-audio-1.5";
+      if (!ttsVoice.value.trim()) ttsVoice.value = "alloy";
+    }
+    syncTTSNote();
+  });
+  syncTTSNote();
   const ttsSample = textInput("");
   ttsSample.placeholder = t("speech.ttsTestTextPlaceholder");
   const ttsTestBtn = document.createElement("button");
@@ -7386,6 +7407,7 @@ function renderSpeech(doc) {
   const ttsFields = [
     fieldEl(t("speech.enableTTS"), ttsEnabled.wrap, t("speech.ttsEnableDesc")),
     fieldEl(t("embedding.type"), ttsType),
+    ttsTypeNote,
     fieldEl(t("speech.baseUrl"), ttsURL, t("speech.baseUrlDesc")),
     fieldEl(t("embedding.apiKey"), ttsKey, t("embedding.apiKeyDesc")),
     fieldEl(t("embedding.model"), ttsModel, t("speech.modelTTSDesc")),
@@ -7396,7 +7418,7 @@ function renderSpeech(doc) {
   ];
 
   const asrEnabled = switchInput(asrDoc.enabled);
-  const asrType = speechTypeSelect(doc, asrDoc.type);
+  const asrType = speechTypeSelect(doc, asrDoc.type, "asr_types");
   const asrURL = textInput(asrDoc.base_url);
   const asrKey = speechSecretInput(asrDoc.has_api_key, asrDoc.api_key_masked);
   const asrModel = textInput(asrDoc.model);
