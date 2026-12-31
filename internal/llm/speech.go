@@ -56,6 +56,7 @@ const (
 	ttsMaxAudioBytes    = 20 << 20
 	asrMaxAudioBytes    = 25 << 20
 	speechErrBodyBytes  = 4096
+	speechErrReadBytes  = 4 << 20 // 错误体最多读入 4 MiB 供整体脱敏，展示仍只取脱敏后的前 speechErrBodyBytes
 )
 
 // TTSConfig 是文本转语音所需的参数。输出格式固定为 MP3；Type 为空按 openai_compat 处理。
@@ -278,8 +279,20 @@ func (t *httpTranscriber) Transcribe(ctx context.Context, data []byte, filename 
 }
 
 func readSpeechAPIError(resp *http.Response, apiKey string) error {
-	body, _ := io.ReadAll(io.LimitReader(resp.Body, speechErrBodyBytes))
-	return &APIError{Status: resp.StatusCode, Body: strings.TrimSpace(redactKey(string(body), apiKey))}
+	// 先脱敏完整读入的正文再截断展示：先截断会让跨越 4096 边界的密钥前缀露出来。
+	body, _ := io.ReadAll(io.LimitReader(resp.Body, speechErrReadBytes))
+	return &APIError{Status: resp.StatusCode, Body: speechAPIErrorMessage(body, apiKey)}
+}
+
+func speechAPIErrorMessage(body []byte, apiKey string) string {
+	s := strings.TrimSpace(redactKey(string(body), apiKey))
+	if len(s) > speechErrBodyBytes {
+		s = s[:speechErrBodyBytes]
+		for !utf8.ValidString(s) {
+			s = s[:len(s)-1]
+		}
+	}
+	return s
 }
 
 func redactSpeechErr(err error, apiKey string) error {
