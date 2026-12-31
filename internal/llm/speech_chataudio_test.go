@@ -218,3 +218,104 @@ func TestChatAudioFinishReasonAndFailureUsage(t *testing.T) {
 }
 
 func strPtrForTest(s string) *string { return &s }
+
+func TestChatAudioUsageSurvivesWrongTypesAndHTTP502(t *testing.T) {
+	usage13 := `"usage":{"prompt_tokens":4,"completion_tokens":9,"total_tokens":13}`
+	const key = "sk-secret-edge-key-777"
+	cases := []struct {
+		name     string
+		status   int
+		body     string
+		wantOK   bool
+		wantUse  bool
+		wantText string
+	}{
+		{"audio_field_is_number", 200, `{"choices":[{"finish_reason":"stop","message":{"audio":123}}],` + usage13 + `}`, false, true, ""},
+		{"audio_field_is_string", 200, `{"choices":[{"finish_reason":"stop","message":{"audio":"bad"}}],` + usage13 + `}`, false, true, ""},
+		{"finish_reason_wrong_type", 200, `{"choices":[{"finish_reason":7,"message":{"audio":{"data":"eA=="}}}],` + usage13 + `}`, false, true, ""},
+		{"http_502_json_usage", 502, "", false, true, ""},
+		{"http_502_plain_no_usage", 502, `bad gateway`, false, false, ""},
+	}
+	// 含密钥的错误体用结构化 map 生成，避免手写 JSON 转义："
+	cases[3].body = string(mustMarshalForTest(t, map[string]any{
+		"error": map[string]any{"message": "gateway down " + key},
+		"usage": map[string]any{"prompt_tokens": 4, "completion_tokens": 9, "total_tokens": 13},
+	}))
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.WriteHeader(tc.status)
+				_, _ = w.Write([]byte(tc.body))
+			}))
+			defer srv.Close()
+			syn, err := NewSynthesizer(TTSConfig{Type: SpeechTypeChatAudio, BaseURL: srv.URL, APIKey: key, Model: "gpt-audio-1.5", Voice: "alloy", Lang: "zh"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			data, u, err := syn.Synthesize(context.Background(), "你好")
+			if tc.wantOK {
+				if err != nil || len(data) == 0 {
+					t.Fatalf("期望成功: data=%q err=%v", data, err)
+				}
+			} else if err == nil || len(data) != 0 {
+				t.Fatalf("期望失败: data=%q err=%v", data, err)
+			}
+			if err != nil && strings.Contains(err.Error(), key) {
+				t.Fatalf("错误信息泄露密钥: %v", err)
+			}
+			if tc.wantUse {
+				if u == nil || u.PromptTokens != 4 || u.CompletionTokens != 9 || u.TotalTokens != 13 {
+					t.Fatalf("应保留实测 13 tokens 用量，得到 %+v (err=%v)", u, err)
+				}
+			} else if u != nil {
+				t.Fatalf("无 usage 时应为 nil，得到 %+v", u)
+			}
+			if tc.status == 502 {
+				var ae *APIError
+				if !errors.As(err, &ae) || ae.Status != 502 {
+					t.Fatalf("非 2xx 应返回 APIError(502): %v", err)
+				}
+			}
+		})
+	}
+}
+
+func TestChatAudioFinishReasonNeverEchoesUnknownOrSecret(t *testing.T) {
+	const key = "sk-finish-echo-secret-999"
+	for _, fr := range []string{key, "length-" + key, strings.Repeat("x", 10000)} {
+		t.Run("case", func(t *testing.T) {
+			body, _ := json.Marshal(map[string]any{
+				"choices": []map[string]any{{
+					"finish_reason": fr,
+					"message":       map[string]any{"audio": map[string]any{"data": base64.StdEncoding.EncodeToString([]byte("partial"))}},
+				}},
+				"usage": map[string]any{"prompt_tokens": 4, "completion_tokens": 9, "total_tokens": 13},
+			})
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				_, _ = w.Write(body)
+			}))
+			defer srv.Close()
+			syn, _ := NewSynthesizer(TTSConfig{Type: SpeechTypeChatAudio, BaseURL: srv.URL, APIKey: key, Model: "gpt-audio-1.5", Voice: "alloy", Lang: "zh"})
+			_, u, err := syn.Synthesize(context.Background(), "你好")
+			if err == nil || strings.Contains(err.Error(), key) || !strings.Contains(err.Error(), "unknown") {
+				t.Fatalf("未知 finish_reason 必须只显示 unknown 且不泄露密钥: err=%v", err)
+			}
+			if len(err.Error()) > 256 {
+				t.Fatalf("错误长度应受控: %d", len(err.Error()))
+			}
+			if u == nil || u.TotalTokens != 13 {
+				t.Fatalf("失败用量仍应返回: %+v", u)
+			}
+		})
+	}
+}
+
+func mustMarshalForTest(t *testing.T, v any) []byte {
+	t.Helper()
+	b, err := json.Marshal(v)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return b
+}
