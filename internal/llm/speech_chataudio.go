@@ -16,7 +16,7 @@ import (
 
 // chatAudioSynthesizer 走 /chat/completions 的音频对话模型（如 gpt-audio-1.5）非流式合成 MP3。
 // OpenAI 官方 /audio/speech 模型在 2027-01-06 停服后，这是仍产 MP3、能直接进网页播放器与
-// Telegram sendVoice 原生语音气泡的官方路径（无需 ffmpeg 转码）。
+// Telegram sendVoice 原生语音气泡的 OpenAI 接口路径（无需 ffmpeg 转码）。
 type chatAudioSynthesizer struct {
 	cfg    TTSConfig
 	base   string
@@ -78,7 +78,8 @@ func (s *chatAudioSynthesizer) Synthesize(ctx context.Context, text string) ([]b
 
 	var parsed struct {
 		Choices []struct {
-			Message struct {
+			FinishReason string `json:"finish_reason"`
+			Message      struct {
 				Audio *struct {
 					Data string `json:"data"`
 				} `json:"audio"`
@@ -92,31 +93,42 @@ func (s *chatAudioSynthesizer) Synthesize(ctx context.Context, text string) ([]b
 	if err := json.Unmarshal(data, &parsed); err != nil {
 		return nil, nil, fmt.Errorf("%s", i18n.T(s.cfg.Lang, "llm.err.tts_bad_response", "语音合成服务返回的 JSON 无法解析"))
 	}
+	// 用量在 JSON 解析成功后立即取出：即便后续缺音频、Base64 损坏或截断过滤失败，
+	// 服务端已经产生的花费也要带回给 Agent 入账。
+	usage := parseChatAudioUsage(parsed.Usage)
 	if parsed.Error != nil && strings.TrimSpace(parsed.Error.Message) != "" {
 		// 少数兼容服务在 HTTP 200 里带 error 对象：同样走 APIError 并脱敏，不泄露密钥。
-		return nil, nil, &APIError{Status: resp.StatusCode, Body: strings.TrimSpace(redactKey(parsed.Error.Message, s.cfg.APIKey))}
+		return nil, usage, &APIError{Status: resp.StatusCode, Body: strings.TrimSpace(redactKey(parsed.Error.Message, s.cfg.APIKey))}
 	}
-	if len(parsed.Choices) == 0 || parsed.Choices[0].Message.Audio == nil {
-		return nil, nil, fmt.Errorf("%s", i18n.T(s.cfg.Lang, "llm.err.tts_bad_response", "语音合成服务返回的 JSON 无法解析"))
+	if len(parsed.Choices) == 0 {
+		return nil, usage, fmt.Errorf("%s", i18n.T(s.cfg.Lang, "llm.err.tts_bad_response", "语音合成服务返回的 JSON 无法解析"))
+	}
+	// finish_reason 非 stop（空串视为兼容服务省略）说明音频不完整（长度截断、内容过滤等），
+	// 绝不把半截语音当完整语音发出去。
+	if fr := parsed.Choices[0].FinishReason; fr != "" && fr != "stop" {
+		return nil, usage, fmt.Errorf(i18n.T(s.cfg.Lang, "llm.err.tts_incomplete_finish", "语音合成未完整结束（finish_reason=%s），不完整音频已丢弃"), fr)
+	}
+	if parsed.Choices[0].Message.Audio == nil {
+		return nil, usage, fmt.Errorf("%s", i18n.T(s.cfg.Lang, "llm.err.tts_bad_response", "语音合成服务返回的 JSON 无法解析"))
 	}
 	b64 := strings.Join(strings.Fields(parsed.Choices[0].Message.Audio.Data), "")
 	if b64 == "" {
-		return nil, nil, fmt.Errorf("%s", i18n.T(s.cfg.Lang, "llm.err.tts_audio_empty", "语音服务返回了空音频"))
+		return nil, usage, fmt.Errorf("%s", i18n.T(s.cfg.Lang, "llm.err.tts_audio_empty", "语音服务返回了空音频"))
 	}
 	if base64.StdEncoding.DecodedLen(len(b64)) > ttsMaxAudioBytes+3 {
-		return nil, nil, fmt.Errorf(i18n.T(s.cfg.Lang, "llm.err.tts_audio_too_large", "合成音频超过 %d MB 上限"), ttsMaxAudioBytes>>20)
+		return nil, usage, fmt.Errorf(i18n.T(s.cfg.Lang, "llm.err.tts_audio_too_large", "合成音频超过 %d MB 上限"), ttsMaxAudioBytes>>20)
 	}
 	audio, err := base64.StdEncoding.DecodeString(b64)
 	if err != nil {
-		return nil, nil, fmt.Errorf("%s", i18n.T(s.cfg.Lang, "llm.err.tts_bad_response", "语音合成服务返回的 JSON 无法解析"))
+		return nil, usage, fmt.Errorf("%s", i18n.T(s.cfg.Lang, "llm.err.tts_bad_response", "语音合成服务返回的 JSON 无法解析"))
 	}
 	if len(audio) == 0 {
-		return nil, nil, fmt.Errorf("%s", i18n.T(s.cfg.Lang, "llm.err.tts_audio_empty", "语音服务返回了空音频"))
+		return nil, usage, fmt.Errorf("%s", i18n.T(s.cfg.Lang, "llm.err.tts_audio_empty", "语音服务返回了空音频"))
 	}
 	if len(audio) > ttsMaxAudioBytes {
-		return nil, nil, fmt.Errorf(i18n.T(s.cfg.Lang, "llm.err.tts_audio_too_large", "合成音频超过 %d MB 上限"), ttsMaxAudioBytes>>20)
+		return nil, usage, fmt.Errorf(i18n.T(s.cfg.Lang, "llm.err.tts_audio_too_large", "合成音频超过 %d MB 上限"), ttsMaxAudioBytes>>20)
 	}
-	return audio, parseChatAudioUsage(parsed.Usage), nil
+	return audio, usage, nil
 }
 
 // parseChatAudioUsage 解析 Chat Completions 的 token usage（含 OpenAI 嵌套缓存命中字段），
@@ -142,6 +154,9 @@ func parseChatAudioUsage(raw json.RawMessage) *Usage {
 	}
 	if u.TotalTokens == 0 {
 		u.TotalTokens = u.PromptTokens + u.CompletionTokens
+	}
+	if u.PromptTokens == 0 && u.CompletionTokens == 0 {
+		return nil
 	}
 	return u
 }

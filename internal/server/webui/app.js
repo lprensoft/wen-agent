@@ -7336,7 +7336,7 @@ function speechTypeSelect(doc, current, listKey) {
 function isRetiringOpenAITTSModel(model) {
   const m = (model || "").trim().toLowerCase();
   return m === "tts-1" || m === "tts-1-hd" || m === "gpt-4o-mini-tts" ||
-    m.startsWith("tts-1-") || m.startsWith("gpt-4o-mini-tts-");
+    /^gpt-4o-mini-tts-\d{4}-\d{2}-\d{2}$/.test(m);
 }
 
 function speechSecretInput(hasKey, masked) {
@@ -7382,12 +7382,27 @@ function renderSpeech(doc) {
   const syncTTSNote = () => {
     ttsTypeNote.textContent = t(ttsType.value === "openai_chat_audio" ? "speech.chatAudioNote" : "speech.ttsCompatNote");
   };
+  // 本表单内各接口类型各存一份未保存草稿：来回切换只恢复各自草稿，不冲掉第三方自定义模型。
+  // 只在本次渲染的闭包里存活；保存或重新加载后 renderSpeech 重建表单，自然回到已保存状态。
+  const typeDrafts = {};
+  let lastTtsType = ttsType.value;
   ttsType.addEventListener("change", () => {
-    if (ttsType.value === "openai_chat_audio") {
+    typeDrafts[lastTtsType] = {
+      base_url: ttsURL.value, api_key: ttsKey.value, model: ttsModel.value, voice: ttsVoice.value,
+    };
+    const nextType = ttsType.value;
+    const draft = typeDrafts[nextType];
+    if (draft) {
+      ttsURL.value = draft.base_url;
+      ttsKey.value = draft.api_key;
+      ttsModel.value = draft.model;
+      ttsVoice.value = draft.voice;
+    } else if (nextType === "openai_chat_audio") {
       if (!ttsURL.value.trim()) ttsURL.value = "https://api.openai.com/v1";
       if (!ttsModel.value.trim() || isRetiringOpenAITTSModel(ttsModel.value)) ttsModel.value = "gpt-audio-1.5";
       if (!ttsVoice.value.trim()) ttsVoice.value = "alloy";
     }
+    lastTtsType = nextType;
     syncTTSNote();
   });
   syncTTSNote();

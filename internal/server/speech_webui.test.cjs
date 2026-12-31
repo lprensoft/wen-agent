@@ -118,3 +118,72 @@ test("legacy openai_compat keeps retiring model untouched until user switches ty
   assert.equal(inputs.tts.model.value, "tts-1");
   assert.equal(inputs.tts.voice.value, "custom");
 });
+
+test("retiring model matcher only matches exact official IDs and dated snapshots", () => {
+  const ctx = makeCtx();
+  assert.equal(ctx.isRetiringOpenAITTSModel("tts-1"), true);
+  assert.equal(ctx.isRetiringOpenAITTSModel("tts-1-hd"), true);
+  assert.equal(ctx.isRetiringOpenAITTSModel("gpt-4o-mini-tts"), true);
+  assert.equal(ctx.isRetiringOpenAITTSModel("gpt-4o-mini-tts-2025-03-20"), true);
+  assert.equal(ctx.isRetiringOpenAITTSModel("GPT-4O-MINI-TTS-2025-12-15"), true);
+  assert.equal(ctx.isRetiringOpenAITTSModel("tts-1-local"), false);
+  assert.equal(ctx.isRetiringOpenAITTSModel("tts-1-custom"), false);
+  assert.equal(ctx.isRetiringOpenAITTSModel("gpt-4o-mini-tts-custom"), false);
+});
+
+test("custom model names are never replaced when switching types", () => {
+  for (const customModel of ["tts-1-local", "gpt-4o-mini-tts-custom"]) {
+    const ctx = makeCtx();
+    const inputs = renderDoc(ctx, { enabled: true, type: "openai_compat", base_url: "https://third.example/v1", model: customModel, voice: "nova" });
+    inputs.tts.type.value = "openai_chat_audio";
+    inputs.tts.type.listeners.change();
+    assert.equal(inputs.tts.model.value, customModel);
+    inputs.tts.type.value = "openai_compat";
+    inputs.tts.type.listeners.change();
+    assert.equal(inputs.tts.model.value, customModel);
+  }
+});
+
+test("switching back restores per-type drafts including typed keys and custom edits", () => {
+  const ctx = makeCtx();
+  const inputs = renderDoc(ctx, { enabled: true, type: "openai_compat", base_url: "https://third.example/v1", model: "tts-1", voice: "nova" });
+  inputs.tts.api_key.value = "compat-draft-key";
+
+  // 第一次切到 chat audio：退役型号替换、空位预填，但保留当前地址。
+  inputs.tts.type.value = "openai_chat_audio";
+  inputs.tts.type.listeners.change();
+  assert.equal(inputs.tts.model.value, "gpt-audio-1.5");
+  assert.equal(inputs.tts.base_url.value, "https://third.example/v1");
+
+  // 用户在 chat audio 草稿上改自定义地址与模型，再切回 compat：compat 草稿完整恢复。
+  inputs.tts.base_url.value = "https://audio.example/v1";
+  inputs.tts.api_key.value = "chat-draft-key";
+  inputs.tts.model.value = "gpt-audio-1.5-snapshot";
+  inputs.tts.voice.value = "marin";
+
+  inputs.tts.type.value = "openai_compat";
+  inputs.tts.type.listeners.change();
+  assert.equal(inputs.tts.model.value, "tts-1");
+  assert.equal(inputs.tts.base_url.value, "https://third.example/v1");
+  assert.equal(inputs.tts.api_key.value, "compat-draft-key");
+  assert.equal(inputs.tts.voice.value, "nova");
+
+  // 再切回 chat audio：刚才改过的 chat audio 草稿也应恢复，而不是重置成默认。
+  inputs.tts.type.value = "openai_chat_audio";
+  inputs.tts.type.listeners.change();
+  assert.equal(inputs.tts.model.value, "gpt-audio-1.5-snapshot");
+  assert.equal(inputs.tts.base_url.value, "https://audio.example/v1");
+  assert.equal(inputs.tts.api_key.value, "chat-draft-key");
+  assert.equal(inputs.tts.voice.value, "marin");
+});
+
+test("official dated snapshots still get prefilled on first chat audio visit and restored on switch back", () => {
+  const ctx = makeCtx();
+  const inputs = renderDoc(ctx, { enabled: true, type: "openai_compat", base_url: "https://api.openai.com/v1", model: "gpt-4o-mini-tts-2025-12-15", voice: "alloy" });
+  inputs.tts.type.value = "openai_chat_audio";
+  inputs.tts.type.listeners.change();
+  assert.equal(inputs.tts.model.value, "gpt-audio-1.5");
+  inputs.tts.type.value = "openai_compat";
+  inputs.tts.type.listeners.change();
+  assert.equal(inputs.tts.model.value, "gpt-4o-mini-tts-2025-12-15");
+});
