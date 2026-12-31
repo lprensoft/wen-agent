@@ -66,15 +66,11 @@ func (s *chatAudioSynthesizer) Synthesize(ctx context.Context, text string) ([]b
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		// 部分网关在非 2xx 的 JSON 错误体里也会附实测 usage：读一次同时喂给错误与用量解析，
-		// 错误展示仍只取前 speechErrBodyBytes 并脱敏，与 readSpeechAPIError 保持一致。
+		// 部分网关在非 2xx 的 JSON 错误体里也会附实测 usage：读一次同时喂给错误与用量解析。
+		// 错误展示走 speechAPIErrorMessage：先对全文脱敏再截断到 4096 字节，不泄露跨界密钥前缀。
 		raw, _ := io.ReadAll(io.LimitReader(resp.Body, ttsMaxChatJSONBytes))
-		errBody := raw
-		if len(errBody) > speechErrBodyBytes {
-			errBody = errBody[:speechErrBodyBytes]
-		}
 		return nil, parseChatAudioUsageFromJSON(raw), &APIError{
-			Status: resp.StatusCode, Body: strings.TrimSpace(redactKey(string(errBody), s.cfg.APIKey)),
+			Status: resp.StatusCode, Body: speechAPIErrorMessage(raw, s.cfg.APIKey),
 		}
 	}
 	data, err := io.ReadAll(io.LimitReader(resp.Body, ttsMaxChatJSONBytes+1))

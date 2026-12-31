@@ -5,11 +5,13 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
 	"unicode"
+	"unicode/utf8"
 )
 
 func TestChatAudioSynthesizeRequestResponseAndUsage(t *testing.T) {
@@ -318,4 +320,64 @@ func mustMarshalForTest(t *testing.T, v any) []byte {
 		t.Fatal(err)
 	}
 	return b
+}
+
+func TestSpeechAPIErrorRedactsBeforeTruncating(t *testing.T) {
+	const key = "sk-cross-boundary-secret-key-0123456789"
+	placements := []struct {
+		name  string
+		body  string
+		noKey bool
+	}{
+		{"inside", strings.Repeat("a", 3000) + key + " tail", true},
+		{"last_1_byte_past", strings.Repeat("a", 4096-len(key)+1) + key, true},
+		{"last_4_bytes_past", strings.Repeat("a", 4096-len(key)+4) + key, true},
+	}
+	for _, p := range placements {
+		t.Run("chat_audio_"+p.name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.WriteHeader(502)
+				_, _ = w.Write([]byte(p.body))
+			}))
+			defer srv.Close()
+			syn, err := NewSynthesizer(TTSConfig{Type: SpeechTypeChatAudio, BaseURL: srv.URL, APIKey: key, Model: "m", Voice: "v"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, _, err = syn.Synthesize(context.Background(), "hi")
+			assertNoKeyLeak(t, err, key)
+		})
+
+		t.Run("shared_helper_"+p.name, func(t *testing.T) {
+			resp := &http.Response{StatusCode: 502, Body: io.NopCloser(strings.NewReader(p.body))}
+			err := readSpeechAPIError(resp, key)
+			assertNoKeyLeak(t, err, key)
+		})
+	}
+
+	// 多字节汉字截断边界不应留下半个 UTF-8 字符。
+	longHan := strings.Repeat("汉", 2000)
+	resp := &http.Response{StatusCode: 400, Body: io.NopCloser(strings.NewReader(longHan))}
+	err := readSpeechAPIError(resp, key)
+	var ae *APIError
+	if !errors.As(err, &ae) || len(ae.Body) == 0 || len(ae.Body) > speechErrBodyBytes || !utf8.ValidString(ae.Body) {
+		t.Fatalf("截断后应是非空、<=4096 且合法 UTF-8 的字符串: len=%d valid=%v", len(ae.Body), utf8.ValidString(ae.Body))
+	}
+}
+
+func assertNoKeyLeak(t *testing.T, err error, key string) {
+	t.Helper()
+	if err == nil {
+		t.Fatal("应返回错误")
+	}
+	if strings.Contains(err.Error(), key[:len(key)-1]) || strings.Contains(err.Error(), key) {
+		t.Fatalf("错误泄露了密钥或其前缀: %v", err)
+	}
+	if !strings.Contains(err.Error(), "***") {
+		t.Fatalf("完整密钥位置应显示为 ***: %v", err)
+	}
+	var ae *APIError
+	if errors.As(err, &ae) && len(ae.Body) > speechErrBodyBytes {
+		t.Fatalf("错误展示长度超过 %d: %d", speechErrBodyBytes, len(ae.Body))
+	}
 }
