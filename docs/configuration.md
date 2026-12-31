@@ -183,36 +183,38 @@ Anthropic 模式只回传**本轮**的思考块，已经结束的轮次只保留
 
 ### 语音服务（TTS 与 ASR）
 
-语音合成（TTS，文字变语音）与语音识别（ASR，语音消息变文字）同样是设置页「模型」栏目里**独立的一块**，与聊天模型互不绑定。两块各自有 `enabled` 开关，**默认关闭、必须显式开启**：TTS 会把角色说出口的文字发给语音服务商，ASR 会把收到的语音音频发给识别服务商。格式固定为 MP3（`response_format: "mp3"`），不开放 opus/wav 编码，也不依赖 ffmpeg。
+语音合成（TTS，文字变语音）与语音识别（ASR，语音消息变文字）同样是设置页「模型」栏目里**独立的一块**，与聊天模型互不绑定。两块各自有 `enabled` 开关，**默认关闭、必须显式开启**：TTS 会把角色说出口的文字发给语音服务商，ASR 会把收到的语音音频发给识别服务商。输出格式固定为 MP3，不开放 opus/wav 编码，也不依赖 ffmpeg。
 
-`models.json` 中的 `speech` 段形状如下（字段以 JSON 为准；`type` 目前只有 `openai_compat`）：
+`models.json` 中的 `speech` 段形状如下（字段以 JSON 为准）。`tts.type` 可选 `openai_chat_audio`（OpenAI 官方推荐）或 `openai_compat`（第三方/本地兼容端点）；`asr.type` 只支持 `openai_compat`，两者的下拉候选与服务端校验各自独立。示例给的是 OpenAI 官方当前可用组合：
 
 ```json
 {
   "speech": {
     "tts": {
       "enabled": true,
-      "type": "openai_compat",
-      "base_url": "https://api.example.com/v1",
+      "type": "openai_chat_audio",
+      "base_url": "https://api.openai.com/v1",
       "api_key": "…",
-      "model": "gpt-4o-mini-tts",
+      "model": "gpt-audio-1.5",
       "voice": "alloy"
     },
     "asr": {
       "enabled": true,
       "type": "openai_compat",
-      "base_url": "https://api.example.com/v1",
+      "base_url": "https://api.openai.com/v1",
       "api_key": "…",
-      "model": "whisper-1"
+      "model": "gpt-transcribe"
     }
   }
 }
 ```
 
-- **TTS 字段与接口**：必填 `base_url`、`model`、`voice`（音色名，以服务方文档为准）。请求发到 `POST {base_url}/audio/speech`（`base_url` 末尾带不带 `/` 都可以，通常填到 `/v1` 为止），请求体为 `{model, voice, input, response_format: "mp3"}`，带 `Authorization: Bearer <key>`（本机无鉴权服务可不填 key）。单次口播上限 2000 字，音频响应上限 20 MB。原生语音气泡支持网页 UI 与 Telegram；`voice` 插件默认关闭，要一起打开才能用 `send_voice`。
+- **TTS 字段与通用约束**：必填 `type`、`base_url`、`model`、`voice`（音色名，以服务方文档为准；OpenAI 常用 alloy、marin 等）。`base_url` 末尾带不带 `/` 都可以，通常填到 `/v1` 为止，带 `Authorization: Bearer <key>`（本机无鉴权服务可不填 key）。单次口播上限 2000 字，合成音频上限 20 MB。原生语音气泡支持网页 UI 与 Telegram；`voice` 插件默认关闭，要一起打开才能用 `send_voice`。
+- **`tts.type: "openai_chat_audio"`（OpenAI 官方推荐）**：请求发到 `POST {base_url}/chat/completions`，非流式（`stream:false`、`store:false`），带 `modalities:["text","audio"]`、`audio:{voice, format:"mp3"}`，并附一条 system 指令要求逐字朗读原文、不增删改写也不回答问题（指令随进程语言走模型侧语言包）；从响应 `choices[0].message.audio.data` 解 base64 得到 MP3。`model` 推荐 `gpt-audio-1.5`（OpenAI 当前 GA 的音频模型，不在 2027 年 1 月退役名单里），也可填服务方支持的其他音频输出模型。它是音频对话模型而非纯朗读模型，虽内置了严格逐字朗读指令，口播仍应保持简短自然（`voice` 插件的 `max_chars` 上限照常生效）。服务端返回 `usage` 时按 `helper` 入账（`provider` 记服务地址主机名、`model` 记实际模型名；金额按 `models.json` 里名称等于该主机名的提供商下对应模型单价折算，匹配不到计未定价，且音频 token 单价与文字不同、金额只是估算，精确控费用建议用 token 上限），不返回则不虚构入账。
+- **`tts.type: "openai_compat"`（兼容端点）**：请求发到 `POST {base_url}/audio/speech`，请求体为 `{model, voice, input, response_format: "mp3"}`，返回纯 `audio/mpeg` 音频字节（无 token 用量回传、不虚构入账）。OpenAI 官方的 `tts-1`、`tts-1-hd`、`gpt-4o-mini-tts`（含日期快照）将于 **2027-01-06** 停服，OpenAI 官方 Key 请在设置页把接口类型切到 `openai_chat_audio`（切换时若模型正是这几个旧型号会自动换成 `gpt-audio-1.5`，地址为空则补 `https://api.openai.com/v1`，不覆盖你自己填的自定义模型或地址）；第三方或自建的兼容 `/audio/speech` 服务（如自带模型的本地服务）仍可继续用。
 - **ASR 字段与接口**：必填 `base_url`、`model`，`voice` 不需要。请求以 multipart 发到 `POST {base_url}/audio/transcriptions`，文件字段 `file`（保留真实扩展名，如 `.oga`、`.ogg`、`.mp3`、`.webm`）、`model`、`response_format: "json"`，不传 `language` 让服务端自动识别语言。音频上限 25 MB。开启后 Telegram 的 `voice` 消息、Discord 的语音消息附件与 Slack 的语音 clip 会被转写；普通以文件形式上传的音频不受影响。
-- **服务商兼容性**：需要服务商兼容 OpenAI 的 `/audio/speech`（返回 `audio/mpeg` 音频字节）与 `/audio/transcriptions`（返回带 `text` 字段、`response_format` 为 `json` 形状的 JSON）。`response_format` 固定发 `json` 而不发 `verbose_json`，因为 `gpt-4o-mini-transcribe` / `gpt-4o-transcribe` 不支持 `verbose_json`，而 `whisper-1` 也支持 `json`；返回里带 `usage` 就解析入账，不带 `usage` 也能正常转写。Telegram 原生语音通常是 ogg/opus（`file_path` 后缀 `.oga`），所选的 ASR 服务商必须支持该扩展名，否则换支持 `.oga` 的服务或模型；Telegram 出站 MP3 直接交给 `sendVoice`，无需本地转码。
-- **测试按钮**：TTS 测试用表单里未保存的参数合成一句示例（可填自定义试听文本，留空用内置示例），直接在页面上用播放器试听；ASR 测试让你选一个本地音频文件上传转写并显示返回的 `text`。两者都不看 `enabled` 开关、不改动已保存配置；密钥留空时按继承规则补已存密钥。
+- **ASR 服务商兼容性与型号退役**：需要服务商兼容 OpenAI 的 `/audio/transcriptions`，返回带 `text` 字段、`response_format` 为 `json` 形状的 JSON。`response_format` 固定发 `json` 而不发 `verbose_json`：OpenAI 官方推荐的文件转写模型 `gpt-transcribe` 明确要求用 `json`（不支持 `verbose_json`），旧款 `gpt-4o-mini-transcribe` / `gpt-4o-transcribe` 同样只收 `json`。注意 `whisper-1`、`gpt-4o-transcribe`、`gpt-4o-mini-transcribe` 将于 **2027-02-26** 停服，OpenAI 官方建议改用 `gpt-transcribe`。ASR 返回里带 `usage`（兼容 `input_tokens`/`output_tokens`）就解析入账，不带也能正常转写。Telegram 原生语音通常是 ogg/opus（`file_path` 后缀 `.oga`），所选的 ASR 服务商必须支持该扩展名（`gpt-transcribe` 官方列表写的是 `ogg`，若服务商校验后缀拒绝 `.oga`，可换支持 `.oga` 的兼容服务）；Telegram 出站 MP3 直接交给 `sendVoice`，无需本地转码。
+- **测试按钮**：TTS 测试用表单里未保存的参数合成一句示例（可填自定义试听文本，留空用内置示例），直接在页面上用播放器试听；ASR 测试让你选一个本地音频文件上传转写并显示返回的 `text`。两者都不看 `enabled` 开关、不改动已保存配置；密钥留空时按继承规则补已存密钥。TTS 试听属于测试调用，即使服务端返回了 `usage` 也不写入用量账本。
 - **密钥继承**：与嵌入相同，界面只拿掩码，不回传明文 `api_key`。保存或测试时 `api_key` 留空，只有**对应子配置**（TTS 和 ASR 各自独立判断）的 `base_url` 没变才沿用已保存密钥。地址比较按解析后的 URL 判：scheme 与主机名忽略大小写、默认端口归一（`http:80` / `https:443`），**path 保持大小写敏感**并去尾部 `/`（`/TenantA` 与 `/tenanta` 算不同地址，不继承），query 与 fragment 不参与比较。换了地址必须重填，防止把旧密钥发给另一家。ASR 测试接口的非密钥字段始终以表单当前值为准，显式清空 `base_url` 会按空地址报 400 而不发请求。`models.json` 权限为 0600，保存聊天提供商整档（`PUT /api/models`）不会动 `speech`。
 - **保存即生效**：闭包每次调用现读配置，保存后不用重启、不用重开 `voice` 或 IM 插件。
 - **预算与用量入账**：TTS 与 ASR 调用前都先过月度预算闸门（被拦截时不发请求，返回预算上限提示）。TTS 接口只返回 MP3 音频字节、没有 token 用量回传，因此**不虚构 token 入账**；ASR 若返回了 `usage` 对象，则按 `helper` 类型记入用量账本（`provider` 取服务地址主机名，账本 `Origin` 由 `Manager.initCtxFor` 注入的通道插件名归属，如 `telegram_bot`，不会混成网页前台空串），没返回 `usage` 则不记。设置页的语音测试与模型试连、嵌入测试一样不额外入账。

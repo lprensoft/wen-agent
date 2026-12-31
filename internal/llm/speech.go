@@ -23,19 +23,30 @@ import (
 const (
 	// SpeechTypeOpenAI 是 OpenAI 兼容的 /audio/speech 与 /audio/transcriptions。
 	SpeechTypeOpenAI = "openai_compat"
+	// SpeechTypeChatAudio 走 /chat/completions 的音频对话模型（如 gpt-audio-1.5）非流式合成 MP3，
+	// 只用于 TTS，避开 OpenAI 官方 /audio/speech 模型在 2027-01-06 的退役。
+	SpeechTypeChatAudio = "openai_chat_audio"
 )
 
-// KnownSpeechTypes 是支持的语音接口形状。
-var KnownSpeechTypes = []string{SpeechTypeOpenAI}
+// KnownTTSTypes 与 KnownASRTypes 分开：Chat Audio 只支持合成，不能出现在识别下拉里。
+var (
+	KnownTTSTypes = []string{SpeechTypeOpenAI, SpeechTypeChatAudio}
+	KnownASRTypes = []string{SpeechTypeOpenAI}
+)
 
-// IsKnownSpeechType 判断语音接口形状是否受支持。
-func IsKnownSpeechType(t string) bool { return slices.Contains(KnownSpeechTypes, t) }
+// IsKnownTTSType 判断语音合成接口类型是否受支持。
+func IsKnownTTSType(t string) bool { return slices.Contains(KnownTTSTypes, t) }
+
+// IsKnownASRType 判断语音识别接口类型是否受支持。
+func IsKnownASRType(t string) bool { return slices.Contains(KnownASRTypes, t) }
 
 // SpeechTypeLabel 返回接口形状的显示名，进设置页下拉框。
 func SpeechTypeLabel(lang, typ string) string {
 	switch typ {
 	case SpeechTypeOpenAI:
 		return i18n.T(lang, "llm.speech.type.openai_compat", "OpenAI 兼容（/audio）")
+	case SpeechTypeChatAudio:
+		return i18n.T(lang, "llm.speech.type.openai_chat_audio", "OpenAI Chat Audio（/chat/completions，MP3）")
 	}
 	return typ
 }
@@ -47,8 +58,9 @@ const (
 	speechErrBodyBytes  = 4096
 )
 
-// TTSConfig 是文本转语音所需的参数。输出格式固定为 MP3。
+// TTSConfig 是文本转语音所需的参数。输出格式固定为 MP3；Type 为空按 openai_compat 处理。
 type TTSConfig struct {
+	Type    string
 	BaseURL string
 	APIKey  string
 	Model   string
@@ -64,9 +76,9 @@ type ASRConfig struct {
 	Lang    string
 }
 
-// Synthesizer 把文字合成 MP3 音频。
+// Synthesizer 把文字合成 MP3 音频；服务端返回实测 token 用量时一并带回（无用量则为 nil）。
 type Synthesizer interface {
-	Synthesize(ctx context.Context, text string) ([]byte, error)
+	Synthesize(ctx context.Context, text string) ([]byte, *Usage, error)
 }
 
 // Transcriber 把音频字节转写成文字，并在服务端给出时附带 token 用量。
@@ -85,11 +97,19 @@ func NewSynthesizer(cfg TTSConfig) (Synthesizer, error) {
 	if strings.TrimSpace(cfg.BaseURL) == "" {
 		return nil, fmt.Errorf("%s", i18n.T(cfg.Lang, "llm.err.tts_no_base_url", "未填写语音合成服务地址"))
 	}
-	return &httpSynthesizer{
-		cfg:    cfg,
-		base:   strings.TrimRight(strings.TrimSpace(cfg.BaseURL), "/"),
-		client: &http.Client{Timeout: 120 * time.Second},
-	}, nil
+	if cfg.Type == "" {
+		cfg.Type = SpeechTypeOpenAI
+	}
+	base := strings.TrimRight(strings.TrimSpace(cfg.BaseURL), "/")
+	client := &http.Client{Timeout: 120 * time.Second}
+	switch cfg.Type {
+	case SpeechTypeOpenAI:
+		return &httpSynthesizer{cfg: cfg, base: base, client: client}, nil
+	case SpeechTypeChatAudio:
+		return &chatAudioSynthesizer{cfg: cfg, base: base, client: client}, nil
+	default:
+		return nil, fmt.Errorf(i18n.T(cfg.Lang, "llm.err.tts_bad_type", "不支持的语音合成接口类型 %q"), cfg.Type)
+	}
 }
 
 // NewTranscriber 校验参数并创建 ASR 客户端。
@@ -113,13 +133,10 @@ type httpSynthesizer struct {
 	client *http.Client
 }
 
-func (s *httpSynthesizer) Synthesize(ctx context.Context, text string) ([]byte, error) {
-	trimmed := strings.TrimSpace(text)
-	if trimmed == "" {
-		return nil, fmt.Errorf("%s", i18n.T(s.cfg.Lang, "llm.err.tts_empty_text", "合成文本不能为空"))
-	}
-	if utf8.RuneCountInString(trimmed) > speechMaxInputRunes {
-		return nil, fmt.Errorf(i18n.T(s.cfg.Lang, "llm.err.tts_text_too_long", "合成文本超过 %d 字上限"), speechMaxInputRunes)
+func (s *httpSynthesizer) Synthesize(ctx context.Context, text string) ([]byte, *Usage, error) {
+	trimmed, err := validateTTSText(text, s.cfg.Lang)
+	if err != nil {
+		return nil, nil, err
 	}
 	raw, err := json.Marshal(map[string]string{
 		"model":           s.cfg.Model,
@@ -128,11 +145,11 @@ func (s *httpSynthesizer) Synthesize(ctx context.Context, text string) ([]byte, 
 		"response_format": "mp3",
 	})
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, s.base+"/audio/speech", bytes.NewReader(raw))
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	req.Header.Set("Content-Type", "application/json")
 	if s.cfg.APIKey != "" {
@@ -140,23 +157,35 @@ func (s *httpSynthesizer) Synthesize(ctx context.Context, text string) ([]byte, 
 	}
 	resp, err := s.client.Do(req)
 	if err != nil {
-		return nil, redactSpeechErr(err, s.cfg.APIKey)
+		return nil, nil, redactSpeechErr(err, s.cfg.APIKey)
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return nil, readSpeechAPIError(resp, s.cfg.APIKey)
+		return nil, nil, readSpeechAPIError(resp, s.cfg.APIKey)
 	}
 	data, err := io.ReadAll(io.LimitReader(resp.Body, ttsMaxAudioBytes+1))
 	if err != nil {
-		return nil, redactSpeechErr(err, s.cfg.APIKey)
+		return nil, nil, redactSpeechErr(err, s.cfg.APIKey)
 	}
 	if len(data) > ttsMaxAudioBytes {
-		return nil, fmt.Errorf(i18n.T(s.cfg.Lang, "llm.err.tts_audio_too_large", "合成音频超过 %d MB 上限"), ttsMaxAudioBytes>>20)
+		return nil, nil, fmt.Errorf(i18n.T(s.cfg.Lang, "llm.err.tts_audio_too_large", "合成音频超过 %d MB 上限"), ttsMaxAudioBytes>>20)
 	}
 	if len(data) == 0 {
-		return nil, fmt.Errorf("%s", i18n.T(s.cfg.Lang, "llm.err.tts_audio_empty", "语音服务返回了空音频"))
+		return nil, nil, fmt.Errorf("%s", i18n.T(s.cfg.Lang, "llm.err.tts_audio_empty", "语音服务返回了空音频"))
 	}
-	return data, nil
+	// /audio/speech 返回纯音频字节、无 token 用量：返回 nil 用量，绝不虚构入账。
+	return data, nil, nil
+}
+
+func validateTTSText(text, lang string) (string, error) {
+	trimmed := strings.TrimSpace(text)
+	if trimmed == "" {
+		return "", fmt.Errorf("%s", i18n.T(lang, "llm.err.tts_empty_text", "合成文本不能为空"))
+	}
+	if utf8.RuneCountInString(trimmed) > speechMaxInputRunes {
+		return "", fmt.Errorf(i18n.T(lang, "llm.err.tts_text_too_long", "合成文本超过 %d 字上限"), speechMaxInputRunes)
+	}
+	return trimmed, nil
 }
 
 type httpTranscriber struct {
@@ -182,8 +211,8 @@ func (t *httpTranscriber) Transcribe(ctx context.Context, data []byte, filename 
 	if err := mw.WriteField("model", t.cfg.Model); err != nil {
 		return "", nil, err
 	}
-	// 统一用 json：gpt-4o 系转写模型（gpt-4o-mini-transcribe / gpt-4o-transcribe）不支持
-	// verbose_json，whisper-1 也支持 json；usage 字段有则解析入账、无则忽略。
+	// 统一用 json：gpt-transcribe 官方指定用 json 且不支持 verbose_json，旧款
+	// gpt-4o 系转写模型同样只收 json；usage 字段有则解析入账、无则忽略。
 	if err := mw.WriteField("response_format", "json"); err != nil {
 		return "", nil, err
 	}

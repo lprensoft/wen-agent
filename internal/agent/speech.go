@@ -10,7 +10,8 @@ import (
 )
 
 // SynthesizeSpeech 过预算闸门后把口播文字交给 TTS 服务合成 MP3。
-// TTS 响应只有音频字节、没有 token 用量回传，因此不虚构 token 写进账本。
+// openai_compat 只有音频字节、没有 token 用量回传，不虚构入账；openai_chat_audio
+// 返回实测 usage 时按 KindHelper 入账（与 ASR 一致），没返回则不记假账。
 func (a *Agent) SynthesizeSpeech(ctx context.Context, cfg llm.TTSConfig, text string) ([]byte, error) {
 	if err := a.budgetBlocked(ctx, plugin.IsInteractive(ctx), false); err != nil {
 		return nil, err
@@ -19,7 +20,14 @@ func (a *Agent) SynthesizeSpeech(ctx context.Context, cfg llm.TTSConfig, text st
 	if err != nil {
 		return nil, err
 	}
-	return syn.Synthesize(ctx, text)
+	data, u, err := syn.Synthesize(ctx, text)
+	if u != nil {
+		a.recordUsage(ctx, usage.KindHelper, speechBaseHost(cfg.BaseURL), cfg.Model, u)
+	}
+	if err != nil {
+		return nil, err
+	}
+	return data, nil
 }
 
 // TranscribeAudio 过预算闸门后把语音消息交给 ASR 服务转写。

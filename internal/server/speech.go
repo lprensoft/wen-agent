@@ -64,7 +64,9 @@ func (s *Server) speechView(lang string) map[string]any {
 			"has_api_key":    sp.ASR.APIKey != "",
 			"model":          sp.ASR.Model,
 		},
-		"types": modelcfg.SpeechTypeOptions(lang),
+		"types":     modelcfg.TTSTypeOptions(lang),
+		"tts_types": modelcfg.TTSTypeOptions(lang),
+		"asr_types": modelcfg.ASRTypeOptions(lang),
 	}
 }
 
@@ -121,7 +123,8 @@ func (s *Server) testSpeechTTS(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 90*time.Second)
 	defer cancel()
-	audio, err := syn.Synthesize(ctx, text)
+	// 试连与模型探针一致：不入账；丢弃服务端可能附带的 usage。
+	audio, _, err := syn.Synthesize(ctx, text)
 	if err != nil {
 		writeError(w, http.StatusBadRequest, i18n.Tf(lang, "server.err.probe_failed", "连接失败：%s", err.Error()))
 		return
