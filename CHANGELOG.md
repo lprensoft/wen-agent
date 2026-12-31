@@ -9,6 +9,42 @@ updates are not recorded here; they live in the commit history. Each release wri
 all Chinese sections first, then all English sections; earlier releases are Chinese
 only and are not being backfilled.
 
+## [v1.11.0] - 2027-01-01
+
+### 新增
+
+- 新增默认关闭的 `voice` 插件，支持用 `send_voice` 合成 MP3 语音
+- 网页对话新增可播放的语音回复气泡
+- 发送过的语音保存在会话里，刷新页面后仍可播放
+- Telegram 支持发送原生语音气泡回复
+- 不支持的通道会提示模型改用文字回复，不静默改发普通文件
+- 开启语音识别后支持转写 Telegram、Discord 与 Slack 的语音消息
+- 普通音频文件仍按会话附件处理，不进入语音消息转写
+- 设置页新增独立的语音合成与语音识别配置区，默认关闭且保存后立即生效
+- 语音设置支持页面内试听合成效果与上传音频测试转写
+- 语音合成接口可选 `openai_compat` 或 `openai_chat_audio`
+- `openai_chat_audio` 类型走 Chat Completions 模型直出 MP3
+- 语音识别与 `openai_chat_audio` 合成的实测用量计入用量账本
+- 语音合成与语音识别在调用前统一检查月度用量预算
+
+---
+
+### Added
+
+- New `voice` plugin, off by default, with `send_voice` to synthesize MP3 voice replies
+- Web conversations show spoken replies as playable audio bubbles
+- Sent voice clips stay stored with the session and remain playable after a reload
+- Telegram delivers replies as native voice messages
+- Channels without native voice support ask the model to reply in text instead of silently sending files
+- With speech recognition enabled, voice notes on Telegram, Discord and Slack are transcribed into text
+- Regular audio files still arrive as session attachments rather than going through voice transcription
+- Model settings include separate speech synthesis and speech recognition panels, off by default and applied on save
+- Speech settings let you preview synthesized voice and test transcription by uploading an audio file
+- Speech synthesis offers `openai_compat` or `openai_chat_audio` as its API type
+- The `openai_chat_audio` type produces MP3 through Chat Completions models
+- Reported token usage from speech recognition and `openai_chat_audio` synthesis is recorded in the usage ledger
+- Speech synthesis and speech recognition both check the monthly usage budget before calling out
+
 ## [v1.10.0] - 2026-12-26
 
 ### 新增
